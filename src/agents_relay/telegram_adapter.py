@@ -31,8 +31,10 @@ from .approvals import (
     wait_for_decision,
 )
 from .attachments import MAX_ATTACHMENT_BYTES, read_capped, safe_filename
+from .chat_auth import ChatAccess, access_for_actor, actor_with_member
 from .chat_control import jobs_text as _jobs_text
 from .chat_control import parse_control_command
+from .chat_types import ChatActor, ConversationRef, actor_display
 from .config import RelayConfig
 from .jobs import Job, JobRegistry, get_registry
 from .loop_client import LoopTurnResult, run_loop_turn
@@ -75,7 +77,7 @@ def _load_all_prefs(config: RelayConfig | None = None) -> dict:
     return {}
 
 
-def _chat_prefs(chat_id: int, config: RelayConfig) -> dict:
+def _chat_prefs(chat_id: int | str, config: RelayConfig) -> dict:
     """Per-chat prefs {ws, persona, model}. Legacy flat value = persona only."""
     raw = _load_all_prefs(config)
     row = raw.get(str(chat_id))
@@ -84,7 +86,7 @@ def _chat_prefs(chat_id: int, config: RelayConfig) -> dict:
     return dict(row) if isinstance(row, dict) else {}
 
 
-def _set_chat_pref(chat_id: int, key: str, value: str, config: RelayConfig) -> None:
+def _set_chat_pref(chat_id: int | str, key: str, value: str, config: RelayConfig) -> None:
     path = _prefs_path(config)
     data = dict(_load_all_prefs(config))
     row = data.get(str(chat_id))
@@ -100,24 +102,24 @@ def _set_chat_pref(chat_id: int, key: str, value: str, config: RelayConfig) -> N
     write_json_atomic(path, data)
 
 
-def _chat_persona(chat_id: int, config: RelayConfig) -> str:
+def _chat_persona(chat_id: int | str, config: RelayConfig) -> str:
     """Per-chat persona preference. Empty = workspace default persona."""
     return str(_chat_prefs(chat_id, config).get("persona") or "")
 
 
-def _chat_ws(chat_id: int, config: RelayConfig) -> str:
+def _chat_ws(chat_id: int | str, config: RelayConfig) -> str:
     """Per-chat workspace id. Empty = serve-selected workspace."""
     return str(_chat_prefs(chat_id, config).get("ws") or "")
 
 
-def _chat_model(chat_id: int, config: RelayConfig) -> tuple[str, str]:
+def _chat_model(chat_id: int | str, config: RelayConfig) -> tuple[str, str]:
     """Per-chat model pref stored as "provider" or "provider:model". Empty = inherit."""
     raw = str(_chat_prefs(chat_id, config).get("model") or "")
     provider, _, model = raw.partition(":")
     return provider.strip(), model.strip()
 
 
-def _resolve_ws(chat_id: int, config: RelayConfig):
+def _resolve_ws(chat_id: int | str, config: RelayConfig):
     """Workspace for this chat: pref id > serve-selected."""
     from .workspaces import get_workspace, select_workspace
 
@@ -125,6 +127,118 @@ def _resolve_ws(chat_id: int, config: RelayConfig):
     if ws_id:
         return get_workspace(ws_id)
     return select_workspace()
+
+
+def conversation_from_message(message: dict) -> ConversationRef:
+    """Canonical Telegram room/delivery target, including forum topics."""
+    chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+    chat_id = str(chat.get("id") or "").strip()
+    chat_type = str(chat.get("type") or "").strip().lower()
+    if chat_type in ("", "private"):
+        return ConversationRef("telegram", "dm", chat_id)
+    raw_thread_id = str(message.get("message_thread_id") or "").strip()
+    is_topic = message.get("is_topic_message") is True or chat.get("is_forum") is True
+    thread_id = raw_thread_id if is_topic else ""
+    return ConversationRef("telegram", chat_id, chat_id, thread_id)
+
+
+def telegram_room_mode(message: dict) -> bool:
+    chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+    return str(chat.get("type") or "private").strip().lower() != "private"
+
+
+def actor_from_message(message: dict) -> ChatActor:
+    sender = message.get("from") if isinstance(message.get("from"), dict) else {}
+    first = str(sender.get("first_name") or "").strip()
+    last = str(sender.get("last_name") or "").strip()
+    display = " ".join(part for part in (first, last) if part)
+    return ChatActor(
+        kind="bot" if sender.get("is_bot") is True else "user",
+        provider="telegram",
+        subject=str(sender.get("id") or ""),
+        username=str(sender.get("username") or ""),
+        display_name=display,
+    )
+
+
+def actor_from_callback(callback: dict) -> ChatActor:
+    sender = callback.get("from") if isinstance(callback.get("from"), dict) else {}
+    first = str(sender.get("first_name") or "").strip()
+    last = str(sender.get("last_name") or "").strip()
+    display = " ".join(part for part in (first, last) if part)
+    return ChatActor(
+        kind="user",
+        provider="telegram",
+        subject=str(sender.get("id") or ""),
+        username=str(sender.get("username") or ""),
+        display_name=display,
+    )
+
+
+def _pref_key(chat_id: int | str, conversation: str = "") -> str:
+    return str(conversation or chat_id)
+
+
+def _migrate_pref_key(pref_key: str, legacy_chat_id: int | str, config: RelayConfig) -> None:
+    """Copy pre-room chat prefs into a canonical conversation key once."""
+    legacy = str(legacy_chat_id)
+    if not pref_key or pref_key == legacy:
+        return
+    data = dict(_load_all_prefs(config))
+    if pref_key in data or legacy not in data:
+        return
+    data[pref_key] = data[legacy]
+    write_json_atomic(_prefs_path(config), data)
+
+
+def _message_access(message: dict, config: RelayConfig, pref_key: str, room_mode: bool) -> tuple[ChatActor, ChatAccess]:
+    actor = actor_from_message(message)
+    legacy_dm = not room_mode and chat_allowed(actor.subject, config)
+    try:
+        ws = _resolve_ws(pref_key, config)
+    except Exception:
+        return actor, ChatAccess(
+            actor=actor,
+            room_mode=room_mode,
+            legacy_dm_fallback=legacy_dm,
+            known_as_configured=room_mode,
+        )
+    access = access_for_actor(ws, actor, room_mode=room_mode, legacy_dm_allowed=legacy_dm)
+    return actor_with_member(actor, access), access
+
+
+def _approval_access(callback: dict, config: RelayConfig, record: dict, room_mode: bool) -> tuple[ChatActor, ChatAccess]:
+    actor = actor_from_callback(callback)
+    legacy_dm = not room_mode and chat_allowed(actor.subject, config)
+    ws = None
+    ws_id = str(record.get("workspace") or "").strip()
+    try:
+        if ws_id:
+            from .workspaces import get_workspace
+
+            ws = get_workspace(ws_id)
+        else:
+            from .workspaces import select_workspace
+
+            ws = select_workspace()
+    except Exception:
+        ws = None
+    if ws is None:
+        return actor, ChatAccess(actor=actor, room_mode=room_mode, legacy_dm_fallback=legacy_dm)
+    access = access_for_actor(ws, actor, room_mode=room_mode, legacy_dm_allowed=legacy_dm)
+    return actor_with_member(actor, access), access
+
+
+def _target_matches_telegram_chat(target: str, chat_id: int, message: dict | None = None) -> bool:
+    try:
+        ref = ConversationRef.parse(target)
+    except Exception:
+        return False
+    if ref.platform != "telegram" or str(chat_id) not in {ref.space_id, ref.channel_id}:
+        return False
+    if ref.thread_id:
+        return str((message or {}).get("message_thread_id") or "") == ref.thread_id
+    return True
 
 
 def _api_url(token: str, method: str) -> str:
@@ -149,6 +263,7 @@ def send_message(
     *,
     parse_mode: str = "HTML",
     reply_markup: dict | None = None,
+    message_thread_id: int | str | None = None,
 ) -> dict:
     body: dict = {
         "chat_id": chat_id,
@@ -156,6 +271,11 @@ def send_message(
         "disable_web_page_preview": True,
         "link_preview_options": {"is_disabled": True},
     }
+    if message_thread_id not in (None, ""):
+        try:
+            body["message_thread_id"] = int(message_thread_id)
+        except (TypeError, ValueError):
+            pass
     if parse_mode:
         body["parse_mode"] = parse_mode
     if reply_markup is not None:
@@ -224,6 +344,7 @@ def deliver_html(
     *,
     thinking_id: int | None = None,
     reply_markup: dict | None = None,
+    message_thread_id: int | str | None = None,
 ) -> None:
     """Send HTML, splitting on paragraph/code boundaries. Edits the thinking bubble first."""
     parts = split_telegram_html(html or "")
@@ -245,32 +366,29 @@ def deliver_html(
         except Exception:
             sent_first = False
     if not sent_first:
-        send_message(token, chat_id, first, parse_mode="HTML", reply_markup=reply_markup)
+        send_message(
+            token,
+            chat_id,
+            first,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+            message_thread_id=message_thread_id,
+        )
     for part in rest:
-        send_message(token, chat_id, part, parse_mode="HTML")
+        send_message(token, chat_id, part, parse_mode="HTML", message_thread_id=message_thread_id)
 
 
 def chat_allowed(chat_id: int, config: RelayConfig) -> bool:
-    """Member-registry first, then env allowlist fallback.
+    """Whether this Telegram delivery chat is allowlisted.
 
-    ``<ws>/members.json`` (agents-workspace D-members) is the authored
-    authz list: a chat_id with any member role is allowed. When no
-    workspace/members file resolves, TELEGRAM_ALLOWED_CHAT_IDS (or
-    AGENTS_RELAY_ALLOW_ANYONE on an empty list) decides as before.
+    This is deliberately room/channel gating only. Human identity and room
+    authority are resolved separately from ``message.from`` via workspace
+    ``known_as`` bindings; a numeric chat id is never a member identity.
     """
     try:
         numeric = int(chat_id)
     except (TypeError, ValueError):
         return False
-    try:
-        from agents_workspace import Workspace
-        from agents_workspace.members import member_role
-
-        ws = Workspace.from_env()
-        if member_role(ws, str(numeric)):
-            return True
-    except Exception:
-        pass
     if numeric in config.telegram_allowed_chat_ids:
         return True
     if not config.telegram_allowed_chat_ids and config.allow_anyone:
@@ -359,7 +477,15 @@ def send_to_user(
     return last
 
 
-def send_audio(token: str, chat_id: int, blob: bytes, *, filename: str = "reply.mp3", caption: str = "") -> dict:
+def send_audio(
+    token: str,
+    chat_id: int,
+    blob: bytes,
+    *,
+    filename: str = "reply.mp3",
+    caption: str = "",
+    message_thread_id: int | str | None = None,
+) -> dict:
     """Telegram sendAudio with an in-memory file (multipart upload)."""
     boundary = f"----relay{uuid.uuid4().hex}"
 
@@ -369,6 +495,11 @@ def send_audio(token: str, chat_id: int, blob: bytes, *, filename: str = "reply.
         ).encode("utf-8")
 
     body = _field("chat_id", str(chat_id))
+    if message_thread_id not in (None, ""):
+        try:
+            body += _field("message_thread_id", str(int(message_thread_id)))
+        except (TypeError, ValueError):
+            pass
     if caption:
         body += _field("caption", caption[:200])
     body += (
@@ -516,14 +647,32 @@ def handle_inbound_text(
     attachment_notes: list[str] | None = None,
     voice_reply: bool = False,
     interrupt_file: str = "",
+    conversation: str = "",
+    chat_target: str = "",
+    actor: ChatActor | dict | None = None,
+    room_mode: bool = False,
+    platform_message_id: str = "",
 ) -> LoopTurnResult:
     """Same Telegram lifecycle as a poll text update: thinking edit, then final."""
     token = config.telegram_bot_token
     if not token:
         raise ValueError("TELEGRAM_BOT_TOKEN is not set")
-    loop_user = (user or str(chat_id)).strip() or str(chat_id)
+    actor_obj = ChatActor.from_dict(actor) if isinstance(actor, dict) else actor
+    loop_user = (user or (actor_obj.subject if actor_obj else "") or str(chat_id)).strip() or str(chat_id)
+    pref_key = _pref_key(chat_id, conversation)
+    chat_target = str(chat_target or conversation or ConversationRef("telegram", "dm", str(chat_id)).key())
+    try:
+        delivery_thread_id = ConversationRef.parse(chat_target).thread_id
+    except Exception:
+        delivery_thread_id = ""
 
-    thinking_msg = send_message(token, chat_id, "<i>thinking.</i>", parse_mode="HTML")
+    thinking_msg = send_message(
+        token,
+        chat_id,
+        "<i>thinking.</i>",
+        parse_mode="HTML",
+        message_thread_id=delivery_thread_id,
+    )
     thinking_id = (thinking_msg.get("result") or {}).get("message_id") if isinstance(thinking_msg, dict) else None
 
     # Generic liveness only: rotate dots on a timer. Tool-call details stay in
@@ -561,8 +710,8 @@ def handle_inbound_text(
             turn_text = "Hallo"
 
     runner = on_turn or run_loop_turn
-    persona = _chat_persona(chat_id, config)
-    ws_pref = _chat_ws(chat_id, config)
+    persona = _chat_persona(pref_key, config)
+    ws_pref = _chat_ws(pref_key, config)
     result = LoopTurnResult(reply="", session="", user_id="", alias="", returncode=1, stderr="")
     try:
         runner_kwargs = {
@@ -573,10 +722,17 @@ def handle_inbound_text(
             "on_status": handle_status,
             "attachments": list(attachments or ()),
             "on_pid": on_pid,
+            "conversation": conversation,
+            "chat_target": chat_target,
+            "actor": actor_obj.to_dict() if actor_obj else {},
+            "room_mode": bool(room_mode),
+            "platform_message_id": str(platform_message_id or ""),
         }
+        if actor_obj and actor_obj.user_id:
+            runner_kwargs["user_id"] = actor_obj.user_id
         if interrupt_file:
             runner_kwargs["interrupt_file"] = interrupt_file
-        prov_pref, model_pref = _chat_model(chat_id, config)
+        prov_pref, model_pref = _chat_model(pref_key, config)
         if prov_pref:
             runner_kwargs["provider"] = prov_pref
         if model_pref:
@@ -589,7 +745,10 @@ def handle_inbound_text(
             result = runner(**runner_kwargs)
         except TypeError:
             slim = {key: value for key, value in runner_kwargs.items()
-                    if key not in ("attachments", "on_pid", "persona", "workspace", "interrupt_file", "provider", "model")}
+                    if key not in (
+                        "attachments", "on_pid", "persona", "workspace", "interrupt_file", "provider", "model",
+                        "conversation", "chat_target", "actor", "room_mode", "platform_message_id", "user_id",
+                    )}
             try:
                 result = runner(**slim)
             except TypeError:
@@ -640,7 +799,7 @@ def handle_inbound_text(
     # and a failed edit would strand the "thinking" bubble in the chat.
     if isinstance(thinking_id, int):
         delete_message(token, chat_id, thinking_id)
-    deliver_html(token, chat_id, reply_html)
+    deliver_html(token, chat_id, reply_html, message_thread_id=delivery_thread_id)
     if voice_reply and config.tts and config.groq_api_key:
         try:
             from .voice import TTS_MODEL, TTS_VOICE, synthesize_speech
@@ -653,7 +812,7 @@ def handle_inbound_text(
                 voice=config.tts_voice or TTS_VOICE,
             )
             if blob:
-                send_audio(token, chat_id, blob, filename="reply.mp3")
+                send_audio(token, chat_id, blob, filename="reply.mp3", message_thread_id=delivery_thread_id)
         except Exception:
             log.warning("tts reply failed")
     return result
@@ -699,6 +858,16 @@ def process_update(
     if not chat_id or not chat_allowed(chat_id, config):
         return
 
+    conv_ref = conversation_from_message(message)
+    room_mode = telegram_room_mode(message)
+    conversation = conv_ref.key() if room_mode else ""
+    pref_key = _pref_key(chat_id, conversation)
+    _migrate_pref_key(pref_key, chat_id, config)
+    actor, access = _message_access(message, config, pref_key, room_mode)
+    if not access.can_chat:
+        log.info("telegram sender %s has no workspace chat access in %s", actor.subject, pref_key)
+        return
+
     text = str(message.get("text") or message.get("caption") or "").strip()
     token = config.telegram_bot_token
     if not token:
@@ -713,7 +882,13 @@ def process_update(
     if not text and not attachments:
         from .attachments import apply_notes
 
-        send_message(token, chat_id, apply_notes("", attachment_notes), parse_mode="")
+        send_message(
+            token,
+            chat_id,
+            apply_notes("", attachment_notes),
+            parse_mode="",
+            message_thread_id=conv_ref.thread_id,
+        )
         return
     if not text:
         text = "(attachment)"
@@ -722,24 +897,28 @@ def process_update(
 
         text = apply_notes(text, attachment_notes)
 
-    # Numeric chat id: harness substitutes this into `approve --user {user}`.
     handle_inbound_text(
         chat_id=chat_id,
         text=text,
         config=config,
         on_turn=on_turn,
-        user=str(chat_id),
+        user=actor.subject or str(chat_id),
         attachments=attachments,
         on_pid=job.bind_pid if job is not None else None,
         cancelled=job.cancel.is_set if job is not None else None,
         interrupt_file=job.interrupt_path if job is not None else "",
         attachment_notes=attachment_notes,
         voice_reply=was_voice and config.tts,
+        conversation=conversation,
+        chat_target=conv_ref.key(),
+        actor=actor,
+        room_mode=room_mode,
+        platform_message_id=str(message.get("message_id") or ""),
     )
 
 
 
-def _persona_text(chat_id: int, arg: str, config: RelayConfig) -> str:
+def _persona_text(chat_id: int | str, arg: str, config: RelayConfig) -> str:
     """/persona [<id>] — show or switch the per-chat persona (in this chat's ws)."""
     from .workspaces import get_persona, list_personas
 
@@ -765,7 +944,7 @@ def _persona_text(chat_id: int, arg: str, config: RelayConfig) -> str:
     return f"persona: {arg}"
 
 
-def _model_text(chat_id: int, arg: str, config: RelayConfig) -> str:
+def _model_text(chat_id: int | str, arg: str, config: RelayConfig) -> str:
     """/model [<provider>[:<model>] | clear] — show or switch this chat's model."""
     try:
         from runner.providers import find_provider, list_providers
@@ -799,7 +978,7 @@ def _model_text(chat_id: int, arg: str, config: RelayConfig) -> str:
     return f"model: {prov}:{mdl}" if mdl else f"model: {prov}"
 
 
-def _workspace_text(chat_id: int, arg: str, config: RelayConfig) -> str:
+def _workspace_text(chat_id: int | str, arg: str, config: RelayConfig) -> str:
     """/workspace [<id>|new <id> [label]] — show, switch, or create+switch ws."""
     from .workspaces import create_workspace, get_workspace, list_workspaces
 
@@ -859,36 +1038,59 @@ def _handle_control(
     chat_id: int,
     config: RelayConfig,
     registry: JobRegistry,
+    *,
+    conversation: str = "",
+    actor: ChatActor | None = None,
+    access: ChatAccess | None = None,
+    room_mode: bool = False,
 ) -> None:
     token = config.telegram_bot_token
     if not token:
         return
     name, rest = command
+    pref_key = _pref_key(chat_id, conversation)
+    try:
+        control_thread_id = ConversationRef.parse(conversation).thread_id if conversation else ""
+    except Exception:
+        control_thread_id = ""
+    admin_only = name in {"workspace", "persona", "model"}
+    if admin_only and access is not None and not access.can_manage_room:
+        body = "Not allowed: workspace owners/admins only."
+        deliver_html(token, chat_id, format_telegram_html(body), message_thread_id=control_thread_id)
+        return
     if name == "workspace":
-        body = _workspace_text(chat_id, rest, config)
-        deliver_html(token, chat_id, format_telegram_html(body))
+        body = _workspace_text(pref_key, rest, config)
+        deliver_html(token, chat_id, format_telegram_html(body), message_thread_id=control_thread_id)
         return
     if name == "persona":
-        body = _persona_text(chat_id, rest, config)
-        deliver_html(token, chat_id, format_telegram_html(body))
+        body = _persona_text(pref_key, rest, config)
+        deliver_html(token, chat_id, format_telegram_html(body), message_thread_id=control_thread_id)
         return
     if name == "model":
-        body = _model_text(chat_id, rest, config)
-        deliver_html(token, chat_id, format_telegram_html(body))
+        body = _model_text(pref_key, rest, config)
+        deliver_html(token, chat_id, format_telegram_html(body), message_thread_id=control_thread_id)
         return
     if name == "jobs":
-        body = _jobs_text(registry.list_chat(chat_id))
-        deliver_html(token, chat_id, format_telegram_html(body))
+        body = _jobs_text(registry.list_chat(pref_key))
+        deliver_html(token, chat_id, format_telegram_html(body), message_thread_id=control_thread_id)
         return
     job_id = rest.split()[0] if rest else None
-    stopped = registry.stop(chat_id, job_id)
+    requester = ""
+    if actor is not None:
+        requester = actor.user_id or actor.subject
+    stopped = registry.stop(
+        pref_key,
+        job_id,
+        requester_id=requester,
+        is_admin=bool(access and access.can_manage_room),
+    )
     if not stopped:
         body = "No matching job." if job_id else "No running jobs."
     elif job_id:
         body = f"Stopped {stopped[0]}."
     else:
         body = "Stopped: " + ", ".join(stopped) + "."
-    deliver_html(token, chat_id, format_telegram_html(body))
+    deliver_html(token, chat_id, format_telegram_html(body), message_thread_id=control_thread_id)
 
 
 def answer_callback(token: str, callback_id: str, text: str) -> None:
@@ -923,10 +1125,6 @@ def handle_callback_query(callback: dict, *, config: RelayConfig) -> None:
         answer_callback(token, callback_id, "Unknown action")
         return
     ident, decision = parsed
-    if not chat_allowed(from_id, config):
-        answer_callback(token, callback_id, "Not allowed")
-        log.warning("approval callback rejected for non-allowlisted user %s", from_id)
-        return
     if not chat_id:
         answer_callback(token, callback_id, "Expired")
         return
@@ -934,8 +1132,19 @@ def handle_callback_query(callback: dict, *, config: RelayConfig) -> None:
     if not record:
         answer_callback(token, callback_id, "Expired")
         return
-    if chat_id and int(record.get("chat_id") or 0) != chat_id:
+    target = str(record.get("chat_target") or "")
+    if target:
+        if not _target_matches_telegram_chat(target, chat_id, message):
+            answer_callback(token, callback_id, "Not allowed")
+            return
+    elif chat_id and int(record.get("chat_id") or 0) != chat_id:
         answer_callback(token, callback_id, "Not allowed")
+        return
+    room_mode = str((message.get("chat") or {}).get("type") or "private").lower() != "private"
+    actor, access = _approval_access(callback, config, record, room_mode)
+    if not access.can_approve:
+        answer_callback(token, callback_id, "Not allowed")
+        log.warning("approval callback rejected for unauthorized telegram user %s", from_id)
         return
     if record.get("status") != "pending":
         answer_callback(token, callback_id, "Already decided")
@@ -946,8 +1155,9 @@ def handle_callback_query(callback: dict, *, config: RelayConfig) -> None:
         ident,
         status=decision,
         note=note,
-        decided_by=from_id,
-        expected_chat_id=int(record.get("chat_id") or 0),
+        decided_by=actor.user_id or from_id,
+        expected_chat_id=None if target else int(record.get("chat_id") or 0),
+        expected_chat_target=target,
     )
     if updated is None:
         answer_callback(token, callback_id, "Already decided")
@@ -1001,11 +1211,29 @@ def dispatch_update(
         return
     if not chat_id or not chat_allowed(chat_id, config):
         return
+    conv_ref = conversation_from_message(message)
+    room_mode = telegram_room_mode(message)
+    conversation = conv_ref.key() if room_mode else ""
+    pref_key = _pref_key(chat_id, conversation)
+    _migrate_pref_key(pref_key, chat_id, config)
+    actor, access = _message_access(message, config, pref_key, room_mode)
+    if not access.can_chat:
+        log.info("telegram sender %s has no workspace chat access in %s", actor.subject, pref_key)
+        return
     text = str(message.get("text") or "").strip()
     command = parse_control_command(text) if text.startswith("/") else None
     reg = registry or get_registry(config)
     if command is not None and not message.get("photo") and not message.get("document"):
-        _handle_control(command, chat_id, config, reg)
+        _handle_control(
+            command,
+            chat_id,
+            config,
+            reg,
+            conversation=conversation,
+            actor=actor,
+            access=access,
+            room_mode=room_mode,
+        )
         return
     preview = text or str(message.get("caption") or "").strip() or (
         "(voice)" if message.get("voice") or message.get("audio") else "(attachment)"
@@ -1017,11 +1245,20 @@ def dispatch_update(
     # Interrupt-and-redirect: a new message while exactly one turn is running
     # cancels it and this message becomes the turn. A chat that already queued
     # extra messages keeps burst-queue semantics — /stop is the hard cancel.
-    chat_jobs = reg.list_chat(chat_id)
+    chat_jobs = reg.list_chat(pref_key)
+    requester = actor.user_id or actor.subject
     if len(chat_jobs) == 1 and chat_jobs[0].running:
-        reg.stop(chat_id)
+        running = chat_jobs[0]
+        if not running.owner_user_id or running.owner_user_id == requester or access.can_manage_room:
+            reg.stop(pref_key, running.id, requester_id=requester, is_admin=access.can_manage_room)
 
-    job = reg.submit(chat_id, preview, _run)
+    job = reg.submit(
+        pref_key,
+        preview,
+        _run,
+        owner_user_id=requester,
+        actor_display=actor_display(actor),
+    )
     if job is None and not reg.closed:
         token = config.telegram_bot_token
         if token:
@@ -1031,6 +1268,7 @@ def dispatch_update(
                     chat_id,
                     "Too many messages waiting. Send /jobs or /stop.",
                     parse_mode="",
+                    message_thread_id=conv_ref.thread_id,
                 )
             except Exception:
                 log.warning("failed to send queue-full notice")

@@ -9,7 +9,14 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .config import RelayConfig
-from .turn import TurnParams, _container_rewrite, build_loop_argv, prepare_loop, turn_approval_env
+from .turn import (
+    TurnParams,
+    _approval_binding_kwargs,
+    _container_rewrite,
+    build_loop_argv,
+    prepare_loop,
+    turn_approval_env,
+)
 
 LOOP_TRAILER_MARKER = "---agents-loop-trailer---"
 
@@ -22,6 +29,7 @@ class LoopTurnResult:
     alias: str
     returncode: int
     stderr: str
+    reactions: tuple[dict[str, Any], ...] = ()
 
 
 def parse_loop_stdout(stdout: str) -> dict[str, Any]:
@@ -38,11 +46,13 @@ def parse_loop_stdout(stdout: str) -> dict[str, Any]:
     else:
         reply = text.strip()
         meta = {}
+    reactions = meta.get("reactions")
     return {
         "reply": reply,
         "session": str(meta.get("session") or ""),
         "user_id": str(meta.get("user_id") or ""),
         "alias": str(meta.get("alias") or ""),
+        "reactions": tuple(row for row in reactions if isinstance(row, dict)) if isinstance(reactions, list) else (),
     }
 
 
@@ -86,6 +96,11 @@ def run_loop_turn(
     speed: str = "",
     interrupt_file: str = "",
     extra_env: dict[str, str] | None = None,
+    conversation: str = "",
+    chat_target: str = "",
+    actor: dict[str, Any] | None = None,
+    platform_message_id: str = "",
+    room_mode: bool = False,
 ) -> LoopTurnResult:
     cfg = config or RelayConfig.from_env()
     params = TurnParams(
@@ -108,6 +123,11 @@ def run_loop_turn(
         speed=speed,
         deliver="buffered",
         attachments=tuple(attachments or ()),
+        conversation=conversation,
+        chat_target=chat_target or conversation,
+        actor=dict(actor or {}),
+        platform_message_id=platform_message_id,
+        room_mode=room_mode,
     )
     params, notes, extra = prepare_loop(params, cfg)
     extra = dict(extra or {})
@@ -119,7 +139,12 @@ def run_loop_turn(
     wait = timeout_sec if timeout_sec and timeout_sec > 0 else None
     ttl_sec = max(float(wait or 0), 300.0) + 60.0 if wait else 3600.0
 
-    with turn_approval_env(params.workspace, config=cfg, ttl_sec=ttl_sec) as approval_extra:
+    with turn_approval_env(
+        params.workspace,
+        config=cfg,
+        ttl_sec=ttl_sec,
+        **_approval_binding_kwargs(params),
+    ) as approval_extra:
         extra.update(approval_extra)
         argv, child_env, ws = _container_rewrite(argv, params.workspace, params.workdir, extra)
         container = ws is not None
@@ -153,6 +178,7 @@ def run_loop_turn(
                 alias=parsed["alias"],
                 returncode=int(proc.returncode),
                 stderr=proc.stderr or "",
+                reactions=parsed["reactions"],
             ))
 
         if on_status is None and on_pid is None:
@@ -252,4 +278,5 @@ def run_loop_turn(
             alias=parsed["alias"],
             returncode=int(proc.returncode),
             stderr="".join(stderr_lines),
+            reactions=parsed["reactions"],
         ))

@@ -98,7 +98,7 @@ Machine-readable catalog: `python -m agents_relay --help-json` (do not scrape `-
 | `agents-relay discord-inject --user <channel_id> --text "..."` | Same inbound handler as the Discord Gateway. JSON on stdout. Allowlist + token from env |
 | `agents-relay approve --user <chat_id> --timeout 300` | Read a tool-approval JSON object on stdin. Send Approve/Deny. Exit 0 approved, 1 denied, 2 timeout or unavailable. One JSON line on stdout: `{"note":"..."}`. Use `--telegram` or `--discord` when both adapters are configured and the numeric target is ambiguous |
 
-Telegram and Discord chats can send `/jobs`, `/stop`, and `/stop <id>` while `serve` is running their adapter. `/stop` kills that chat's `runner.loop` process group (the loop and child tools that stayed in the group). Discord also supports `/persona`, `/workspace`, and `/model` with the same per-chat preference store semantics as Telegram.
+Telegram and Discord chats can send `/jobs`, `/stop`, and `/stop <id>` while `serve` is running their adapter. `/stop` kills that conversation's `runner.loop` process group (the loop and child tools that stayed in the group). Discord also supports `/persona`, `/workspace`, and `/model` with the same per-conversation preference store semantics as Telegram. In multi-user rooms, members can stop only their own jobs; `/persona`, `/workspace`, `/model`, approval buttons, and stopping another member's job require a workspace `owner`/`admin` resolved through `known_as(provider, subject)` in `members.json`. Rooms without any `known_as` bindings keep legacy chat access for backward compatibility, but fail closed for those control/approval actions.
 
 ---
 
@@ -112,8 +112,8 @@ Telegram and Discord chats can send `/jobs`, `/stop`, and `/stop <id>` while `se
 | `TELEGRAM_BOT_TOKEN` | Enables poll + `send` |
 | `TELEGRAM_ALLOWED_CHAT_IDS` | Comma-separated numeric IDs. Empty refuses the Telegram adapter unless `AGENTS_RELAY_ALLOW_ANYONE=1` |
 | `DISCORD_BOT_TOKEN` | Enables the Discord Gateway adapter and `discord-send` / `discord-inject` |
-| `DISCORD_ALLOWED_CHANNEL_IDS` | Comma-separated numeric Discord channel IDs (DM channel IDs or guild text/thread IDs). Empty refuses the Discord adapter unless `AGENTS_RELAY_ALLOW_ANYONE=1` |
-| `DISCORD_ALLOWED_USER_IDS` | Comma-separated numeric Discord user IDs allowed to run turns and press approval buttons. Empty refuses the Discord adapter unless `AGENTS_RELAY_ALLOW_ANYONE=1`; unlike Telegram chat IDs, Discord channel IDs do not identify a single user |
+| `DISCORD_ALLOWED_CHANNEL_IDS` | Comma-separated numeric Discord channel IDs (DM channel IDs or guild text/thread IDs). Threads inherit an allowlisted parent channel while remaining separate conversations/jobs. Empty refuses the Discord adapter unless `AGENTS_RELAY_ALLOW_ANYONE=1` |
+| `DISCORD_ALLOWED_USER_IDS` | Comma-separated numeric Discord user IDs allowed in legacy DMs. Guild rooms are gated by `DISCORD_ALLOWED_CHANNEL_IDS` plus workspace `known_as` membership instead; this user list does not need to enumerate every room member |
 | `DISCORD_REQUIRE_MENTION` | `1` means guild messages must mention the bot or reply to it. DMs always count as addressed. Default `0` mirrors Telegram: every message in an allowlisted channel is ingress |
 | `DISCORD_APPROVER` | Discord channel id used by `approve --discord` when `--user` is missing or not numeric. Falls back to `AGENTS_RELAY_APPROVER`, then a sole `DISCORD_ALLOWED_CHANNEL_IDS` entry |
 | `AGENTS_RELAY_ALLOW_ANYONE` | `1` opts in to empty adapter allowlists. Logs a loud warning. Anyone who can message the bot can run turns and approve tools |

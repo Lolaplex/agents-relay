@@ -30,7 +30,9 @@ from .approvals import (
     wait_for_decision,
 )
 from .attachments import MAX_ATTACHMENT_BYTES, apply_notes, read_capped, safe_filename
+from .chat_auth import ChatAccess, access_for_actor, actor_with_member
 from .chat_control import jobs_text, parse_control_command
+from .chat_types import ChatActor, ConversationRef, actor_display
 from .config import RelayConfig
 from .discord_format import DISCORD_MESSAGE_LIMIT, split_discord_markdown
 from .jobs import Job, JobRegistry, get_registry
@@ -39,6 +41,9 @@ from .state import inbox_dir, read_json, write_json_atomic
 from .telegram_format import extract_traces, humanize_status, visible_reply
 
 log = logging.getLogger("agents_relay.discord")
+
+_THREAD_TYPES = {10, 11, 12}
+_thread_parent_cache: dict[str, str] = {}
 
 API_BASE = "https://discord.com/api/v10"
 GATEWAY_INTENTS = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15)
@@ -57,14 +62,14 @@ def _load_all_prefs() -> dict:
     return {}
 
 
-def _chat_prefs(chat_id: int) -> dict:
+def _chat_prefs(chat_id: int | str) -> dict:
     row = _load_all_prefs().get(str(chat_id))
     if isinstance(row, str):
         return {"persona": row}
     return dict(row) if isinstance(row, dict) else {}
 
 
-def _set_chat_pref(chat_id: int, key: str, value: str) -> None:
+def _set_chat_pref(chat_id: int | str, key: str, value: str) -> None:
     path = _prefs_path()
     data = dict(_load_all_prefs())
     row = data.get(str(chat_id))
@@ -80,27 +85,140 @@ def _set_chat_pref(chat_id: int, key: str, value: str) -> None:
     write_json_atomic(path, data)
 
 
-def _chat_persona(chat_id: int) -> str:
+def _chat_persona(chat_id: int | str) -> str:
     return str(_chat_prefs(chat_id).get("persona") or "")
 
 
-def _chat_ws(chat_id: int) -> str:
+def _chat_ws(chat_id: int | str) -> str:
     return str(_chat_prefs(chat_id).get("ws") or "")
 
 
-def _chat_model(chat_id: int) -> tuple[str, str]:
+def _chat_model(chat_id: int | str) -> tuple[str, str]:
     raw = str(_chat_prefs(chat_id).get("model") or "")
     provider, _, model = raw.partition(":")
     return provider.strip(), model.strip()
 
 
-def _resolve_ws(chat_id: int):
+def _resolve_ws(chat_id: int | str):
     from .workspaces import get_workspace, select_workspace
 
     ws_id = _chat_ws(chat_id)
     if ws_id:
         return get_workspace(ws_id)
     return select_workspace()
+
+
+def cache_thread_channel(channel: dict) -> None:
+    """Remember thread parentage from gateway channel payloads."""
+    if not isinstance(channel, dict):
+        return
+    try:
+        ctype = int(channel.get("type") or 0)
+    except (TypeError, ValueError):
+        ctype = 0
+    channel_id = str(channel.get("id") or "").strip()
+    parent_id = str(channel.get("parent_id") or "").strip()
+    if ctype in _THREAD_TYPES and channel_id and parent_id:
+        _thread_parent_cache[channel_id] = parent_id
+
+
+def _lookup_thread_parent(channel_id: str, config: RelayConfig | None) -> str:
+    cached = _thread_parent_cache.get(channel_id)
+    if cached:
+        return cached
+    token = str(getattr(config, "discord_bot_token", "") or "") if config is not None else ""
+    if not token:
+        return ""
+    try:
+        channel = _api_request(token, "GET", f"/channels/{urllib.parse.quote(channel_id, safe='')}", timeout=10, retries=0)
+    except Exception:
+        return ""
+    cache_thread_channel(channel)
+    try:
+        if int(channel.get("type") or 0) not in _THREAD_TYPES:
+            return ""
+    except (TypeError, ValueError):
+        return ""
+    return str(channel.get("parent_id") or "").strip()
+
+
+def conversation_from_message(message: dict, config: RelayConfig | None = None) -> ConversationRef:
+    """Canonical Discord room/delivery target for one inbound message.
+
+    Discord gateway message events include ``channel_type`` but not reliably
+    the thread parent. Thread parentage is therefore resolved from gateway
+    thread/guild payloads or one cached REST lookup. Unknown thread parentage
+    fails closed rather than collapsing separate threads into one room key.
+    """
+    channel_id = str(message.get("channel_id") or "").strip()
+    guild_id = str(message.get("guild_id") or "").strip()
+    if not guild_id:
+        return ConversationRef("discord", "dm", channel_id)
+    parent_id = str(message.get("parent_id") or "").strip()
+    thread_obj = message.get("thread") if isinstance(message.get("thread"), dict) else {}
+    parent_id = parent_id or str(thread_obj.get("parent_id") or "").strip()
+    try:
+        channel_type = int(message.get("channel_type") or thread_obj.get("type") or 0)
+    except (TypeError, ValueError):
+        channel_type = 0
+    cached_parent = _thread_parent_cache.get(channel_id, "")
+    is_thread = channel_type in _THREAD_TYPES or bool(parent_id) or bool(cached_parent)
+    thread_id = ""
+    if is_thread:
+        parent_id = parent_id or cached_parent or _lookup_thread_parent(channel_id, config)
+        if not parent_id:
+            raise ValueError(f"discord thread parent unresolved for channel {channel_id}")
+        thread_id = channel_id
+    return ConversationRef("discord", guild_id, parent_id or channel_id, thread_id)
+
+
+def actor_from_message(message: dict) -> ChatActor:
+    author = message.get("author") if isinstance(message.get("author"), dict) else {}
+    member = message.get("member") if isinstance(message.get("member"), dict) else {}
+    return ChatActor(
+        kind="bot" if author.get("bot") is True else "user",
+        provider="discord",
+        subject=str(author.get("id") or ""),
+        username=str(author.get("username") or ""),
+        display_name=str(author.get("global_name") or author.get("display_name") or ""),
+        server_nick=str(member.get("nick") or ""),
+    )
+
+
+def _pref_key(channel_id: int | str, conversation: str = "") -> str:
+    return str(conversation or channel_id)
+
+
+def _migrate_pref_key(pref_key: str, legacy_channel_id: int | str) -> None:
+    """Copy pre-room channel prefs into a canonical conversation key once.
+
+    Legacy rows stay in place for downgrades; the canonical row is independent
+    afterwards so two threads in one channel can diverge safely.
+    """
+    legacy = str(legacy_channel_id)
+    if not pref_key or pref_key == legacy:
+        return
+    data = dict(_load_all_prefs())
+    if pref_key in data or legacy not in data:
+        return
+    data[pref_key] = data[legacy]
+    write_json_atomic(_prefs_path(), data)
+
+
+def _message_access(message: dict, config: RelayConfig, pref_key: str, room_mode: bool) -> tuple[ChatActor, ChatAccess]:
+    actor = actor_from_message(message)
+    legacy_dm = not room_mode and user_allowed(actor.subject, config)
+    try:
+        ws = _resolve_ws(pref_key)
+    except Exception:
+        return actor, ChatAccess(
+            actor=actor,
+            room_mode=room_mode,
+            legacy_dm_fallback=legacy_dm,
+            known_as_configured=room_mode,
+        )
+    access = access_for_actor(ws, actor, room_mode=room_mode, legacy_dm_allowed=legacy_dm)
+    return actor_with_member(actor, access), access
 
 
 def _api_request(
@@ -221,12 +339,19 @@ def deliver_markdown(
         send_message(token, channel_id, part)
 
 
-def channel_allowed(channel_id: int, config: RelayConfig) -> bool:
+def channel_allowed(channel_id: int, config: RelayConfig, *, parent_id: int | str = "") -> bool:
     try:
         numeric = int(channel_id)
     except (TypeError, ValueError):
         return False
-    if numeric in config.discord_allowed_channel_ids:
+    allowed = set(config.discord_allowed_channel_ids)
+    if numeric in allowed:
+        return True
+    try:
+        parent_numeric = int(parent_id)
+    except (TypeError, ValueError):
+        parent_numeric = 0
+    if parent_numeric and parent_numeric in allowed:
         return True
     if not config.discord_allowed_channel_ids and config.allow_anyone:
         return True
@@ -356,11 +481,19 @@ def handle_inbound_text(
     cancelled: Callable[[], bool] | None = None,
     attachment_notes: list[str] | None = None,
     interrupt_file: str = "",
+    conversation: str = "",
+    chat_target: str = "",
+    actor: ChatActor | dict | None = None,
+    room_mode: bool = False,
+    platform_message_id: str = "",
 ) -> LoopTurnResult:
     token = config.discord_bot_token
     if not token:
         raise ValueError("DISCORD_BOT_TOKEN is not set")
-    loop_user = (user or str(channel_id)).strip() or str(channel_id)
+    actor_obj = ChatActor.from_dict(actor) if isinstance(actor, dict) else actor
+    loop_user = (user or (actor_obj.subject if actor_obj else "") or str(channel_id)).strip() or str(channel_id)
+    pref_key = _pref_key(channel_id, conversation)
+    chat_target = str(chat_target or conversation or ConversationRef("discord", "dm", str(channel_id)).key())
 
     thinking_msg = send_message(token, channel_id, _THINKING)
     thinking_id = thinking_msg.get("id") if isinstance(thinking_msg, dict) else None
@@ -394,8 +527,8 @@ def handle_inbound_text(
             turn_text = "Hallo"
 
     runner = on_turn or run_loop_turn
-    persona = _chat_persona(channel_id)
-    ws_pref = _chat_ws(channel_id)
+    persona = _chat_persona(pref_key)
+    ws_pref = _chat_ws(pref_key)
     result = LoopTurnResult(reply="", session="", user_id="", alias="", returncode=1, stderr="")
     try:
         runner_kwargs = {
@@ -406,10 +539,17 @@ def handle_inbound_text(
             "on_status": handle_status,
             "attachments": list(attachments or ()),
             "on_pid": on_pid,
+            "conversation": conversation,
+            "chat_target": chat_target,
+            "actor": actor_obj.to_dict() if actor_obj else {},
+            "room_mode": bool(room_mode),
+            "platform_message_id": str(platform_message_id or ""),
         }
+        if actor_obj and actor_obj.user_id:
+            runner_kwargs["user_id"] = actor_obj.user_id
         if interrupt_file:
             runner_kwargs["interrupt_file"] = interrupt_file
-        prov_pref, model_pref = _chat_model(channel_id)
+        prov_pref, model_pref = _chat_model(pref_key)
         if prov_pref:
             runner_kwargs["provider"] = prov_pref
         if model_pref:
@@ -424,7 +564,10 @@ def handle_inbound_text(
             slim = {
                 key: value
                 for key, value in runner_kwargs.items()
-                if key not in ("attachments", "on_pid", "persona", "workspace", "interrupt_file", "provider", "model")
+                if key not in (
+                    "attachments", "on_pid", "persona", "workspace", "interrupt_file", "provider", "model",
+                    "conversation", "chat_target", "actor", "room_mode", "platform_message_id", "user_id",
+                )
             }
             try:
                 result = runner(**slim)
@@ -509,14 +652,19 @@ def process_message(
         channel_id = int(message.get("channel_id") or 0)
     except (TypeError, ValueError):
         return
-    if not channel_id or not channel_allowed(channel_id, config):
+    if not channel_id:
         return
     author = message.get("author") or {}
     try:
         author_id = int(author.get("id") or 0)
     except (TypeError, ValueError):
         author_id = 0
-    if not user_allowed(author_id, config):
+    room_mode = bool(message.get("guild_id"))
+    if not room_mode and not user_allowed(author_id, config):
+        return
+    conv_ref = conversation_from_message(message, config)
+    parent_id = conv_ref.channel_id if conv_ref.thread_id else ""
+    if not channel_allowed(channel_id, config, parent_id=parent_id):
         return
     text = str(message.get("content") or "").strip()
     attachments, attachment_notes = _collect_attachments(message, config)
@@ -529,17 +677,29 @@ def process_message(
         text = "(attachment)"
     if attachment_notes:
         text = apply_notes(text, attachment_notes)
+    conversation = conv_ref.key() if room_mode else ""
+    pref_key = _pref_key(channel_id, conversation)
+    _migrate_pref_key(pref_key, channel_id)
+    actor, access = _message_access(message, config, pref_key, room_mode)
+    if not access.can_chat:
+        log.info("discord sender %s has no workspace chat access in %s", actor.subject, pref_key)
+        return
     handle_inbound_text(
         channel_id=channel_id,
         text=text,
         config=config,
         on_turn=on_turn,
-        user=str(channel_id),
+        user=actor.subject or str(channel_id),
         attachments=attachments,
         on_pid=job.bind_pid if job is not None else None,
         cancelled=job.cancel.is_set if job is not None else None,
         interrupt_file=job.interrupt_path if job is not None else "",
         attachment_notes=attachment_notes,
+        conversation=conversation,
+        chat_target=conv_ref.key(),
+        actor=actor,
+        room_mode=room_mode,
+        platform_message_id=str(message.get("id") or ""),
     )
 
 
@@ -661,25 +821,43 @@ def _handle_control(
     channel_id: int,
     config: RelayConfig,
     registry: JobRegistry,
+    *,
+    conversation: str = "",
+    actor: ChatActor | None = None,
+    access: ChatAccess | None = None,
+    room_mode: bool = False,
 ) -> None:
     token = config.discord_bot_token
     if not token:
         return
     name, rest = command
+    pref_key = _pref_key(channel_id, conversation)
+    admin_only = name in {"workspace", "persona", "model"}
+    if admin_only and access is not None and not access.can_manage_room:
+        deliver_markdown(token, channel_id, "Not allowed: workspace owners/admins only.")
+        return
     if name == "workspace":
-        deliver_markdown(token, channel_id, _workspace_text(channel_id, rest))
+        deliver_markdown(token, channel_id, _workspace_text(pref_key, rest))
         return
     if name == "persona":
-        deliver_markdown(token, channel_id, _persona_text(channel_id, rest, config))
+        deliver_markdown(token, channel_id, _persona_text(pref_key, rest, config))
         return
     if name == "model":
-        deliver_markdown(token, channel_id, _model_text(channel_id, rest))
+        deliver_markdown(token, channel_id, _model_text(pref_key, rest))
         return
     if name == "jobs":
-        deliver_markdown(token, channel_id, jobs_text(registry.list_chat(channel_id)))
+        deliver_markdown(token, channel_id, jobs_text(registry.list_chat(pref_key)))
         return
     job_id = rest.split()[0] if rest else None
-    stopped = registry.stop(channel_id, job_id)
+    requester = ""
+    if actor is not None:
+        requester = actor.user_id or actor.subject
+    stopped = registry.stop(
+        pref_key,
+        job_id,
+        requester_id=requester,
+        is_admin=bool(access and access.can_manage_room),
+    )
     if not stopped:
         body = "No matching job." if job_id else "No running jobs."
     elif job_id:
@@ -723,7 +901,7 @@ def dispatch_message(
         channel_id = int(message.get("channel_id") or 0)
     except (TypeError, ValueError):
         return
-    if not channel_id or not channel_allowed(channel_id, config):
+    if not channel_id:
         return
     author = message.get("author") or {}
     if author.get("bot") is True:
@@ -732,13 +910,27 @@ def dispatch_message(
         author_id = int(author.get("id") or 0)
     except (TypeError, ValueError):
         return
-    if not user_allowed(author_id, config):
+    is_dm = not message.get("guild_id")
+    # Channel allowlisting gates rooms; per-user env gates remain the legacy
+    # DM boundary. Room membership authority comes from workspace known_as.
+    if is_dm and not user_allowed(author_id, config):
         return
     msg_type = int(message.get("type") or 0)
     if msg_type not in (0, 19):
         return
     raw_content = str(message.get("content") or "")
-    is_dm = not message.get("guild_id")
+    room_mode = not is_dm
+    conv_ref = conversation_from_message(message, config)
+    parent_id = conv_ref.channel_id if conv_ref.thread_id else ""
+    if not channel_allowed(channel_id, config, parent_id=parent_id):
+        return
+    conversation = conv_ref.key() if room_mode else ""
+    pref_key = _pref_key(channel_id, conversation)
+    _migrate_pref_key(pref_key, channel_id)
+    actor, access = _message_access(message, config, pref_key, room_mode)
+    if not access.can_chat:
+        log.info("discord sender %s has no workspace chat access in %s", actor.subject, pref_key)
+        return
     addressed = is_dm or _mentions_bot(raw_content, bot_user_id) or _replies_to_bot(message, bot_user_id)
     if config.discord_require_mention and not addressed:
         return
@@ -746,7 +938,16 @@ def dispatch_message(
     command = parse_control_command(content) if content.startswith("/") else None
     reg = registry or get_registry(config)
     if command is not None and not message.get("attachments"):
-        _handle_control(command, channel_id, config, reg)
+        _handle_control(
+            command,
+            channel_id,
+            config,
+            reg,
+            conversation=conversation,
+            actor=actor,
+            access=access,
+            room_mode=room_mode,
+        )
         return
     preview = content or "(attachment)"
     work_message = dict(message)
@@ -755,10 +956,20 @@ def dispatch_message(
     def _run(job: Job) -> None:
         process_message(work_message, config=config, on_turn=on_turn, job=job)
 
-    chat_jobs = reg.list_chat(channel_id)
+    chat_jobs = reg.list_chat(pref_key)
+    requester = actor.user_id or actor.subject
     if len(chat_jobs) == 1 and chat_jobs[0].running:
-        reg.stop(channel_id)
-    job = reg.submit(channel_id, preview, _run)
+        running = chat_jobs[0]
+        if not running.owner_user_id or running.owner_user_id == requester or access.can_manage_room:
+            reg.stop(pref_key, running.id, requester_id=requester, is_admin=access.can_manage_room)
+    owner_id = actor.user_id or actor.subject
+    job = reg.submit(
+        pref_key,
+        preview,
+        _run,
+        owner_user_id=owner_id,
+        actor_display=actor_display(actor),
+    )
     if job is None and not reg.closed:
         token = config.discord_bot_token
         if token:
@@ -823,6 +1034,53 @@ def _interaction_ephemeral(text: str) -> dict:
     return {"type": 4, "data": {"content": text[:DISCORD_MESSAGE_LIMIT], "flags": 64}}
 
 
+def actor_from_interaction(interaction: dict) -> ChatActor:
+    member = interaction.get("member") if isinstance(interaction.get("member"), dict) else {}
+    user = member.get("user") if isinstance(member.get("user"), dict) else interaction.get("user")
+    if not isinstance(user, dict):
+        user = {}
+    return ChatActor(
+        kind="user",
+        provider="discord",
+        subject=str(user.get("id") or ""),
+        username=str(user.get("username") or ""),
+        display_name=str(user.get("global_name") or user.get("display_name") or ""),
+        server_nick=str(member.get("nick") or ""),
+    )
+
+
+def _target_matches_discord_channel(target: str, channel_id: int) -> bool:
+    try:
+        ref = ConversationRef.parse(target)
+    except Exception:
+        return False
+    channel = str(channel_id)
+    return ref.platform == "discord" and channel in {ref.channel_id, ref.thread_id}
+
+
+def _approval_access(interaction: dict, config: RelayConfig, record: dict) -> tuple[ChatActor, ChatAccess]:
+    actor = actor_from_interaction(interaction)
+    room_mode = bool(interaction.get("guild_id"))
+    legacy_dm = not room_mode and user_allowed(actor.subject, config)
+    ws = None
+    ws_id = str(record.get("workspace") or "").strip()
+    try:
+        if ws_id:
+            from .workspaces import get_workspace
+
+            ws = get_workspace(ws_id)
+        else:
+            from .workspaces import select_workspace
+
+            ws = select_workspace()
+    except Exception:
+        ws = None
+    if ws is None:
+        return actor, ChatAccess(actor=actor, room_mode=room_mode, legacy_dm_fallback=legacy_dm)
+    access = access_for_actor(ws, actor, room_mode=room_mode, legacy_dm_allowed=legacy_dm)
+    return actor_with_member(actor, access), access
+
+
 def handle_interaction(interaction: dict, *, config: RelayConfig) -> None:
     if int(interaction.get("type") or 0) != 3:
         return
@@ -839,14 +1097,37 @@ def handle_interaction(interaction: dict, *, config: RelayConfig) -> None:
     except (TypeError, ValueError):
         channel_id = 0
     user_id = _interaction_user_id(interaction)
-    if not channel_id or not channel_allowed(channel_id, config) or not user_allowed(user_id, config):
+    is_dm = not interaction.get("guild_id")
+    if not channel_id or (is_dm and not user_allowed(user_id, config)):
         respond_interaction(interaction_id, interaction_token, _interaction_ephemeral("Not allowed"))
         return
+    channel_obj = interaction.get("channel") if isinstance(interaction.get("channel"), dict) else {}
+    cache_thread_channel(channel_obj)
     record = read_approval(config, ident)
     if not record:
         respond_interaction(interaction_id, interaction_token, _interaction_ephemeral("Expired"))
         return
-    if int(record.get("chat_id") or 0) != channel_id:
+    target = str(record.get("chat_target") or "")
+    parent_id = str(channel_obj.get("parent_id") or "")
+    if target:
+        try:
+            target_ref = ConversationRef.parse(target)
+            if target_ref.thread_id == str(channel_id):
+                parent_id = parent_id or target_ref.channel_id
+        except ValueError:
+            pass
+    if not channel_allowed(channel_id, config, parent_id=parent_id):
+        respond_interaction(interaction_id, interaction_token, _interaction_ephemeral("Not allowed"))
+        return
+    if target:
+        if not _target_matches_discord_channel(target, channel_id):
+            respond_interaction(interaction_id, interaction_token, _interaction_ephemeral("Not allowed"))
+            return
+    elif int(record.get("chat_id") or 0) != channel_id:
+        respond_interaction(interaction_id, interaction_token, _interaction_ephemeral("Not allowed"))
+        return
+    actor, access = _approval_access(interaction, config, record)
+    if not access.can_approve:
         respond_interaction(interaction_id, interaction_token, _interaction_ephemeral("Not allowed"))
         return
     if record.get("status") != "pending":
@@ -858,8 +1139,9 @@ def handle_interaction(interaction: dict, *, config: RelayConfig) -> None:
         ident,
         status=decision,
         note=note,
-        decided_by=user_id,
-        expected_chat_id=channel_id,
+        decided_by=actor.user_id or user_id,
+        expected_chat_id=None if target else channel_id,
+        expected_chat_target=target,
     )
     if updated is None:
         respond_interaction(interaction_id, interaction_token, _interaction_ephemeral("Already decided"))
@@ -952,6 +1234,15 @@ class DiscordEventRouter:
                 self.bot_user_id = int((data.get("user") or {}).get("id") or 0)
             except (TypeError, ValueError):
                 self.bot_user_id = 0
+            return
+        if event_type in {"THREAD_CREATE", "THREAD_UPDATE", "THREAD_DELETE"} and isinstance(data, dict):
+            cache_thread_channel(data)
+            return
+        if event_type == "GUILD_CREATE" and isinstance(data, dict):
+            for channel in data.get("channels") or []:
+                cache_thread_channel(channel)
+            for channel in data.get("threads") or []:
+                cache_thread_channel(channel)
             return
         if event_type in {"MESSAGE_CREATE", "MESSAGE_UPDATE"} and isinstance(data, dict):
             if event_type == "MESSAGE_UPDATE" and not data.get("edited_timestamp"):

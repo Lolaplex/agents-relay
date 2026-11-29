@@ -71,10 +71,34 @@ def _signal_pid(pid: int) -> None:
         pass
 
 
+def _conversation_key(chat: int | str) -> str:
+    """Canonical registry key. Bare integers remain legacy DM keys."""
+    text = str(chat)
+    try:
+        from .chat_types import ConversationRef
+
+        if ":" in text:
+            return ConversationRef.parse(text).key()
+    except Exception:
+        pass
+    return text
+
+
 class Job:
-    def __init__(self, job_id: str, chat_id: int, preview: str) -> None:
+    def __init__(
+        self,
+        job_id: str,
+        chat_id: int | str,
+        preview: str,
+        *,
+        owner_user_id: str = "",
+        actor_display: str = "",
+    ) -> None:
         self.id = job_id
         self.chat_id = chat_id
+        self.conversation_key = _conversation_key(chat_id)
+        self.owner_user_id = str(owner_user_id or "")
+        self.actor_display = str(actor_display or "")
         self.preview = preview
         self.pid: int | None = None
         self.running = False
@@ -82,6 +106,7 @@ class Job:
         self.cancel = threading.Event()
         self.done = threading.Event()
         self.interrupt_path = ""
+        self.steer_path = ""
 
     def bind_pid(self, pid: int) -> None:
         self.pid = int(pid)
@@ -96,7 +121,7 @@ class JobRegistry:
         self.max_queue = max(1, int(max_queue))
         self._lock = threading.Lock()
         self._jobs: dict[str, Job] = {}
-        self._queues: dict[int, deque[tuple[Job, Callable[[Job], None]]]] = {}
+        self._queues: dict[str, deque[tuple[Job, Callable[[Job], None]]]] = {}
         self._running = 0
         self._rr = 0
         self._closed = False
@@ -104,8 +129,9 @@ class JobRegistry:
         if self._interrupt_dir is not None:
             try:
                 self._interrupt_dir.mkdir(parents=True, exist_ok=True)
-                for stale in self._interrupt_dir.glob("*.interrupt"):
-                    stale.unlink(missing_ok=True)
+                for pattern in ("*.interrupt", "*.steer.jsonl"):
+                    for stale in self._interrupt_dir.glob(pattern):
+                        stale.unlink(missing_ok=True)
             except OSError:
                 self._interrupt_dir = None
 
@@ -113,26 +139,43 @@ class JobRegistry:
     def closed(self) -> bool:
         return self._closed
 
-    def list_chat(self, chat_id: int) -> list[Job]:
+    def list_chat(self, chat_id: int | str) -> list[Job]:
+        key = _conversation_key(chat_id)
         with self._lock:
-            jobs = [j for j in self._jobs.values() if j.chat_id == chat_id]
+            jobs = [j for j in self._jobs.values() if j.conversation_key == key]
         jobs.sort(key=lambda j: (j.created, j.id))
         return jobs
 
-    def submit(self, chat_id: int, preview: str, fn: Callable[[Job], None]) -> Job | None:
-        """Start `fn(job)` or queue it. None when the per-chat queue is full or closed."""
+    def submit(
+        self,
+        chat_id: int | str,
+        preview: str,
+        fn: Callable[[Job], None],
+        *,
+        owner_user_id: str = "",
+        actor_display: str = "",
+    ) -> Job | None:
+        """Start `fn(job)` or queue it. None when the per-conversation queue is full or closed."""
+        key = _conversation_key(chat_id)
         with self._lock:
             if self._closed:
                 return None
-            job = Job(self._new_id_locked(), chat_id, (preview or "")[:80])
+            job = Job(
+                self._new_id_locked(),
+                chat_id,
+                (preview or "")[:80],
+                owner_user_id=owner_user_id,
+                actor_display=actor_display,
+            )
             if self._interrupt_dir is not None:
                 job.interrupt_path = str(self._interrupt_dir / f"{job.id}.interrupt")
+                job.steer_path = str(self._interrupt_dir / f"{job.id}.steer.jsonl")
             self._jobs[job.id] = job
-            if self._can_start_locked(chat_id):
+            if self._can_start_locked(key):
                 self._mark_running_locked(job)
                 start_now = True
             else:
-                queue = self._queues.setdefault(chat_id, deque())
+                queue = self._queues.setdefault(key, deque())
                 if len(queue) >= self.max_queue:
                     self._jobs.pop(job.id, None)
                     return None
@@ -142,17 +185,37 @@ class JobRegistry:
             self._start(job, fn)
         return job
 
-    def stop(self, chat_id: int, job_id: str | None = None) -> list[str]:
-        """Cancel one job or every job for `chat_id`. Kills live process trees."""
+    def stop(
+        self,
+        chat_id: int | str,
+        job_id: str | None = None,
+        *,
+        requester_id: str = "",
+        is_admin: bool = False,
+    ) -> list[str]:
+        """Cancel jobs for one conversation. Kills live process trees.
+
+        Owner/admin callers may stop every job in the room. Other members may
+        only stop jobs attributed to them; legacy jobs with no owner metadata
+        keep the pre-room behavior for single-user DMs.
+        """
+        key = _conversation_key(chat_id)
+        requester = str(requester_id or "")
         to_kill: list[int] = []
         to_interrupt: list[str] = []
         stopped: list[str] = []
+
+        def allowed(job: Job) -> bool:
+            if is_admin or not job.owner_user_id:
+                return True
+            return bool(requester) and job.owner_user_id == requester
+
         with self._lock:
-            queue = self._queues.get(chat_id)
+            queue = self._queues.get(key)
             if queue is not None:
                 kept: deque[tuple[Job, Callable[[Job], None]]] = deque()
                 for job, fn in queue:
-                    if job_id is None or job.id == job_id:
+                    if (job_id is None or job.id == job_id) and allowed(job):
                         job.cancel.set()
                         self._jobs.pop(job.id, None)
                         job.done.set()
@@ -160,15 +223,15 @@ class JobRegistry:
                     else:
                         kept.append((job, fn))
                 if kept:
-                    self._queues[chat_id] = kept
+                    self._queues[key] = kept
                 else:
-                    self._queues.pop(chat_id, None)
+                    self._queues.pop(key, None)
             for job in list(self._jobs.values()):
-                if job.chat_id != chat_id:
+                if job.conversation_key != key:
                     continue
                 if job_id is not None and job.id != job_id:
                     continue
-                if job.id in stopped:
+                if job.id in stopped or not allowed(job):
                     continue
                 job.cancel.set()
                 stopped.append(job.id)
@@ -194,7 +257,7 @@ class JobRegistry:
             self._closed = True
             chat_ids = {job.chat_id for job in self._jobs.values()}
         for chat_id in chat_ids:
-            self.stop(chat_id, None)
+            self.stop(chat_id, None, is_admin=True)
 
     def finish(self, job: Job) -> None:
         nxt: tuple[Job, Callable[[Job], None]] | None = None
@@ -227,8 +290,11 @@ class JobRegistry:
                 return ident
         return uuid.uuid4().hex[:8]
 
-    def _can_start_locked(self, chat_id: int) -> bool:
-        running_chat = sum(1 for job in self._jobs.values() if job.chat_id == chat_id and job.running)
+    def _can_start_locked(self, chat_key: str) -> bool:
+        running_chat = sum(
+            1 for job in self._jobs.values()
+            if job.conversation_key == chat_key and job.running
+        )
         return running_chat < self.max_per_chat and self._running < self.max_global
 
     def _mark_running_locked(self, job: Job) -> None:

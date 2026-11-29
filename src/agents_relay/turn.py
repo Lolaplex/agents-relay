@@ -79,6 +79,11 @@ class TurnParams:
     speed: str = ""
     deliver: str = "buffered"
     attachments: tuple[str, ...] = ()
+    conversation: str = ""
+    chat_target: str = ""
+    actor: dict[str, Any] = field(default_factory=dict)
+    platform_message_id: str = ""
+    room_mode: bool = False
 
 
 @dataclass
@@ -89,6 +94,7 @@ class LoopTurnResult:
     alias: str
     returncode: int
     stderr: str
+    reactions: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass
@@ -116,11 +122,13 @@ def parse_loop_stdout(stdout: str) -> dict[str, Any]:
     else:
         reply = text.strip()
         meta = {}
+    reactions = meta.get("reactions")
     return {
         "reply": reply,
         "session": str(meta.get("session") or ""),
         "user_id": str(meta.get("user_id") or ""),
         "alias": str(meta.get("alias") or ""),
+        "reactions": tuple(row for row in reactions if isinstance(row, dict)) if isinstance(reactions, list) else (),
     }
 
 
@@ -165,6 +173,11 @@ def turn_params_from_body(body: dict[str, Any]) -> TurnParams:
         acp_mode=str(body.get("acp_mode") or "").strip(),
         thought_level=str(body.get("thought_level") or "").strip(),
         speed=str(body.get("speed") or "").strip(),
+        conversation=str(body.get("conversation") or "").strip(),
+        chat_target=str(body.get("chat_target") or "").strip(),
+        actor=dict(body.get("actor") or {}) if isinstance(body.get("actor"), dict) else {},
+        platform_message_id=str(body.get("platform_message_id") or "").strip(),
+        room_mode=bool(body.get("room_mode")),
     )
 
 
@@ -354,6 +367,16 @@ def build_loop_argv(params: TurnParams, config: RelayConfig) -> list[str]:
         argv.extend(["--session", params.session])
     if params.user_id:
         argv.extend(["--user-id", params.user_id])
+    if runner_loop and params.conversation:
+        argv.extend(["--conversation", params.conversation])
+    if runner_loop and params.chat_target:
+        argv.extend(["--chat-target", params.chat_target])
+    if runner_loop and params.actor:
+        argv.extend(["--actor-json", json.dumps(params.actor, ensure_ascii=False, sort_keys=True, separators=(",", ":"))])
+    if runner_loop and params.platform_message_id:
+        argv.extend(["--platform-message-id", params.platform_message_id])
+    if runner_loop and params.room_mode:
+        argv.append("--room-mode")
     if params.new_session:
         argv.append("--new-session")
     if params.project:
@@ -401,6 +424,12 @@ def prepare_loop(params: TurnParams, config: RelayConfig) -> tuple[TurnParams, l
         extra["AGENTS_ACP_THOUGHT_LEVEL"] = params.thought_level
     if params.speed:
         extra["AGENTS_ACP_SPEED"] = params.speed
+    if params.room_mode:
+        extra["AGENTS_ROOM_MODE"] = "1"
+    if params.chat_target:
+        extra["AGENTS_CHAT_TARGET"] = params.chat_target
+    if params.conversation:
+        extra["AGENTS_CONVERSATION"] = params.conversation
     if prepared.allow_root:
         extra["AGENTS_WORKDIR_ALLOW"] = prepared.allow_root
     updated = replace(
@@ -558,6 +587,10 @@ def turn_approval_env(
     *,
     config: RelayConfig | None = None,
     ttl_sec: float = 3600.0,
+    chat_target: str = "",
+    conversation: str = "",
+    requester_id: str = "",
+    requester_provider: str = "",
 ) -> Iterator[dict[str, str]]:
     """Mint an ephemeral per-turn AGENTS_APPROVAL_TOKEN and revoke it on exit."""
     from .approvals import mint_approval_token, revoke_approval_token
@@ -570,7 +603,14 @@ def turn_approval_env(
             ws_id = workspace.strip()
     else:
         ws_id = os.environ.get("AGENTS_WORKSPACE", "").strip()
-    token, token_hash = mint_approval_token(ws_id, ttl_sec=ttl_sec)
+    token, token_hash = mint_approval_token(
+        ws_id,
+        ttl_sec=ttl_sec,
+        chat_target=chat_target,
+        conversation=conversation,
+        requester_id=requester_id,
+        requester_provider=requester_provider,
+    )
     extra: dict[str, str] = {"AGENTS_APPROVAL_TOKEN": token}
     relay_url = _resolve_relay_url(config)
     if relay_url:
@@ -579,6 +619,18 @@ def turn_approval_env(
         yield extra
     finally:
         revoke_approval_token(token_hash, is_hash=True)
+
+
+def _approval_binding_kwargs(params: TurnParams) -> dict[str, str]:
+    actor = params.actor if isinstance(params.actor, dict) else {}
+    requester = str(params.user_id or actor.get("user_id") or actor.get("subject") or params.user or "")
+    provider = str(actor.get("provider") or params.channel or "")
+    return {
+        "chat_target": params.chat_target or params.conversation,
+        "conversation": params.conversation,
+        "requester_id": requester,
+        "requester_provider": provider,
+    }
 
 
 def run_loop_turn(
@@ -603,6 +655,11 @@ def run_loop_turn(
     speed: str = "",
     timeout_sec: int = 600,
     interrupt_file: str = "",
+    conversation: str = "",
+    chat_target: str = "",
+    actor: dict[str, Any] | None = None,
+    platform_message_id: str = "",
+    room_mode: bool = False,
 ) -> LoopTurnResult:
     params = TurnParams(
         channel=channel,
@@ -623,6 +680,11 @@ def run_loop_turn(
         thought_level=thought_level,
         speed=speed,
         deliver="buffered",
+        conversation=conversation,
+        chat_target=chat_target or conversation,
+        actor=dict(actor or {}),
+        platform_message_id=platform_message_id,
+        room_mode=room_mode,
     )
     cfg = config or RelayConfig.from_env()
     params, notes, extra = prepare_loop(params, cfg)
@@ -631,7 +693,12 @@ def run_loop_turn(
         extra["AGENTS_INTERRUPT_FILE"] = interrupt_file
     argv = build_loop_argv(params, cfg)
     ttl_sec = max(float(timeout_sec or 0), 300.0) + 60.0 if timeout_sec and timeout_sec > 0 else 3600.0
-    with turn_approval_env(params.workspace, config=cfg, ttl_sec=ttl_sec) as approval_extra:
+    with turn_approval_env(
+        params.workspace,
+        config=cfg,
+        ttl_sec=ttl_sec,
+        **_approval_binding_kwargs(params),
+    ) as approval_extra:
         extra.update(approval_extra)
         argv, env, ws = _container_rewrite(argv, params.workspace, params.workdir, extra)
         if ws is not None:
@@ -657,6 +724,7 @@ def run_loop_turn(
         alias=parsed["alias"],
         returncode=int(proc.returncode),
         stderr=proc.stderr or "",
+        reactions=parsed["reactions"],
     )
 
 
@@ -760,13 +828,18 @@ def _finish_stream(
     error = _stream_failure_reason(returncode, body, stderr_lines)
     if error:
         yield StreamEvent(type="error", text=error, data={"error": error})
+    trailer_data: dict[str, Any] = {}
+    if error:
+        trailer_data["error"] = error
+    if isinstance(meta.get("reactions"), list):
+        trailer_data["reactions"] = [row for row in meta["reactions"] if isinstance(row, dict)]
     yield StreamEvent(
         type="trailer",
         session=str(meta.get("session") or ""),
         user_id=str(meta.get("user_id") or ""),
         alias=str(meta.get("alias") or ""),
         returncode=returncode,
-        data={"error": error} if error else {},
+        data=trailer_data,
     )
 
 
@@ -781,7 +854,12 @@ def iter_loop_stream(
     stream_params = replace(params, deliver="stream")
     argv = build_loop_argv(stream_params, cfg)
     ttl_sec = max(float(timeout_sec or 0), 300.0) + 60.0 if timeout_sec and timeout_sec > 0 else 3600.0
-    with turn_approval_env(params.workspace, config=cfg, ttl_sec=ttl_sec) as approval_extra:
+    with turn_approval_env(
+        params.workspace,
+        config=cfg,
+        ttl_sec=ttl_sec,
+        **_approval_binding_kwargs(params),
+    ) as approval_extra:
         merged_extra = {**dict(extra or {}), **approval_extra}
         proc, _ws = _spawn_stream(
             argv, env=None, workspace=params.workspace, workdir=params.workdir, extra=merged_extra
@@ -882,7 +960,12 @@ def iter_loop_stream_live(
     params, notes, extra = prepare_loop(params, cfg)
     argv = build_loop_argv(replace(params, deliver="stream"), cfg)
     ttl_sec = max(float(timeout_sec or 0), 300.0) + 60.0 if timeout_sec and timeout_sec > 0 else 3600.0
-    with turn_approval_env(params.workspace, config=cfg, ttl_sec=ttl_sec) as approval_extra:
+    with turn_approval_env(
+        params.workspace,
+        config=cfg,
+        ttl_sec=ttl_sec,
+        **_approval_binding_kwargs(params),
+    ) as approval_extra:
         merged_extra = {**dict(extra or {}), **approval_extra}
         proc, _ws = _spawn_stream(
             argv, env=None, workspace=params.workspace, workdir=params.workdir, extra=merged_extra

@@ -28,5 +28,6 @@ def jobs_text(jobs: list[Job]) -> str:
     for job in jobs:
         state = "queued" if not job.running else f"pid {job.pid or '?'}"
         preview = job.preview or ""
-        lines.append(f"• {job.id} {state} — {preview}")
+        actor = f"{job.actor_display}: " if getattr(job, "actor_display", "") else ""
+        lines.append(f"• {job.id} {state} — {actor}{preview}")
     return "\n".join(lines)

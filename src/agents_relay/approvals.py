@@ -126,6 +126,10 @@ def mint_approval_token(
     workspace: str = "",
     *,
     ttl_sec: float = 3600.0,
+    chat_target: str = "",
+    conversation: str = "",
+    requester_id: str = "",
+    requester_provider: str = "",
 ) -> tuple[str, str]:
     """Mint an ephemeral per-turn approval token and register its hash host-side."""
     token = secrets.token_urlsafe(32)
@@ -138,6 +142,15 @@ def mint_approval_token(
         "created_at": now,
         "expires_at": now + ttl,
     }
+    for key, value in (
+        ("chat_target", chat_target),
+        ("conversation", conversation),
+        ("requester_id", requester_id),
+        ("requester_provider", requester_provider),
+    ):
+        text = str(value or "").strip()
+        if text:
+            payload[key] = text
     write_json_atomic(approval_tokens_dir() / f"{token_hash}.json", payload, mode=0o600)
     return token, token_hash
 
@@ -285,6 +298,10 @@ def create_pending(
     *,
     workspace: str = "",
     token_hash: str = "",
+    chat_target: str = "",
+    conversation: str = "",
+    requester_id: str = "",
+    requester_provider: str = "",
     from_mirror: bool = False,
 ) -> dict:
     ident = str(request.get("id") or "")
@@ -315,6 +332,15 @@ def create_pending(
         }
         if token_hash:
             record["token_hash"] = token_hash
+        for key, value in (
+            ("chat_target", chat_target),
+            ("conversation", conversation),
+            ("requester_id", requester_id),
+            ("requester_provider", requester_provider),
+        ):
+            text = str(value or "").strip()
+            if text:
+                record[key] = text
         return record
 
     updated = _mutate(config, ident, _apply)
@@ -336,8 +362,9 @@ def record_decision(
     *,
     status: str,
     note: str,
-    decided_by: int | None,
+    decided_by: int | str | None,
     expected_chat_id: int | None = None,
+    expected_chat_target: str = "",
     from_mirror: bool = False,
     remember: bool = False,
     allow_pattern: str = "",
@@ -354,6 +381,8 @@ def record_decision(
         if current.get("id") != ident:
             return None
         if expected_chat_id is not None and int(current.get("chat_id") or 0) != int(expected_chat_id):
+            return None
+        if expected_chat_target and str(current.get("chat_target") or "") != expected_chat_target:
             return None
         current["status"] = status
         current["note"] = note
