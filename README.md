@@ -39,7 +39,7 @@ Needs `runner.loop` on `PATH` (`LOOP_CMD`, default `python -m runner.loop`). Tha
 | **Telegram Adapter** | Long-poll bot updates with real-time thinking status edits, serialized conversation jobs, reaction feedback, and Approve/Deny callbacks |
 | **Discord Adapter** | Real bot user on the Gateway WebSocket with mention/reply/DM routing, serialized conversation jobs, reaction feedback, slash commands, and Approve/Deny buttons |
 | **Loop Client** | Spawns buffered `runner.loop` subprocess per turn with trailer parsing and repeatable `--attach` |
-| **Outbound Send** | Direct Telegram/Discord push via `agents-relay send` / `agents-relay discord-send` for reminders and notifications |
+| **Outbound Send** | Unified `agents-relay chat send`/`chat react` over canonical ChatTargets, plus legacy `send`/`discord-send` for reminders and notifications |
 | **Approval Gate** | `agents-relay approve` asks an allowlisted chat and blocks on a decision file |
 | **Web Surface** | Cookie login, static assets from `RELAY_STATIC_DIR`, `/v1/chat/stream` with status + deltas, `/v1/chat/stop` |
 
@@ -93,7 +93,9 @@ Machine-readable catalog: `python -m agents_relay --help-json` (do not scrape `-
 | :--- | :--- |
 | `agents-relay serve` | HTTP `/v1/turn`, `/v1/inject` (and `/v1/alert`, `/webhook/alert`). Telegram long-poll if `TELEGRAM_BOT_TOKEN` is set; Discord Gateway if `DISCORD_BOT_TOKEN` is set |
 | `agents-relay serve --no-telegram --no-discord` | HTTP only |
-| `agents-relay send --user <chat_id> --text "..."` | One outbound Telegram message (`--chat-id` alias). Allowlist + token from env |
+| `agents-relay chat send --target <platform:space:channel[:thread]> --text "..."` | One outbound message to a canonical ChatTarget. Allowlist + token from env |
+| `agents-relay chat react --target <platform:space:channel[:thread]> --message-id <id> --emoji "👍"` | Add one expressive reaction to a platform message |
+| `agents-relay send --user <chat_id> --text "..."` | Legacy one outbound Telegram message (`--chat-id` alias). Allowlist + token from env |
 | `agents-relay inject --user <chat_id> --text "..."` | Same inbound handler as poll (thinking edits + final). JSON on stdout. Allowlist + token from env |
 | `agents-relay discord-send --user <channel_id> --text "..."` | One outbound Discord channel message (`--chat-id` alias). Allowlist + token from env |
 | `agents-relay discord-inject --user <channel_id> --text "..."` | Same inbound handler as the Discord Gateway. JSON on stdout. Allowlist + token from env |

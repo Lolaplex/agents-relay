@@ -507,6 +507,7 @@ def send_to_user(
     text: str,
     allowed: tuple[int, ...],
     allow_anyone: bool = False,
+    message_thread_id: int | str | None = None,
 ) -> dict:
     """One-shot outbound Telegram message. Enforces allowlist. No token in errors."""
     if not token:
@@ -517,10 +518,12 @@ def send_to_user(
     if not permitted:
         raise PermissionError("chat_id not in TELEGRAM_ALLOWED_CHAT_IDS")
     html = format_telegram_html(text, ())
-    parts = split_telegram_html(html)
-    last: dict = {}
-    for part in parts or ["(empty)"]:
-        last = send_message(token, chat_id, part, parse_mode="HTML")
+    ids = deliver_html(
+        token,
+        chat_id,
+        html,
+        message_thread_id=message_thread_id,
+    )
     if (text or "").strip():
         try:
             from agents_traces.assemble import record_message
@@ -538,7 +541,7 @@ def send_to_user(
             )
         except Exception:
             pass
-    return last
+    return {"message_id": ids[-1] if ids else "", "message_ids": ids}
 
 
 def send_audio(

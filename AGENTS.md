@@ -7,6 +7,8 @@ Stdlib-first relay: HTTP `/v1/turn`, `/v1/inject`, optional Telegram long-poll, 
 ```bash
 python -m agents_relay --help-json
 agents-relay serve
+agents-relay chat send --target <platform:space:channel[:thread]> --text "hello"
+agents-relay chat react --target <platform:space:channel[:thread]> --message-id <id> --emoji "👍"
 agents-relay send --user <chat_id> --text "hello"
 agents-relay inject --user <chat_id> --text "hello"
 agents-relay discord-send --user <channel_id> --text "hello"

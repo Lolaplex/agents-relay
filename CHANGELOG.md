@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Unified outbound `agents-relay chat send` and `chat react` commands over canonical `platform:space:channel[:thread]` targets, with adapter capability metadata and Telegram/Discord thread-aware delivery. Legacy `send`/`discord-send` commands remain for compatibility.
 - Outbound chat delivery correlation for Telegram, Discord, and approval prompts: send/edit helpers retain platform message ids in part order, a bounded workspace-local `<ws>/relay/msg_map.json` maps them back to session/run/approval context, and first-party `chat_delivery` trace events are recorded when agents-traces is installed.
 - Feedback-only reaction ingress and expressive reaction egress. Discord `MESSAGE_REACTION_*` gateway events and Telegram `message_reaction`/`message_reaction_count` updates record idempotent `chat_reaction` traces without triggering turns or carrying control authority; agent trailer reactions are applied to the triggering platform message, suppress empty reaction-only text bubbles, and fail soft when the platform rejects an emoji.
 - Explicit chat control plane additions: Discord native `/jobs`, `/stop`, `/new`, `/steer`, `/persona`, `/model`, and `/workspace` application commands plus Telegram `setMyCommands` registration and strict leading `bot_command` entity parsing.

@@ -456,9 +456,7 @@ def send_to_user(
     permitted = channel_id in allowed or (not allowed and allow_anyone)
     if not permitted:
         raise PermissionError("channel_id not in DISCORD_ALLOWED_CHANNEL_IDS")
-    last: dict = {}
-    for part in split_discord_markdown(text) or ["(empty)"]:
-        last = send_message(token, channel_id, part)
+    ids = deliver_markdown(token, channel_id, text)
     if (text or "").strip():
         try:
             from agents_traces.assemble import record_message
@@ -477,7 +475,7 @@ def send_to_user(
             )
         except Exception:
             pass
-    return last
+    return {"message_id": ids[-1] if ids else "", "message_ids": ids}
 
 
 def _download_discord_attachment(attachment: dict, dest_dir: Path) -> tuple[Path | None, str]:
