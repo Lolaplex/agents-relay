@@ -32,6 +32,7 @@ from .approvals import (
 from .attachments import MAX_ATTACHMENT_BYTES, apply_notes, read_capped, safe_filename
 from .chat_auth import ChatAccess, access_for_actor, actor_with_member
 from .chat_control import jobs_text, parse_control_command
+from .chat_feedback import reaction_target
 from .chat_types import ChatActor, ConversationRef, actor_display
 from .config import RelayConfig
 from .discord_format import DISCORD_MESSAGE_LIMIT, split_discord_markdown
@@ -46,7 +47,7 @@ _THREAD_TYPES = {10, 11, 12}
 _thread_parent_cache: dict[str, str] = {}
 
 API_BASE = "https://discord.com/api/v10"
-GATEWAY_INTENTS = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15)
+GATEWAY_INTENTS = (1 << 0) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 13) | (1 << 15)
 _THINKING = "_thinking._"
 _THINKING_ANIMATION_SEC = 2.5
 
@@ -186,7 +187,9 @@ def actor_from_message(message: dict) -> ChatActor:
 
 
 def _pref_key(channel_id: int | str, conversation: str = "") -> str:
-    return str(conversation or channel_id)
+    if conversation:
+        return str(conversation)
+    return ConversationRef("discord", "dm", str(channel_id)).key()
 
 
 def _migrate_pref_key(pref_key: str, legacy_channel_id: int | str) -> None:
@@ -314,6 +317,69 @@ def delete_message(token: str, channel_id: int, message_id: int | str) -> dict:
         return {}
 
 
+_SHORTCODE_EMOJI = {
+    "thumbsup": "👍",
+    "+1": "👍",
+    "thumbsdown": "👎",
+    "-1": "👎",
+    "party_face": "🥳",
+    "tada": "🎉",
+    "eyes": "👀",
+    "hourglass": "⌛",
+    "white_check_mark": "✅",
+    "x": "❌",
+    "welp": "🤷",
+}
+_guild_emoji_cache: dict[str, dict[str, str]] = {}
+
+
+def _resolve_discord_emoji(token: str, emoji: str, guild_id: str = "") -> str:
+    raw = str(emoji or "").strip()
+    if not raw:
+        return ""
+    if not (raw.startswith(":") and raw.endswith(":")):
+        return raw
+    name = raw.strip(":")
+    mapped = _SHORTCODE_EMOJI.get(name)
+    if mapped:
+        return mapped
+    guild = str(guild_id or "").strip()
+    if guild:
+        if guild not in _guild_emoji_cache:
+            try:
+                rows = _api_request(token, "GET", f"/guilds/{urllib.parse.quote(guild, safe='')}/emojis", timeout=10, retries=0)
+                _guild_emoji_cache[guild] = {
+                    str(row.get("name") or ""): f"{row.get('name')}:{row.get('id')}"
+                    for row in rows
+                    if isinstance(row, dict) and row.get("name") and row.get("id")
+                } if isinstance(rows, list) else {}
+            except Exception:
+                _guild_emoji_cache[guild] = {}
+        custom = _guild_emoji_cache[guild].get(name)
+        if custom:
+            return custom
+    return ""
+
+
+def add_reaction(token: str, channel_id: int, message_id: int | str, emoji: str, *, guild_id: str = "") -> bool:
+    wire = _resolve_discord_emoji(token, emoji, guild_id)
+    if not wire:
+        return False
+    encoded = urllib.parse.quote(wire, safe="")
+    try:
+        _api_request(
+            token,
+            "PUT",
+            f"/channels/{channel_id}/messages/{message_id}/reactions/{encoded}/@me",
+            timeout=10,
+            retries=0,
+        )
+        return True
+    except Exception:
+        log.warning("discord reaction %r failed on message %s", emoji, message_id)
+        return False
+
+
 def deliver_markdown(
     token: str,
     channel_id: int,
@@ -321,22 +387,30 @@ def deliver_markdown(
     *,
     thinking_id: int | str | None = None,
     components: list[dict] | None = None,
-) -> None:
+) -> list[str]:
+    """Send Markdown parts and return created/edited message ids in part order."""
     parts = split_discord_markdown(text or "")
     if not parts:
         parts = ["(empty)"]
     first, *rest = parts
     sent_first = False
+    ids: list[str] = []
     if thinking_id:
         try:
-            edit_message(token, channel_id, thinking_id, first, components=components)
+            edited = edit_message(token, channel_id, thinking_id, first, components=components)
+            ids.append(str((edited or {}).get("id") or thinking_id))
             sent_first = True
         except Exception:
             sent_first = False
     if not sent_first:
-        send_message(token, channel_id, first, components=components)
+        sent = send_message(token, channel_id, first, components=components)
+        if isinstance(sent, dict) and sent.get("id"):
+            ids.append(str(sent["id"]))
     for part in rest:
-        send_message(token, channel_id, part)
+        sent = send_message(token, channel_id, part)
+        if isinstance(sent, dict) and sent.get("id"):
+            ids.append(str(sent["id"]))
+    return ids
 
 
 def channel_allowed(channel_id: int, config: RelayConfig, *, parent_id: int | str = "") -> bool:
@@ -449,6 +523,62 @@ def _collect_attachments(message: dict, config: RelayConfig) -> tuple[list[str],
     return paths, notes
 
 
+def _workspace_for_pref(pref_key: str):
+    try:
+        return _resolve_ws(pref_key)
+    except Exception:
+        return None
+
+
+def _record_turn_output(
+    *,
+    pref_key: str,
+    conversation: str,
+    session: str,
+    delivery_ids: list[str],
+    reaction_rows: list[dict],
+    run_id: str,
+) -> None:
+    ws = _workspace_for_pref(pref_key)
+    if ws is None:
+        return
+    actor = {"kind": "agent", "provider": "discord"}
+    if delivery_ids:
+        try:
+            from .chat_feedback import record_delivery
+
+            record_delivery(
+                ws,
+                platform="discord",
+                conversation=conversation,
+                session=session,
+                platform_message_ids=delivery_ids,
+                actor=actor,
+                run_id=run_id,
+                producer="discord-adapter",
+            )
+        except Exception:
+            log.warning("discord delivery correlation failed for session %s", session)
+    if reaction_rows:
+        try:
+            from .chat_feedback import record_reaction
+
+            for row in reaction_rows:
+                record_reaction(
+                    ws,
+                    session=session,
+                    action="add",
+                    emoji=str(row.get("emoji") or ""),
+                    actor=actor,
+                    target_message_id=str(row.get("message_id") or ""),
+                    conversation=conversation,
+                    platform="discord",
+                    producer="discord-adapter",
+                )
+        except Exception:
+            log.warning("discord agent reaction trace failed for session %s", session)
+
+
 def inbound_payload(result: LoopTurnResult) -> dict:
     _, err_traces = extract_traces(result.stderr or "")
     traces: list[str] = []
@@ -486,6 +616,8 @@ def handle_inbound_text(
     actor: ChatActor | dict | None = None,
     room_mode: bool = False,
     platform_message_id: str = "",
+    run_id: str = "",
+    steer_file: str = "",
 ) -> LoopTurnResult:
     token = config.discord_bot_token
     if not token:
@@ -549,6 +681,8 @@ def handle_inbound_text(
             runner_kwargs["user_id"] = actor_obj.user_id
         if interrupt_file:
             runner_kwargs["interrupt_file"] = interrupt_file
+        if steer_file:
+            runner_kwargs["steer_file"] = steer_file
         prov_pref, model_pref = _chat_model(pref_key)
         if prov_pref:
             runner_kwargs["provider"] = prov_pref
@@ -566,7 +700,7 @@ def handle_inbound_text(
                 for key, value in runner_kwargs.items()
                 if key not in (
                     "attachments", "on_pid", "persona", "workspace", "interrupt_file", "provider", "model",
-                    "conversation", "chat_target", "actor", "room_mode", "platform_message_id", "user_id",
+                    "conversation", "chat_target", "actor", "room_mode", "platform_message_id", "user_id", "steer_file",
                 )
             }
             try:
@@ -611,9 +745,37 @@ def handle_inbound_text(
         )
 
     anim_done.set()
+    successful_reactions: list[dict] = []
+    guild_id = ""
+    try:
+        guild_id = ConversationRef.parse(conversation).space_id if conversation else ""
+    except ValueError:
+        guild_id = ""
+    for reaction in result.reactions or []:
+        if not isinstance(reaction, dict):
+            continue
+        target_id = reaction_target(reaction, platform_message_id)
+        emoji = str(reaction.get("emoji") or "").strip()
+        if not target_id or not emoji:
+            continue
+        if add_reaction(token, channel_id, target_id, emoji, guild_id=guild_id):
+            successful_reactions.append({"emoji": emoji, "message_id": target_id})
+
+    reaction_only = bool(result.reactions) and not (result.reply or "").strip() and result.returncode == 0
+    delivery_ids: list[str] = []
     if thinking_id:
         delete_message(token, channel_id, thinking_id)
-    deliver_markdown(token, channel_id, reply_text)
+    if not reaction_only:
+        delivery_ids = deliver_markdown(token, channel_id, reply_text) or []
+    if result.session:
+        _record_turn_output(
+            pref_key=pref_key,
+            conversation=chat_target or conversation,
+            session=result.session,
+            delivery_ids=delivery_ids,
+            reaction_rows=successful_reactions,
+            run_id=run_id,
+        )
     return result
 
 
@@ -700,6 +862,8 @@ def process_message(
         actor=actor,
         room_mode=room_mode,
         platform_message_id=str(message.get("id") or ""),
+        run_id=job.id if job is not None else "",
+        steer_file=job.steer_path if job is not None else "",
     )
 
 
@@ -848,6 +1012,24 @@ def _handle_control(
     if name == "jobs":
         deliver_markdown(token, channel_id, jobs_text(registry.list_chat(pref_key)))
         return
+    if name == "steer":
+        requester = actor.user_id or actor.subject if actor is not None else ""
+        active = [job for job in registry.list_chat(pref_key) if job.running]
+        job = active[-1] if active else None
+        allowed = bool(job and (not job.owner_user_id or job.owner_user_id == requester or access.can_manage_room))
+        from .jobs import append_steer
+
+        if job is not None and allowed and append_steer(
+            job,
+            rest,
+            actor_display=actor_display(actor) if actor is not None else "",
+            actor=actor.to_dict() if actor is not None else {},
+        ):
+            body = f"Steering {job.id}."
+        else:
+            body = "No steerable running job."
+        deliver_markdown(token, channel_id, body)
+        return
     job_id = rest.split()[0] if rest else None
     requester = ""
     if actor is not None:
@@ -956,12 +1138,6 @@ def dispatch_message(
     def _run(job: Job) -> None:
         process_message(work_message, config=config, on_turn=on_turn, job=job)
 
-    chat_jobs = reg.list_chat(pref_key)
-    requester = actor.user_id or actor.subject
-    if len(chat_jobs) == 1 and chat_jobs[0].running:
-        running = chat_jobs[0]
-        if not running.owner_user_id or running.owner_user_id == requester or access.can_manage_room:
-            reg.stop(pref_key, running.id, requester_id=requester, is_admin=access.can_manage_room)
     owner_id = actor.user_id or actor.subject
     job = reg.submit(
         pref_key,
@@ -969,6 +1145,7 @@ def dispatch_message(
         _run,
         owner_user_id=owner_id,
         actor_display=actor_display(actor),
+        serial=True,
     )
     if job is None and not reg.closed:
         token = config.discord_bot_token
@@ -977,6 +1154,41 @@ def dispatch_message(
                 send_message(token, channel_id, "Too many messages waiting. Send /jobs or /stop.")
             except Exception:
                 log.warning("failed to send queue-full notice")
+
+
+def application_command_definitions() -> list[dict]:
+    def string_option(name: str, description: str, *, required: bool = False) -> dict:
+        return {"type": 3, "name": name, "description": description, "required": required}
+
+    return [
+        {"type": 1, "name": "jobs", "description": "List running room jobs"},
+        {"type": 1, "name": "stop", "description": "Stop your active job", "options": [string_option("job_id", "Job id to stop")]},
+        {"type": 1, "name": "new", "description": "Start a fresh session", "options": [string_option("text", "First message")]},
+        {"type": 1, "name": "steer", "description": "Steer your active turn", "options": [string_option("text", "Steering message", required=True)]},
+        {"type": 1, "name": "persona", "description": "Show or choose persona", "options": [string_option("value", "Persona id")]},
+        {"type": 1, "name": "model", "description": "Show or choose model", "options": [string_option("value", "provider:model")]},
+        {"type": 1, "name": "workspace", "description": "Show or choose workspace", "options": [string_option("value", "Workspace id or new:name")]},
+    ]
+
+
+def register_application_commands(token: str, application_id: str | int) -> bool:
+    """Best-effort global slash-command registration; gateway operation must not depend on it."""
+    app = str(application_id or "").strip()
+    if not token or not app:
+        return False
+    try:
+        _api_request(
+            token,
+            "PUT",
+            f"/applications/{urllib.parse.quote(app, safe='')}/commands",
+            application_command_definitions(),
+            timeout=15,
+            retries=0,
+        )
+        return True
+    except Exception:
+        log.warning("discord application-command registration failed")
+        return False
 
 
 def approval_components(ident: str) -> list[dict]:
@@ -1081,7 +1293,178 @@ def _approval_access(interaction: dict, config: RelayConfig, record: dict) -> tu
     return actor_with_member(actor, access), access
 
 
-def handle_interaction(interaction: dict, *, config: RelayConfig) -> None:
+def conversation_from_interaction(interaction: dict) -> ConversationRef:
+    channel_id = str(interaction.get("channel_id") or (interaction.get("channel") or {}).get("id") or "")
+    guild_id = str(interaction.get("guild_id") or "")
+    if not guild_id:
+        return ConversationRef("discord", "dm", channel_id)
+    channel = interaction.get("channel") if isinstance(interaction.get("channel"), dict) else {}
+    cache_thread_channel(channel)
+    parent_id = str(channel.get("parent_id") or _thread_parent_cache.get(channel_id, ""))
+    try:
+        ctype = int(channel.get("type") or 0)
+    except (TypeError, ValueError):
+        ctype = 0
+    if parent_id and (ctype in _THREAD_TYPES or channel_id in _thread_parent_cache):
+        return ConversationRef("discord", guild_id, parent_id, channel_id)
+    return ConversationRef("discord", guild_id, channel_id)
+
+
+def _interaction_option(interaction: dict, name: str) -> str:
+    data = interaction.get("data") if isinstance(interaction.get("data"), dict) else {}
+    for row in data.get("options") or []:
+        if isinstance(row, dict) and row.get("name") == name:
+            return str(row.get("value") or "").strip()
+    return ""
+
+
+def _interaction_access(
+    interaction: dict,
+    config: RelayConfig,
+    pref_key: str,
+    room_mode: bool,
+) -> tuple[ChatActor, ChatAccess]:
+    actor = actor_from_interaction(interaction)
+    legacy_dm = not room_mode and user_allowed(actor.subject, config)
+    ws = _workspace_for_pref(pref_key)
+    if ws is None:
+        return actor, ChatAccess(
+            actor=actor,
+            room_mode=room_mode,
+            legacy_dm_fallback=legacy_dm,
+            known_as_configured=room_mode,
+        )
+    access = access_for_actor(ws, actor, room_mode=room_mode, legacy_dm_allowed=legacy_dm)
+    return actor_with_member(actor, access), access
+
+
+def handle_application_command(
+    interaction: dict,
+    *,
+    config: RelayConfig,
+    registry: JobRegistry | None = None,
+    on_turn: Callable[..., LoopTurnResult] | None = None,
+) -> None:
+    interaction_id = str(interaction.get("id") or "")
+    interaction_token = str(interaction.get("token") or "")
+    data = interaction.get("data") if isinstance(interaction.get("data"), dict) else {}
+    name = str(data.get("name") or "").strip().lower()
+
+    def respond(text: str) -> None:
+        respond_interaction(interaction_id, interaction_token, _interaction_ephemeral(text))
+
+    try:
+        channel_id = int(interaction.get("channel_id") or (interaction.get("channel") or {}).get("id") or 0)
+    except (TypeError, ValueError):
+        channel_id = 0
+    if not channel_id:
+        respond("Not allowed")
+        return
+    conv_ref = conversation_from_interaction(interaction)
+    room_mode = bool(interaction.get("guild_id"))
+    conversation = conv_ref.key() if room_mode else ""
+    pref_key = _pref_key(channel_id, conversation)
+    _migrate_pref_key(pref_key, channel_id)
+    parent_id = conv_ref.channel_id if conv_ref.thread_id else ""
+    if not channel_allowed(channel_id, config, parent_id=parent_id):
+        respond("Not allowed")
+        return
+    actor, access = _interaction_access(interaction, config, pref_key, room_mode)
+    if not access.can_chat:
+        respond("Not allowed")
+        return
+    reg = registry or get_registry(config)
+    requester = actor.user_id or actor.subject
+
+    if name in {"workspace", "persona", "model"} and not access.can_manage_room:
+        respond("Not allowed: workspace owners/admins only.")
+        return
+    if name == "jobs":
+        respond(jobs_text(reg.list_chat(pref_key)))
+        return
+    if name == "stop":
+        job_id = _interaction_option(interaction, "job_id") or None
+        stopped = reg.stop(
+            pref_key,
+            job_id,
+            requester_id=requester,
+            is_admin=bool(access.can_manage_room),
+        )
+        if not stopped:
+            body = "No matching job." if job_id else "No running jobs."
+        elif job_id:
+            body = f"Stopped {stopped[0]}."
+        else:
+            body = "Stopped: " + ", ".join(stopped) + "."
+        respond(body)
+        return
+    if name == "workspace":
+        respond(_workspace_text(pref_key, _interaction_option(interaction, "value")))
+        return
+    if name == "persona":
+        respond(_persona_text(pref_key, _interaction_option(interaction, "value"), config))
+        return
+    if name == "model":
+        respond(_model_text(pref_key, _interaction_option(interaction, "value")))
+        return
+    if name == "steer":
+        text = _interaction_option(interaction, "text")
+        active = [job for job in reg.list_chat(pref_key) if job.running]
+        job = active[-1] if active else None
+        allowed = bool(job and (not job.owner_user_id or job.owner_user_id == requester or access.can_manage_room))
+        from .jobs import append_steer
+
+        if job is not None and allowed and append_steer(
+            job,
+            text,
+            actor_display=actor_display(actor),
+            actor=actor.to_dict(),
+        ):
+            respond(f"Steering {job.id}.")
+        else:
+            respond("No steerable running job.")
+        return
+    if name == "new":
+        text = _interaction_option(interaction, "text")
+        content = "/new" + ((" " + text) if text else "")
+        user = (interaction.get("member") or {}).get("user") or interaction.get("user") or {}
+        message = {
+            "id": "",
+            "type": 0,
+            "channel_id": str(channel_id),
+            "guild_id": str(interaction.get("guild_id") or ""),
+            "author": dict(user) if isinstance(user, dict) else {"id": actor.subject},
+            "member": interaction.get("member") if isinstance(interaction.get("member"), dict) else {},
+            "content": content,
+            "attachments": [],
+        }
+
+        def _run(job: Job) -> None:
+            process_message(message, config=config, on_turn=on_turn, job=job)
+
+        job = reg.submit(
+            pref_key,
+            text or "/new",
+            _run,
+            owner_user_id=requester,
+            actor_display=actor_display(actor),
+            serial=True,
+        )
+        respond(f"Started {job.id}." if job is not None else "Too many messages waiting.")
+        return
+    respond("Unknown command")
+
+
+def handle_interaction(
+    interaction: dict,
+    *,
+    config: RelayConfig,
+    registry: JobRegistry | None = None,
+    on_turn: Callable[..., LoopTurnResult] | None = None,
+) -> None:
+    if int(interaction.get("type") or 0) == 2:
+        handle_application_command(interaction, config=config, registry=registry, on_turn=on_turn)
+        return
     if int(interaction.get("type") or 0) != 3:
         return
     interaction_id = str(interaction.get("id") or "")
@@ -1156,6 +1539,137 @@ def handle_interaction(interaction: dict, *, config: RelayConfig) -> None:
     )
 
 
+def conversation_from_reaction(data: dict, config: RelayConfig | None = None) -> ConversationRef:
+    channel_id = str(data.get("channel_id") or "")
+    guild_id = str(data.get("guild_id") or "")
+    if not guild_id:
+        return ConversationRef("discord", "dm", channel_id)
+    parent_id = _thread_parent_cache.get(channel_id, "")
+    if parent_id:
+        return ConversationRef("discord", guild_id, parent_id, channel_id)
+    return ConversationRef("discord", guild_id, channel_id)
+
+
+def actor_from_reaction(data: dict) -> ChatActor:
+    member = data.get("member") if isinstance(data.get("member"), dict) else {}
+    user = member.get("user") if isinstance(member.get("user"), dict) else {}
+    subject = str(data.get("user_id") or user.get("id") or "")
+    return ChatActor(
+        kind="user",
+        provider="discord",
+        subject=subject,
+        username=str(user.get("username") or ""),
+        display_name=str(user.get("global_name") or user.get("display_name") or ""),
+        server_nick=str(member.get("nick") or ""),
+    )
+
+
+def _reaction_emoji(data: dict, *, fallback_all: bool = False) -> dict | str:
+    emoji = data.get("emoji") if isinstance(data.get("emoji"), dict) else {}
+    if emoji:
+        return {
+            "name": str(emoji.get("name") or ""),
+            "id": str(emoji.get("id") or ""),
+            "unicode": "" if emoji.get("id") else str(emoji.get("name") or ""),
+            "animated": bool(emoji.get("animated")),
+        }
+    if fallback_all:
+        return {"name": "all reactions", "key": "all"}
+    return ""
+
+
+def _workspace_and_mapping_for_discord_reaction(channel_id: int, conversation: str, message_id: str):
+    try:
+        from .message_map import lookup_message_mapping_any_conversation
+    except Exception:
+        return None, None
+    keys = [_pref_key(channel_id, conversation)]
+    wanted = str(channel_id)
+    for key in _load_all_prefs():
+        if key in keys:
+            continue
+        try:
+            ref = ConversationRef.parse(str(key))
+        except ValueError:
+            continue
+        if ref.platform == "discord" and wanted in {ref.channel_id, ref.thread_id}:
+            keys.append(str(key))
+    seen_state: set[str] = set()
+    fallback_ws = None
+    for pref_key in keys:
+        ws = _workspace_for_pref(pref_key)
+        if ws is None:
+            continue
+        fallback_ws = fallback_ws or ws
+        state_key = str(ws.relay_state)
+        if state_key in seen_state:
+            continue
+        seen_state.add(state_key)
+        try:
+            target = lookup_message_mapping_any_conversation(
+                ws.relay_state,
+                platform="discord",
+                platform_message_id=message_id,
+            )
+        except Exception:
+            target = None
+        if target and target.get("session"):
+            return ws, target
+    return fallback_ws, None
+
+
+def handle_reaction_event(
+    data: dict,
+    *,
+    config: RelayConfig,
+    action: str,
+    bot_user_id: int = 0,
+) -> object | None:
+    """Record feedback-only Discord reaction facts; reactions never trigger turns."""
+    if not isinstance(data, dict):
+        return None
+    user_id = str(data.get("user_id") or "")
+    if user_id and bot_user_id and user_id == str(bot_user_id):
+        return None
+    channel_raw = data.get("channel_id")
+    message_id = str(data.get("message_id") or "").strip()
+    if not channel_raw or not message_id:
+        return None
+    conv_ref = conversation_from_reaction(data, config)
+    conversation = conv_ref.key()
+    try:
+        channel_id = int(channel_raw)
+    except (TypeError, ValueError):
+        return None
+    ws, target = _workspace_and_mapping_for_discord_reaction(channel_id, conversation, message_id)
+    if ws is None or not target or not target.get("session"):
+        return None
+    conversation = str(target.get("conversation") or conversation)
+
+    if action in {"add", "remove"}:
+        actor = actor_from_reaction(data).to_dict()
+    else:
+        actor = {"kind": "system", "provider": "discord", "subject": str(data.get("guild_id") or "dm")}
+    emoji = _reaction_emoji(data, fallback_all=action == "remove_all")
+    try:
+        from .chat_feedback import record_reaction
+
+        return record_reaction(
+            ws,
+            session=str(target.get("session") or ""),
+            action=action,
+            emoji=emoji,
+            actor=actor,
+            target_message_id=message_id,
+            conversation=conversation,
+            platform="discord",
+            producer="discord-adapter",
+            metadata_extra={"feedback_plane": True, "control_authority": False},
+        )
+    except Exception:
+        return None
+
+
 def run_approve(
     *,
     channel_id: int,
@@ -1221,6 +1735,8 @@ class DiscordEventRouter:
         self.on_turn = on_turn
         self.registry = registry
         self.bot_user_id = 0
+        self.bot_application_id = ""
+        self.commands_registered = False
 
     def dispatch(self, event_type: str, data: dict) -> None:
         try:
@@ -1234,6 +1750,16 @@ class DiscordEventRouter:
                 self.bot_user_id = int((data.get("user") or {}).get("id") or 0)
             except (TypeError, ValueError):
                 self.bot_user_id = 0
+            application = data.get("application") if isinstance(data.get("application"), dict) else {}
+            self.bot_application_id = str(application.get("id") or self.bot_user_id or "")
+            if not self.commands_registered and self.bot_application_id and self.config.discord_bot_token:
+                self.commands_registered = True
+                threading.Thread(
+                    target=register_application_commands,
+                    args=(self.config.discord_bot_token, self.bot_application_id),
+                    name="discord-command-register",
+                    daemon=True,
+                ).start()
             return
         if event_type in {"THREAD_CREATE", "THREAD_UPDATE", "THREAD_DELETE"} and isinstance(data, dict):
             cache_thread_channel(data)
@@ -1256,7 +1782,21 @@ class DiscordEventRouter:
             )
             return
         if event_type == "INTERACTION_CREATE" and isinstance(data, dict):
-            handle_interaction(data, config=self.config)
+            handle_interaction(data, config=self.config, registry=self.registry, on_turn=self.on_turn)
+            return
+        reaction_actions = {
+            "MESSAGE_REACTION_ADD": "add",
+            "MESSAGE_REACTION_REMOVE": "remove",
+            "MESSAGE_REACTION_REMOVE_ALL": "remove_all",
+            "MESSAGE_REACTION_REMOVE_EMOJI": "remove_emoji",
+        }
+        if event_type in reaction_actions and isinstance(data, dict):
+            handle_reaction_event(
+                data,
+                config=self.config,
+                action=reaction_actions[event_type],
+                bot_user_id=self.bot_user_id,
+            )
 
 
 def gateway_ws_url(base: str) -> str:

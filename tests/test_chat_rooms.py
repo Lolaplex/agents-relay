@@ -81,6 +81,31 @@ class TestConversationAndJobs(unittest.TestCase):
             gate.set()
             registry.shutdown()
 
+    def test_dm_pref_keys_are_provider_scoped_and_legacy_positive_ids_shim_to_telegram(self):
+        from agents_relay import discord_adapter, telegram_adapter
+        from agents_relay.jobs import _conversation_key
+
+        discord_key = discord_adapter._pref_key(123)
+        telegram_key = telegram_adapter._pref_key(123)
+        self.assertEqual(discord_key, ConversationRef("discord", "dm", "123").key())
+        self.assertEqual(telegram_key, ConversationRef("telegram", "dm", "123").key())
+        self.assertNotEqual(discord_key, telegram_key)
+        self.assertEqual(_conversation_key(123), telegram_key)
+
+    def test_legacy_dm_preference_row_migrates_to_provider_scoped_key(self):
+        from agents_relay import telegram_adapter
+
+        cfg = _cfg()
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "AGENTS_HOST_DIR": str(Path(tmp) / "host"),
+        }):
+            path = telegram_adapter._prefs_path(cfg)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"123": {"model": "echo:fast"}}), encoding="utf-8")
+            pref_key = telegram_adapter._pref_key(123)
+            telegram_adapter._migrate_pref_key(pref_key, 123, cfg)
+            self.assertEqual(telegram_adapter._chat_model(pref_key, cfg), ("echo", "fast"))
+
     def test_thread_and_parent_preferences_are_independent(self):
         from agents_relay import discord_adapter, telegram_adapter
 

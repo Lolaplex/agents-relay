@@ -101,6 +101,7 @@ def run_loop_turn(
     actor: dict[str, Any] | None = None,
     platform_message_id: str = "",
     room_mode: bool = False,
+    steer_file: str = "",
 ) -> LoopTurnResult:
     cfg = config or RelayConfig.from_env()
     params = TurnParams(
@@ -128,6 +129,7 @@ def run_loop_turn(
         actor=dict(actor or {}),
         platform_message_id=platform_message_id,
         room_mode=room_mode,
+        steer_file=steer_file,
     )
     params, notes, extra = prepare_loop(params, cfg)
     extra = dict(extra or {})

@@ -9,7 +9,7 @@
 
 <p align="center">
   <strong>Stdlib HTTP, Telegram, and Discord relay in front of agents-harness runner.loop.</strong><br>
-  One subprocess per turn. Trailer parsing for session metadata. No identity store, no traces — state stays in the workspace relay dir.
+  One subprocess per turn. Trailer parsing for session metadata. No identity store of its own; when agents-traces is present, chat delivery and reaction feedback are first-party trace events. Relay state stays in the workspace relay dir.
   Approval decisions and downloaded files live in the workspace relay dir (<code>AGENTS_RELAY_DIR</code>, default <code>&lt;ws&gt;/relay</code>).
 </p>
 
@@ -36,15 +36,15 @@ Needs `runner.loop` on `PATH` (`LOOP_CMD`, default `python -m runner.loop`). Tha
 | Component | Responsibility |
 | :--- | :--- |
 | **HTTP Adapter** | Serves `/v1/turn` and `/v1/inject` endpoints with secret header validation |
-| **Telegram Adapter** | Long-poll bot updates with real-time thinking status edits, parallel jobs, and Approve/Deny callbacks |
-| **Discord Adapter** | Real bot user on the Gateway WebSocket with mention/reply/DM routing, parallel jobs, and Approve/Deny buttons |
+| **Telegram Adapter** | Long-poll bot updates with real-time thinking status edits, serialized conversation jobs, reaction feedback, and Approve/Deny callbacks |
+| **Discord Adapter** | Real bot user on the Gateway WebSocket with mention/reply/DM routing, serialized conversation jobs, reaction feedback, slash commands, and Approve/Deny buttons |
 | **Loop Client** | Spawns buffered `runner.loop` subprocess per turn with trailer parsing and repeatable `--attach` |
 | **Outbound Send** | Direct Telegram/Discord push via `agents-relay send` / `agents-relay discord-send` for reminders and notifications |
 | **Approval Gate** | `agents-relay approve` asks an allowlisted chat and blocks on a decision file |
 | **Web Surface** | Cookie login, static assets from `RELAY_STATIC_DIR`, `/v1/chat/stream` with status + deltas, `/v1/chat/stop` |
 
 - **Subprocess Isolation**: One `runner.loop` process per request. No in-process LLM logic.
-- **No harness state**: No identity storage, no traces. Relay files (approvals, inbox) stay in `<ws>/relay` (`AGENTS_RELAY_DIR`).
+- **No harness state of its own**: No identity storage. Relay files (approvals, inbox, message correlation) stay in `<ws>/relay` (`AGENTS_RELAY_DIR`); typed chat feedback/delivery events go to agents-traces when that package is installed.
 - **Streaming Status**: Throttled progress streaming and real-time status edits during long-running tool rounds.
 - **Zero Bloat**: Python standard library (`http.server`, `urllib.request`, `subprocess`) plus `agents-workspace` for the Host/Workspace path contract. The Discord extra adds only `websocket-client` for the persistent Gateway socket.
 
@@ -56,9 +56,10 @@ Needs `runner.loop` on `PATH` (`LOOP_CMD`, default `python -m runner.loop`). Tha
 
 - [x] **HTTP Turn Endpoints (`/v1/turn`, `/v1/inject`)**: Buffered turn execution with secret header validation.
 - [x] **Telegram Long-Poll Gateway**: Bot API updates with real-time thinking status message editing.
-- [x] **Discord Gateway Adapter**: Real bot user with Guild/DM/message-content intents, mention/reply/DM routing, thinking message cleanup, 2000-character Markdown splitting, parallel jobs, and interrupt-and-redirect.
+- [x] **Discord Gateway Adapter**: Real bot user with Guild/DM/message-content/reaction intents, mention/reply/DM routing, thinking message cleanup, 2000-character Markdown splitting, serialized conversation jobs, and native slash commands.
 - [x] **Direct Outbound CLI (`send`, `inject`, `approve`)**: Host-initiated push messages, simulated turns, and Telegram/Discord Approve/Deny for mutating tools.
-- [x] **Parallel chat jobs**: Updates are dispatched off the adapter thread. Per-chat cap (default 3) with a queue. `/jobs`, `/stop`, `/stop <id>` kill the loop process group.
+- [x] **Serialized conversation jobs**: Updates are dispatched off the adapter thread. Different conversations run in parallel; follow-up messages in one conversation queue and start only after the active turn finishes. `/jobs`, `/stop`, `/stop <id>` control the queue/process group, and `/steer <text>` appends explicit mid-turn steering without killing the loop.
+- [x] **Chat reactions**: Discord reaction add/remove events and Telegram `message_reaction`/`message_reaction_count` updates become feedback-only trace events (never turns or approvals). Agent trailer reactions are applied back to the triggering Telegram/Discord message; reaction-only answers do not post an empty text bubble.
 - [x] **Long replies**: Split into several Telegram messages at paragraph boundaries with balanced HTML, or Discord messages with balanced Markdown code fences. No silent limit cut.
 - [x] **Attachments**: Telegram photos/documents, Discord attachments, and `/v1/turn` `attachments` are passed to the loop as `--attach`.
 - [x] **Mobile Formatting**: Automatic Markdown table conversion to Telegram-readable bullet lists.
@@ -98,7 +99,7 @@ Machine-readable catalog: `python -m agents_relay --help-json` (do not scrape `-
 | `agents-relay discord-inject --user <channel_id> --text "..."` | Same inbound handler as the Discord Gateway. JSON on stdout. Allowlist + token from env |
 | `agents-relay approve --user <chat_id> --timeout 300` | Read a tool-approval JSON object on stdin. Send Approve/Deny. Exit 0 approved, 1 denied, 2 timeout or unavailable. One JSON line on stdout: `{"note":"..."}`. Use `--telegram` or `--discord` when both adapters are configured and the numeric target is ambiguous |
 
-Telegram and Discord chats can send `/jobs`, `/stop`, and `/stop <id>` while `serve` is running their adapter. `/stop` kills that conversation's `runner.loop` process group (the loop and child tools that stayed in the group). Discord also supports `/persona`, `/workspace`, and `/model` with the same per-conversation preference store semantics as Telegram. In multi-user rooms, members can stop only their own jobs; `/persona`, `/workspace`, `/model`, approval buttons, and stopping another member's job require a workspace `owner`/`admin` resolved through `known_as(provider, subject)` in `members.json`. Rooms without any `known_as` bindings keep legacy chat access for backward compatibility, but fail closed for those control/approval actions.
+Telegram and Discord chats can send `/jobs`, `/stop`, `/stop <id>`, and `/steer <text>` while `serve` is running their adapter. `/stop` kills that conversation's `runner.loop` process group (the loop and child tools that stayed in the group). `/steer` appends an attributed row to the active job's host-owned `AGENTS_STEER_FILE`; the running loop drains it between model/tool rounds without a process-tree kill. Ordinary follow-up messages queue for the next turn in that conversation instead of interrupting the active turn. Discord also supports native `/jobs`, `/stop`, `/new`, `/steer`, `/persona`, `/workspace`, and `/model` application commands with the same per-conversation preference store semantics as Telegram. In multi-user rooms, members can stop or steer only their own jobs; `/persona`, `/workspace`, `/model`, approval buttons, and stopping/steering another member's job require a workspace `owner`/`admin` resolved through `known_as(provider, subject)` in `members.json`. Rooms without any `known_as` bindings keep legacy chat access for backward compatibility, but fail closed for those control/approval actions.
 
 ---
 
@@ -122,7 +123,7 @@ Telegram and Discord chats can send `/jobs`, `/stop`, and `/stop <id>` while `se
 | `AGENTS_RELAY_ATTACH_DIR` | Only local `/v1/turn` attachment paths under this directory are accepted (default: the relay state dir) |
 | `AGENTS_RELAY_VISION` | `auto` (default), `on`, or `off`. `auto` uses `AGENTS_VISION` if set, otherwise the provider manifest's `vision` / `capabilities`. `on` and `off` are passed to the child as `AGENTS_VISION` |
 | `AGENTS_RELAY_MAX_JOBS` | Global cap on parallel chat turns (default 8) |
-| `AGENTS_RELAY_MAX_JOBS_PER_CHAT` | Parallel turns per chat before extra messages queue (default 3, queue cap 20) |
+| `AGENTS_RELAY_MAX_JOBS_PER_CHAT` | Legacy concurrency cap for non-serialized `JobRegistry` users (default 3). Telegram/Discord conversation turns are serialized regardless; extra messages queue (queue cap 20) |
 | `AGENTS_RELAY_WAIT_TEXT` | Telegram placeholder while a turn runs (default `One moment …`). Status and fallback lines are English |
 | `RELAY_HOST` / `RELAY_PORT` | Bind (default `127.0.0.1:8787`; `GATEWAY_HOST` / `GATEWAY_PORT` fallbacks) |
 | `AGENTS_RELAY_WEB_DIR` | Static dir for `GET /app/` (default: bundled `agents_relay/web/` herd PWA) |
@@ -134,13 +135,13 @@ Telegram and Discord chats can send `/jobs`, `/stop`, and `/stop <id>` while `se
 
 `POST /v1/turn` accepts `attachments`: a list of `{"path": "/abs/file", "mime": "image/png"}`, `{"url": "https://...", "mime": "..."}`, or `{"data": "<base64>", "mime": "...", "name": "shot.png"}`. A local `path` must already exist and must resolve inside `AGENTS_RELAY_ATTACH_DIR` (default: the relay state dir). Paths outside that directory are rejected with HTTP 400. `url` must be `http` or `https`. Downloads, inline data, Telegram files, and Discord files are capped at 20 MB. When `mime` is set, the saved file extension matches it (`image/jpeg` → `.jpg`) so the harness can infer the type. A file that fails to land is named in the reply.
 
-Each accepted file is copied into the session workdir at `<workdir>/.relay-inbox/<generated-name>` and that copy is the `--attach` path. The copy is a regular file under that directory only: generated name, no symlink follow, same 20 MB cap. The directory's `.gitignore` is `*`, so a `git add` in the workdir does not commit the copies. Workdir file tools can still read them. The relay inbox keeps the original. With no session workdir, the inbox directory is added to the child `AGENTS_WORKDIR_ALLOW` instead. Photos and documents from Telegram and attachments from Discord take the same path. The loop `--user` for a Telegram or Discord turn is the numeric chat/channel id so `AGENTS_APPROVAL_CMD` can substitute `{user}`.
+Each accepted file is copied into the session workdir at `<workdir>/.relay-inbox/<generated-name>` and that copy is the `--attach` path. The copy is a regular file under that directory only: generated name, no symlink follow, same 20 MB cap. The directory's `.gitignore` is `*`, so a `git add` in the workdir does not commit the copies. Workdir file tools can still read them. The relay inbox keeps the original. With no session workdir, the inbox directory is added to the child `AGENTS_WORKDIR_ALLOW` instead. Photos and documents from Telegram and attachments from Discord take the same path. The loop `--user` for a Telegram or Discord turn is the real sender's provider-scoped subject; room turns also carry canonical conversation/chat-target/actor metadata so `AGENTS_APPROVAL_CMD` can substitute `{user}` while the host pins `{chat_target}`.
 
 Image parts are decided by the harness from `AGENTS_VISION` and the provider manifest (`vision: true` or `capabilities` containing `vision`). `AGENTS_RELAY_VISION=on|off` forces that flag for the child. When an image arrives and vision is off or the manifest does not claim it, the reply says the image was not shown and lists the path. A per-model catalog (for example which OpenRouter ids accept images) belongs on the provider manifest or in `AGENTS_VISION`, not in this package.
 
 `approve --user` may be a non-numeric turn id (HTTP defaults to `anonymous`). Then the prompt goes to `AGENTS_RELAY_APPROVER`, or to the only entry in the selected adapter's allowlist when that list has exactly one target. Otherwise approve exits 2 and prints `{"note":"..."}`. A numeric `--user` is used as given. When both Telegram and Discord are configured, a numeric id present in exactly one adapter allowlist selects that adapter; use `--telegram` or `--discord` for an overlap or non-obvious target.
 
-`approve` and `serve` must share `AGENTS_RELAY_DIR` on the same host. The Telegram poll loop answers `callback_query`; the Discord gateway answers button interactions. Only allowlisted user ids can press Approve or Deny. In a private Telegram chat that id is the chat id. In a Telegram group, list both the group chat id and the approving user id. Discord always uses `DISCORD_ALLOWED_USER_IDS` for the pressing user independently of the target channel unless `AGENTS_RELAY_ALLOW_ANYONE=1`.
+`approve` and `serve` must share `AGENTS_RELAY_DIR` on the same host. The Telegram poll loop answers `callback_query`; the Discord gateway answers button interactions. Legacy single-user DMs keep the allowlisted-user approval path when no `known_as` bindings exist. In multi-user rooms, only workspace `owner`/`admin` members resolved through `known_as(provider, subject)` can press Approve or Deny; the host-bound approval target must also match the channel/thread/topic where the button was pressed.
 
 ### Discord bot setup
 
@@ -155,7 +156,9 @@ DISCORD_REQUIRE_MENTION=1   # recommended for shared guild channels
 agents-relay serve
 ```
 
-The adapter requests Guilds, Guild Messages, Direct Messages, and Message Content intents. In guild channels it responds to every message when `DISCORD_REQUIRE_MENTION=0`; with `1` it responds to direct mentions and replies to the bot. DMs are always addressed. Replies land as normal bot-user messages, not webhook pseudo-users, so the bot has real Discord presence and mention autocomplete as one identity.
+The adapter requests Guilds, Guild Messages, Direct Messages, Message Content, and guild/DM reaction intents. In guild channels it responds to every message when `DISCORD_REQUIRE_MENTION=0`; with `1` it responds to direct mentions and replies to the bot. DMs are always addressed. Replies land as normal bot-user messages, not webhook pseudo-users, so the bot has real Discord presence and mention autocomplete as one identity. On gateway READY it best-effort bulk-registers the slash commands listed above. Reaction events are feedback-only: they are correlated through `<ws>/relay/msg_map.json` into `chat_reaction` traces when agents-traces is installed and never trigger a model turn.
+
+Telegram registers the same command menu best-effort through `setMyCommands` and subscribes to `message_reaction`/`message_reaction_count`. Telegram only delivers attributed reaction updates when the bot is a chat administrator and never delivers bot-authored reactions as ingress; `message_reaction_count` is anonymous aggregate feedback with zero control authority.
 
 HTTP secret headers supported: `X-Relay-Secret`, `Relay-Secret`, `X-Gateway-Secret`, `Gateway-Secret`; `Authorization: Bearer` works too. The relay secret is never read from query params (the one query-token exception is `GET /?token=<web_token>`, which mints the HttpOnly cookie and redirects — see [Web surface](#web-surface)). Paired-device bearer tokens (scoped, revocable via `DELETE /v1/hub/devices/<id>`) and the web `relay_web` cookie authorize the same agent-facing surface, while credential minting/management and admin routes stay operator-only.
 

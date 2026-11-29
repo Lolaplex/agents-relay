@@ -513,6 +513,11 @@ class TestWebSessionSteer(_W6Base):
             )
             self.assertEqual(entry["steer_queue"][0]["text"],
                              "focus on the failing test")
+            steer_path = Path(entry["steer_path"])
+            rows = [json.loads(line) for line in steer_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(rows[0]["text"], "focus on the failing test")
+            self.assertEqual(rows[0]["kind"], "steering")
+            self.assertEqual(rows[0]["actor"]["provider"], "web")
             gate.set()
             thread.join(timeout=5)
             self.assertFalse(thread.is_alive())

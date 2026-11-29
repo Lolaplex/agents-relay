@@ -6,6 +6,7 @@ disk and is not stored under ~/.agents. Shutdown kills each process tree.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import signal
@@ -72,13 +73,24 @@ def _signal_pid(pid: int) -> None:
 
 
 def _conversation_key(chat: int | str) -> str:
-    """Canonical registry key. Bare integers remain legacy DM keys."""
+    """Canonical registry key; bare positive integers are legacy Telegram DMs.
+
+    Discord snowflakes are positive integers too, so production adapters always
+    submit provider-scoped conversation keys. The positive-integer shim exists
+    only for the pre-Discord Telegram/API callers that used bare numeric keys.
+    """
     text = str(chat)
     try:
         from .chat_types import ConversationRef
 
         if ":" in text:
             return ConversationRef.parse(text).key()
+        try:
+            numeric = int(text)
+        except (TypeError, ValueError):
+            numeric = 0
+        if numeric > 0:
+            return ConversationRef("telegram", "dm", str(numeric)).key()
     except Exception:
         pass
     return text
@@ -93,12 +105,14 @@ class Job:
         *,
         owner_user_id: str = "",
         actor_display: str = "",
+        serial: bool = False,
     ) -> None:
         self.id = job_id
         self.chat_id = chat_id
         self.conversation_key = _conversation_key(chat_id)
         self.owner_user_id = str(owner_user_id or "")
         self.actor_display = str(actor_display or "")
+        self.serial = bool(serial)
         self.preview = preview
         self.pid: int | None = None
         self.running = False
@@ -112,6 +126,34 @@ class Job:
         self.pid = int(pid)
         if self.cancel.is_set() and self.pid > 0:
             kill_process_tree(self.pid)
+
+
+def append_steer_row(path: str | Path, text: str, *, actor_display: str = "", actor: dict | None = None) -> bool:
+    body = str(text or "").strip()
+    if not body or not str(path or ""):
+        return False
+    row = {
+        "ts": time.time(),
+        "kind": "steering",
+        "text": body,
+        "actor_display": str(actor_display or ""),
+        "actor": dict(actor or {}),
+    }
+    try:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def append_steer(job: Job, text: str, *, actor_display: str = "", actor: dict | None = None) -> bool:
+    """Append one attributed steering row for a running job's host-owned steer file."""
+    if not job.steer_path or not job.running or job.cancel.is_set():
+        return False
+    return append_steer_row(job.steer_path, text, actor_display=actor_display, actor=actor)
 
 
 class JobRegistry:
@@ -154,6 +196,7 @@ class JobRegistry:
         *,
         owner_user_id: str = "",
         actor_display: str = "",
+        serial: bool = False,
     ) -> Job | None:
         """Start `fn(job)` or queue it. None when the per-conversation queue is full or closed."""
         key = _conversation_key(chat_id)
@@ -166,12 +209,13 @@ class JobRegistry:
                 (preview or "")[:80],
                 owner_user_id=owner_user_id,
                 actor_display=actor_display,
+                serial=serial,
             )
             if self._interrupt_dir is not None:
                 job.interrupt_path = str(self._interrupt_dir / f"{job.id}.interrupt")
                 job.steer_path = str(self._interrupt_dir / f"{job.id}.steer.jsonl")
             self._jobs[job.id] = job
-            if self._can_start_locked(key):
+            if self._can_start_locked(key, serial=serial):
                 self._mark_running_locked(job)
                 start_now = True
             else:
@@ -290,12 +334,14 @@ class JobRegistry:
                 return ident
         return uuid.uuid4().hex[:8]
 
-    def _can_start_locked(self, chat_key: str) -> bool:
-        running_chat = sum(
-            1 for job in self._jobs.values()
+    def _can_start_locked(self, chat_key: str, *, serial: bool = False) -> bool:
+        running = [
+            job for job in self._jobs.values()
             if job.conversation_key == chat_key and job.running
-        )
-        return running_chat < self.max_per_chat and self._running < self.max_global
+        ]
+        if running and (serial or any(job.serial for job in running)):
+            return False
+        return len(running) < self.max_per_chat and self._running < self.max_global
 
     def _mark_running_locked(self, job: Job) -> None:
         job.running = True
@@ -311,7 +357,7 @@ class JobRegistry:
             idx = (self._rr + offset) % len(chats)
             chat_id = chats[idx]
             queue = self._queues.get(chat_id)
-            if not queue or not self._can_start_locked(chat_id):
+            if not queue or not self._can_start_locked(chat_id, serial=queue[0][0].serial):
                 continue
             while queue:
                 job, fn = queue.popleft()

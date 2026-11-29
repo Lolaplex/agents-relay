@@ -84,6 +84,7 @@ class TurnParams:
     actor: dict[str, Any] = field(default_factory=dict)
     platform_message_id: str = ""
     room_mode: bool = False
+    steer_file: str = ""
 
 
 @dataclass
@@ -430,6 +431,8 @@ def prepare_loop(params: TurnParams, config: RelayConfig) -> tuple[TurnParams, l
         extra["AGENTS_CHAT_TARGET"] = params.chat_target
     if params.conversation:
         extra["AGENTS_CONVERSATION"] = params.conversation
+    if params.steer_file:
+        extra["AGENTS_STEER_FILE"] = params.steer_file
     if prepared.allow_root:
         extra["AGENTS_WORKDIR_ALLOW"] = prepared.allow_root
     updated = replace(
@@ -660,6 +663,7 @@ def run_loop_turn(
     actor: dict[str, Any] | None = None,
     platform_message_id: str = "",
     room_mode: bool = False,
+    steer_file: str = "",
 ) -> LoopTurnResult:
     params = TurnParams(
         channel=channel,
@@ -685,6 +689,7 @@ def run_loop_turn(
         actor=dict(actor or {}),
         platform_message_id=platform_message_id,
         room_mode=room_mode,
+        steer_file=steer_file,
     )
     cfg = config or RelayConfig.from_env()
     params, notes, extra = prepare_loop(params, cfg)

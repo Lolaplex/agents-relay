@@ -1405,6 +1405,7 @@ class TurnHandler(BaseHTTPRequestHandler):
         )
 
         if is_async:
+            from .chat_types import ConversationRef
             from .jobs import Job, get_registry
             from .telegram_adapter import chat_allowed, handle_inbound_text
 
@@ -1418,6 +1419,13 @@ class TurnHandler(BaseHTTPRequestHandler):
             reg = get_registry(cfg)
 
             def _run(job: Job) -> None:
+                room_mode = chat_id < 0
+                conv_ref = ConversationRef(
+                    "telegram",
+                    str(chat_id) if room_mode else "dm",
+                    str(chat_id),
+                )
+                conversation = conv_ref.key() if room_mode else ""
                 handle_inbound_text(
                     chat_id=chat_id,
                     text=stripped,
@@ -1426,9 +1434,22 @@ class TurnHandler(BaseHTTPRequestHandler):
                     user=str(chat_id),
                     on_pid=job.bind_pid,
                     cancelled=job.cancel.is_set,
+                    interrupt_file=job.interrupt_path,
+                    steer_file=job.steer_path,
+                    conversation=conversation,
+                    chat_target=conv_ref.key(),
+                    room_mode=room_mode,
                 )
 
-            job = reg.submit(chat_id, stripped[:80], _run)
+            job_key = ConversationRef("telegram", str(chat_id), str(chat_id)).key() if chat_id < 0 else chat_id
+            job = reg.submit(
+                job_key,
+                stripped[:80],
+                _run,
+                owner_user_id="system:http-inject",
+                actor_display="inject",
+                serial=True,
+            )
             if job is None:
                 self.send_error(429, "job queue full")
                 return
@@ -3275,12 +3296,32 @@ class TurnHandler(BaseHTTPRequestHandler):
             requester_id=tok_requester,
             requester_provider=tok_requester_provider,
         )
+        def _record_prompt_delivery(platform: str, target: str, message_ids: list[str]) -> None:
+            if not message_ids or not target or not tok_ws:
+                return
+            try:
+                from .chat_feedback import record_delivery
+                from .workspaces import get_workspace
+
+                record_delivery(
+                    get_workspace(tok_ws),
+                    platform=platform,
+                    conversation=target,
+                    session=str(req_payload.get("session") or ""),
+                    platform_message_ids=message_ids,
+                    actor={"kind": "system", "provider": platform},
+                    approval_id=ident,
+                    producer="http-adapter",
+                )
+            except Exception:
+                log.warning("approval %s delivery correlation failed for %s", platform, ident)
+
         if tg_chat:
             def _send_telegram_prompt() -> None:
                 try:
-                    from .telegram_adapter import send_message
+                    from .telegram_adapter import _telegram_message_id, send_message
 
-                    send_message(
+                    sent = send_message(
                         cfg.telegram_bot_token,
                         tg_chat,
                         format_approval_html(req_payload),
@@ -3292,6 +3333,8 @@ class TurnHandler(BaseHTTPRequestHandler):
                             else None
                         ),
                     )
+                    mid = _telegram_message_id(sent)
+                    _record_prompt_delivery("telegram", prompt_target, [mid] if mid else [])
                 except Exception:
                     log.warning("approval telegram prompt failed for %s", ident)
 
@@ -3301,12 +3344,14 @@ class TurnHandler(BaseHTTPRequestHandler):
                 try:
                     from .discord_adapter import approval_components, format_approval_markdown, send_message as discord_send_message
 
-                    discord_send_message(
+                    sent = discord_send_message(
                         cfg.discord_bot_token,
                         discord_channel,
                         format_approval_markdown(req_payload),
                         components=approval_components(ident),
                     )
+                    mid = str((sent or {}).get("id") or "") if isinstance(sent, dict) else ""
+                    _record_prompt_delivery("discord", prompt_target, [mid] if mid else [])
                 except Exception:
                     log.warning("approval discord prompt failed for %s", ident)
 
