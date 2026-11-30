@@ -329,6 +329,34 @@ def _is_runner_loop_cmd(argv: list[str]) -> bool:
     )
 
 
+def _synced_persona_system_append(params: TurnParams) -> str:
+    """Prompt fragment for a persona that exists only in store.db.
+
+    The harness resolves personas from disk manifests. Synced personas must
+    not be written back merely because they arrived, so the relay passes
+    their portable ``system_append`` through runner.loop's existing
+    ``--system`` instruction channel instead. Local/package personas still
+    use the harness's normal manifest resolution."""
+    if not params.persona:
+        return ""
+    try:
+        from agents_workspace import Host
+
+        host = Host.from_env()
+        if params.workspace:
+            ws = host.workspace(params.workspace)
+        else:
+            ws = host.select_workspace(env=dict(os.environ))
+        from .workspaces import get_persona
+
+        row = get_persona(ws, params.persona)
+    except Exception:  # noqa: BLE001 - turn construction must stay total
+        return ""
+    if not isinstance(row, dict) or row.get("synced") is not True:
+        return ""
+    return str(row.get("system_append") or "").strip()
+
+
 def build_loop_argv(params: TurnParams, config: RelayConfig) -> list[str]:
     provider, model = _resolve_provider_and_model(params, config)
     argv = list(config.loop_cmd)
@@ -384,6 +412,10 @@ def build_loop_argv(params: TurnParams, config: RelayConfig) -> list[str]:
         argv.extend(["--project", params.project])
     if params.persona:
         argv.extend(["--persona", params.persona])
+        if runner_loop:
+            system_append = _synced_persona_system_append(params)
+            if system_append:
+                argv.extend(["--system", system_append])
     for path in params.attachments:
         if path:
             argv.extend(["--attach", str(path)])

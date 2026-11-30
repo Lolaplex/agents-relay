@@ -25,6 +25,9 @@ WS_PERSONA_FIELDS = frozenset(
         "memory",
     }
 )
+# Portable projection metadata outside the harness write schema. API
+# updates may not set them, but a synced local override must not drop them.
+_SYNCED_PERSONA_KEEP_FIELDS = frozenset({"model", "provider"})
 
 
 def invalidate_workspace_read_cache() -> None:
@@ -158,39 +161,116 @@ def patch_workspace(ws_id: str, payload: dict) -> dict:
 ws_policy_changed_fn = None
 
 
+def _synced_persona_state(ws: Workspace) -> dict:
+    """Live/tombstoned persona projection; absent store/deps mean empty."""
+    try:
+        from .storeproj import synced_personas
+
+        return synced_personas(ws)
+    except Exception:
+        return {"live": {}, "dead": set()}
+
+
+def _synced_persona_row(persona_id: str, attrs: dict) -> dict:
+    """Persona-manifest-shaped row for a synced-only persona."""
+    row = {"id": persona_id}
+    try:
+        doc = json.loads(str(attrs.get("json") or ""))
+    except json.JSONDecodeError:
+        doc = None
+    if isinstance(doc, dict):
+        row.update(doc)
+        row["id"] = persona_id
+    for key in ("name", "role", "model", "provider"):
+        value = str(attrs.get(key) or "")
+        if value:
+            row[key] = value
+    prompt = str(attrs.get("prompt") or "")
+    if prompt:
+        # persona:prompt is the sync canonical form; system_append is the
+        # manifest/API field the current relay and harness consume. Expose
+        # both on read-only synced rows so either vocabulary round-trips.
+        row["prompt"] = prompt
+        row["system_append"] = prompt
+    return row
+
+
+def _merge_persona_row(persona_id: str, disk_row: dict | None,
+                       synced_attrs: dict | None) -> dict:
+    """Synced fields fill gaps; local disk values win on conflicts."""
+    if synced_attrs:
+        row = _synced_persona_row(persona_id, synced_attrs)
+    else:
+        row = {"id": persona_id}
+    if disk_row is not None:
+        row.update(disk_row)
+        row.setdefault("id", persona_id)
+    return row
+
+
 def list_personas(ws: Workspace) -> list[dict]:
-    """Persona manifests under ``<ws>/personas/<id>/persona.json``."""
+    """Local persona manifests unioned with live synced ``persona:*`` rows.
+
+    Disk wins conflicts as the local override; ``persona:deleted`` synced
+    tombstones suppress both disk and projected rows. Synced-only rows carry
+    ``synced: True`` so clients can distinguish them from local manifests.
+    """
     root = Path(ws.personas)
-    if not root.is_dir():
-        return []
+    disk_rows = []
+    if root.is_dir():
+        for entry in sorted(root.iterdir()):
+            manifest = entry / "persona.json"
+            if not (entry.is_dir() and manifest.is_file()):
+                continue
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(data, dict):
+                data.setdefault("id", entry.name)
+                disk_rows.append(data)
+    synced = _synced_persona_state(ws)
+    dead = synced.get("dead") or set()
+    live = synced.get("live") or {}
+    disk_by_id: dict[str, dict] = {}
+    for row in disk_rows:
+        pid = str(row.get("id") or "")
+        if pid and pid not in dead:
+            disk_by_id[pid] = row
     rows = []
-    for entry in sorted(root.iterdir()):
-        manifest = entry / "persona.json"
-        if not (entry.is_dir() and manifest.is_file()):
+    for pid, disk_row in disk_by_id.items():
+        rows.append(_merge_persona_row(pid, disk_row, live.get(pid)))
+    for pid in sorted(live):
+        if pid in disk_by_id:
             continue
-        try:
-            data = json.loads(manifest.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if isinstance(data, dict):
-            data.setdefault("id", entry.name)
-            rows.append(data)
+        row = _merge_persona_row(pid, None, live[pid])
+        row["synced"] = True
+        rows.append(row)
     return rows
 
 
 def get_persona(ws: Workspace, persona_id: str) -> dict | None:
     _valid_id(persona_id)
     manifest = Path(ws.personas) / persona_id / "persona.json"
-    if not manifest.is_file():
+    disk_row = None
+    if manifest.is_file():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = None
+        if isinstance(data, dict):
+            data.setdefault("id", persona_id)
+            disk_row = data
+    synced = _synced_persona_state(ws)
+    if persona_id in (synced.get("dead") or set()):
         return None
-    try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    attrs = (synced.get("live") or {}).get(persona_id)
+    if disk_row is None and attrs is None:
         return None
-    if not isinstance(data, dict):
-        return None
-    data.setdefault("id", persona_id)
-    return data
+    row = _merge_persona_row(persona_id, disk_row, attrs)
+    if disk_row is None:
+        row["synced"] = True
+    return row
 
 
 def create_persona(ws: Workspace, persona_id: str, body: dict | None = None) -> dict:
@@ -215,7 +295,16 @@ def create_persona(ws: Workspace, persona_id: str, body: dict | None = None) -> 
             json.dumps(existing, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         invalidate_workspace_read_cache()
         return existing
-    data = dict(updates)
+    # A synced-only persona becomes a local override on first edit. Seed
+    # the override from the synced row so a partial update does not erase
+    # the peer's other portable manifest fields.
+    data: dict = {}
+    synced = get_persona(ws, persona_id)
+    if synced is not None:
+        keep = WS_PERSONA_FIELDS | _SYNCED_PERSONA_KEEP_FIELDS
+        data.update((k, v) for k, v in synced.items()
+                    if k in keep and k != "id")
+    data.update(updates)
     data["id"] = persona_id
     pdir.mkdir(parents=True, exist_ok=True)
     manifest.write_text(
@@ -230,7 +319,7 @@ def delete_persona(ws: Workspace, persona_id: str, *, hard: bool = False) -> Pat
     removed dir; None when the persona does not exist."""
     _valid_id(persona_id)
     pdir = Path(ws.personas) / persona_id
-    if not pdir.is_dir():
+    if not (pdir / "persona.json").is_file():
         return None
     if hard:
         shutil.rmtree(pdir)

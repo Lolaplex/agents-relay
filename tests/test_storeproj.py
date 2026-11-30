@@ -10,10 +10,11 @@ from agents_store.ingest import ingest  # noqa: E402
 from agents_workspace import Host  # noqa: E402
 
 from agents_relay.storeproj import (  # noqa: E402
-    synced_dead, synced_messages, synced_sessions, tombstone_session,
-    union_events)
+    synced_dead, synced_messages, synced_personas, synced_sessions,
+    tombstone_session, union_events)
 from agents_relay.workspaces import (  # noqa: E402
-    delete_session, get_session, list_sessions)
+    create_persona, delete_persona, delete_session, get_persona, get_session,
+    list_personas, list_sessions)
 
 ATTRS = {
     "msg:session": ("text", "one"),
@@ -38,6 +39,14 @@ ATTRS = {
     "frame:ts": ("instant", "one"),
     "frame:host": ("text", "one"),
     "frame:retired": ("bool", "one"),
+    "persona:id": ("text", "one"),
+    "persona:json": ("text", "one"),
+    "persona:name": ("text", "one"),
+    "persona:role": ("text", "one"),
+    "persona:prompt": ("text", "one"),
+    "persona:model": ("text", "one"),
+    "persona:provider": ("text", "one"),
+    "persona:deleted": ("bool", "one"),
 }
 
 
@@ -83,6 +92,24 @@ def _bind(conn, sid, *, host="hostA", branch="feat/x", wip=True, seq=99):
     ])
 
 
+def _persona(conn, pid, *, seq, name="", role="", prompt="", model="",
+             provider="", deleted=False, doc=None):
+    e = f"persona:{pid}"
+    datoms = [(e, "persona:id", pid, True)]
+    if doc is not None:
+        datoms.append((e, "persona:json", json.dumps(doc), True))
+    for attr, value in (
+            ("persona:name", name), ("persona:role", role),
+            ("persona:prompt", prompt), ("persona:model", model),
+            ("persona:provider", provider)):
+        if value:
+            datoms.append((e, attr, value, True))
+    if deleted:
+        datoms.append((e, "persona:deleted", "true", True))
+    ingest(conn, f"proj@hostA:persona:{pid}", seq,
+           _hlc("2026-11-22T12:00:00Z"), datoms)
+
+
 @pytest.fixture
 def ws(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTS_HOST_DIR", str(tmp_path / "host"))
@@ -97,6 +124,155 @@ def store_db(ws):
     _domain(conn)
     yield conn
     conn.close()
+
+
+def test_synced_only_persona_lists(ws, store_db):
+    _persona(store_db, "ops", seq=1, name="Ops", role="operations",
+             prompt="be terse", model="k2", provider="openrouter",
+             doc={"name": "Ops", "system_append": "be terse",
+                  "notes": "unflattened", "accepts_messages": False})
+    rows = list_personas(ws)
+    row = next(r for r in rows if r["id"] == "ops")
+    assert row["synced"] is True
+    assert row["name"] == "Ops"
+    assert row["role"] == "operations"
+    assert row["system_append"] == "be terse"
+    assert row["model"] == "k2"
+    assert row["provider"] == "openrouter"
+    assert row["notes"] == "unflattened"
+    assert row["accepts_messages"] is False
+    assert synced_personas(ws)["live"]["ops"]["prompt"] == "be terse"
+    got = get_persona(ws, "ops")
+    assert got is not None
+    assert got["synced"] is True
+    assert got["system_append"] == "be terse"
+
+
+def test_persona_tombstone_suppresses_disk_persona(ws, store_db):
+    assert any(r["id"] == "default" for r in list_personas(ws))
+    _persona(store_db, "default", seq=1, deleted=True)
+    assert "default" in synced_personas(ws)["dead"]
+    assert all(r["id"] != "default" for r in list_personas(ws))
+    assert get_persona(ws, "default") is None
+
+
+def test_disk_and_synced_persona_merge_without_duplicate(ws, store_db):
+    pdir = ws.personas / "ops"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "persona.json").write_text(json.dumps(
+        {"id": "ops", "name": "Local Ops", "role": "local"}) + "\n",
+        encoding="utf-8")
+    _persona(store_db, "ops", seq=1, name="Synced Ops",
+             role="synced", prompt="remote prompt", provider="synced-prov")
+    rows = [r for r in list_personas(ws) if r["id"] == "ops"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["name"] == "Local Ops"       # disk wins conflicts
+    assert row["role"] == "local"
+    assert row["system_append"] == "remote prompt"  # synced fills gaps
+    assert row["provider"] == "synced-prov"
+    assert "synced" not in row
+    got = get_persona(ws, "ops")
+    assert got is not None
+    assert got["name"] == "Local Ops"
+    assert got["system_append"] == "remote prompt"
+
+
+def test_edit_synced_persona_seeds_local_override(ws, store_db):
+    _persona(store_db, "ops", seq=1, name="Ops", role="remote",
+             prompt="be terse", model="k2", provider="openrouter",
+             doc={"name": "Ops", "notes": "keep me",
+                  "accepts_messages": False})
+    row = create_persona(ws, "ops", {"role": "local"})
+    assert row["role"] == "local"
+    assert row["name"] == "Ops"
+    assert row["system_append"] == "be terse"
+    assert row["model"] == "k2"
+    assert row["provider"] == "openrouter"
+    assert row["notes"] == "keep me"
+    assert row["accepts_messages"] is False
+    assert "synced" not in row
+    disk = json.loads((ws.personas / "ops" / "persona.json").read_text(
+        encoding="utf-8"))
+    assert disk == row
+
+
+def test_synced_only_persona_delete_does_not_fake_tombstone(ws, store_db):
+    _persona(store_db, "ops", seq=1, name="Ops")
+    # Chat/job bookkeeping may create the persona directory without ever
+    # creating persona.json. Archiving that directory must not pretend the
+    # synced persona itself was deleted — no tombstone would propagate.
+    (ws.personas / "ops" / "sessions").mkdir(parents=True)
+    assert delete_persona(ws, "ops") is None
+    assert get_persona(ws, "ops") is not None
+
+
+def test_synced_persona_prompt_reaches_loop_argv(ws, store_db):
+    _persona(store_db, "ops", seq=1, prompt="be terse")
+    from agents_relay.config import RelayConfig
+    from agents_relay.turn import TurnParams, build_loop_argv
+
+    cfg = RelayConfig(
+        loop_cmd=("python", "-m", "runner.loop"), loop_provider="echo",
+        relay_secret="", telegram_bot_token="", telegram_allowed_chat_ids=(),
+        relay_host="127.0.0.1", relay_port=0, telegram_poll_timeout=1)
+    params = TurnParams(message="hi", persona="ops", workspace=ws.id)
+    argv = build_loop_argv(params, cfg)
+    assert argv[argv.index("--system") + 1] == "be terse"
+    # Once edited into a local manifest the harness owns prompt resolution;
+    # passing --system too would duplicate the same fragment.
+    create_persona(ws, "ops", {})
+    argv = build_loop_argv(params, cfg)
+    assert "--system" not in argv
+
+
+def test_synced_persona_passes_job_existence_gate(ws, store_db):
+    """POST /v1/jobs must not fall back to a disk-only persona check."""
+    import threading
+    from http.client import HTTPConnection
+
+    from agents_relay.config import RelayConfig
+    from agents_relay.http_adapter import serve_http
+    from agents_relay.loop_client import LoopTurnResult
+
+    _persona(store_db, "ops", seq=1, name="Ops")
+    cfg = RelayConfig(
+        loop_cmd=("python", "-c", "print('skip')"), loop_provider="echo",
+        relay_secret="expected", telegram_bot_token="",
+        telegram_allowed_chat_ids=(), relay_host="127.0.0.1",
+        relay_port=0, telegram_poll_timeout=1)
+
+    def fake_turn(**kw):
+        return LoopTurnResult(
+            reply="ok", session="ses_x", user_id="u_1", alias="",
+            returncode=0, stderr="")
+
+    server = serve_http(cfg, on_turn=fake_turn)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address
+        conn = HTTPConnection(host, port, timeout=5)
+        conn.request("POST", "/v1/jobs", body=json.dumps({
+            "workspace": ws.id, "persona": "ops", "goal": "say hi"}),
+            headers={"Content-Type": "application/json",
+                     "X-Relay-Secret": "expected"})
+        res = conn.getresponse()
+        res.read()
+        assert res.status == 201
+        conn.request("PATCH", f"/v1/workspaces/{ws.id}/personas/ops",
+                     body=json.dumps({"role": "local override"}),
+                     headers={"Content-Type": "application/json",
+                              "X-Relay-Secret": "expected"})
+        res = conn.getresponse()
+        patch_body = json.loads(res.read() or b"{}")
+        assert res.status == 200
+        assert patch_body["persona"]["role"] == "local override"
+        assert patch_body["persona"]["name"] == "Ops"
+        assert (ws.personas / "ops" / "persona.json").is_file()
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
 
 
 def test_synced_only_session_lists(ws, store_db):

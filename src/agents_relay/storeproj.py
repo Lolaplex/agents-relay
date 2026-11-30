@@ -1,5 +1,5 @@
-"""Optional read of the synced ``msg:*``/``session:*``/``frame:*``
-projection in ``<ws>/store.db``.
+"""Optional read of the synced ``msg:*``/``session:*``/``frame:*`` /
+``persona:*`` projection in ``<ws>/store.db``.
 
 Klanker's msgsync projects trace messages into the workspace store; a
 host that received ``store.db`` via ws-share holds the projection without
@@ -242,6 +242,41 @@ def synced_sessions(ws) -> dict:
             elif sid in msgs:
                 dead.add(sid)
         return {"live": live_map, "dead": dead}
+    except Exception:
+        return {"live": {}, "dead": set()}
+    finally:
+        conn.close()
+
+
+def synced_personas(ws) -> dict:
+    """All projected personas: ``{"live": {pid: attrs}, "dead": set}``.
+
+    ``dead`` holds personas whose ``persona:<pid>`` entity carries
+    ``persona:deleted='true'`` — a synced tombstone that must suppress
+    any resurrecting local manifest. One batch query; no per-persona N+1.
+    """
+    conn = _connect(ws)
+    if conn is None:
+        return {"live": {}, "dead": set()}
+    try:
+        rows: dict[str, dict[str, str]] = {}
+        for e, a, v in conn.execute(
+                "SELECT e, a, v FROM v_current"
+                " WHERE e LIKE 'persona:%' AND a LIKE 'persona:%'"):
+            entity = str(e)
+            if not entity.startswith("persona:"):
+                continue
+            pid = entity.split(":", 1)[1]
+            if pid:
+                rows.setdefault(pid, {})[a.split(":", 1)[1]] = str(v)
+        live: dict[str, dict[str, str]] = {}
+        dead: set[str] = set()
+        for pid, attrs in rows.items():
+            if attrs.get("deleted") == "true":
+                dead.add(pid)
+            else:
+                live[pid] = attrs
+        return {"live": live, "dead": dead}
     except Exception:
         return {"live": {}, "dead": set()}
     finally:
