@@ -574,7 +574,7 @@ class TestConcurrency(unittest.TestCase):
                         job.done.wait(3)
             self.assertEqual(set(started), {"1", "2"})
 
-    def test_per_chat_cap_queues(self):
+    def test_chat_turns_serialize_per_conversation(self):
         from agents_relay.telegram_adapter import dispatch_update
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -585,7 +585,8 @@ class TestConcurrency(unittest.TestCase):
 
             def turn(**kwargs):
                 started.append(kwargs["message"])
-                release.wait(3)
+                if kwargs["message"] == "m0":
+                    release.wait(3)
                 return _result()
 
             with patch("agents_relay.telegram_adapter.send_message", return_value={"result": {"message_id": 1}}):
@@ -594,14 +595,12 @@ class TestConcurrency(unittest.TestCase):
                     for index in range(3):
                         dispatch_update(_message(7, f"m{index}"), config=cfg, on_turn=turn, registry=registry)
                     deadline = time.time() + 2
-                    while time.time() < deadline and len(started) < 2:
+                    while time.time() < deadline and not started:
                         time.sleep(0.01)
-                    self.assertEqual(sorted(started), ["m0", "m1"])
+                    self.assertEqual(started, ["m0"])
                     queued = [job for job in registry.list_chat(7) if not job.running]
-                    self.assertEqual(len(queued), 1)
+                    self.assertEqual(len(queued), 2)
                     release.set()
-                    for job in list(registry.list_chat(7)):
-                        self.assertTrue(job.done.wait(3))
                     deadline = time.time() + 2
                     while time.time() < deadline and len(started) < 3:
                         time.sleep(0.01)
@@ -670,7 +669,7 @@ class TestConcurrency(unittest.TestCase):
             texts = [call.args[2] for call in sent.call_args_list]
             self.assertTrue(any("No running jobs" in text for text in texts))
 
-    def test_new_message_interrupts_single_running_turn(self):
+    def test_followup_queues_and_starts_after_active_turn_without_kill(self):
         from agents_relay.telegram_adapter import dispatch_update
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -678,6 +677,7 @@ class TestConcurrency(unittest.TestCase):
             registry = reset_registry(cfg)
             release = threading.Event()
             running = threading.Event()
+            second_done = threading.Event()
             started: list[str] = []
 
             def turn(**kwargs):
@@ -688,6 +688,8 @@ class TestConcurrency(unittest.TestCase):
                 if kwargs["message"] == "old":
                     running.set()
                     release.wait(3)
+                if kwargs["message"] == "redirect":
+                    second_done.set()
                 return _result(kwargs["message"])
 
             with patch("agents_relay.telegram_adapter.send_message", return_value={"result": {"message_id": 1}}):
@@ -697,12 +699,41 @@ class TestConcurrency(unittest.TestCase):
                         dispatch_update(_message(5, "old"), config=cfg, on_turn=turn, registry=registry)
                         self.assertTrue(running.wait(2))
                         dispatch_update(_message(5, "redirect"), config=cfg, on_turn=turn, registry=registry)
-                        killer.assert_called_with(31337)
+                        killer.assert_not_called()
+                        self.assertEqual(started, ["old"])
+                        self.assertEqual(len(registry.list_chat(5)), 2)
                         release.set()
-                        deadline = time.time() + 3
-                        while time.time() < deadline and "redirect" not in started:
-                            time.sleep(0.02)
+                        self.assertTrue(second_done.wait(2))
             self.assertEqual(started, ["old", "redirect"])
+
+    def test_explicit_steer_appends_to_active_turn_without_queueing(self):
+        from agents_relay.telegram_adapter import dispatch_update
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _cfg(Path(tmp), allowed=(5,))
+            registry = reset_registry(cfg)
+            release = threading.Event()
+            running = threading.Event()
+
+            def turn(**kwargs):
+                running.set()
+                release.wait(3)
+                return _result()
+
+            with patch("agents_relay.telegram_adapter.send_message", return_value={"result": {"message_id": 1}}):
+                with patch("agents_relay.telegram_adapter.edit_message", return_value={"ok": True}), \
+                        patch("agents_relay.telegram_adapter.delete_message"):
+                    dispatch_update(_message(5, "work"), config=cfg, on_turn=turn, registry=registry)
+                    self.assertTrue(running.wait(2))
+                    dispatch_update(_message(5, "/steer focus on the failing test"), config=cfg, on_turn=turn, registry=registry)
+                    jobs = registry.list_chat(5)
+                    self.assertEqual(len(jobs), 1)
+                    with open(jobs[0].steer_path, encoding="utf-8") as fh:
+                        rows = [json.loads(line) for line in fh if line.strip()]
+                    self.assertEqual(rows[0]["kind"], "steering")
+                    self.assertEqual(rows[0]["text"], "focus on the failing test")
+                    self.assertEqual(rows[0]["actor"]["subject"], "5")
+                    release.set()
 
     def test_stop_touches_interrupt_file_before_kill(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -744,9 +775,17 @@ class TestConcurrency(unittest.TestCase):
             cfg = _cfg(Path(tmp))
             with patch("agents_relay.loop_client.subprocess.run", side_effect=fake_run):
                 with patch("agents_relay.loop_client._container_rewrite", side_effect=lambda a, w, wd, e=None: (a, e or os.environ.copy(), None)):
-                    result = run_loop_turn(channel="telegram", user="u", message="hi", config=cfg, interrupt_file=str(Path(tmp) / "i"))
+                    result = run_loop_turn(
+                        channel="telegram",
+                        user="u",
+                        message="hi",
+                        config=cfg,
+                        interrupt_file=str(Path(tmp) / "i"),
+                        steer_file=str(Path(tmp) / "s.jsonl"),
+                    )
             self.assertEqual(result.reply, "answer")
             self.assertEqual(env_seen.get("AGENTS_INTERRUPT_FILE"), str(Path(tmp) / "i"))
+            self.assertEqual(env_seen.get("AGENTS_STEER_FILE"), str(Path(tmp) / "s.jsonl"))
 
     def test_callback_not_blocked_by_running_turn(self):
         from agents_relay.telegram_adapter import dispatch_update

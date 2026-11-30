@@ -19,6 +19,7 @@ from .approvals import (
     run_http_approve,
     run_local_approve,
 )
+from .chat_dispatch import parse_target, react, send_text
 from .client import GatewayClient
 from .config import RelayConfig
 from .discord_adapter import inbound_payload as discord_inbound_payload
@@ -177,6 +178,47 @@ def _approve_route(raw_user: str, config: RelayConfig, explicit: str = "") -> st
     return "telegram"
 
 
+def _cmd_chat_send(args: argparse.Namespace) -> int:
+    config = RelayConfig.from_env()
+    try:
+        target = parse_target(args.target)
+        ids = send_text(target, str(args.text), config)
+    except (PermissionError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"Error: chat send failed ({exc})", file=sys.stderr)
+        return 1
+    print(json.dumps({
+        "ok": True,
+        "target": target.key,
+        "platform": target.platform,
+        "message_ids": ids,
+    }, ensure_ascii=False))
+    return 0
+
+
+def _cmd_chat_react(args: argparse.Namespace) -> int:
+    config = RelayConfig.from_env()
+    try:
+        target = parse_target(args.target)
+        ok = react(target, str(args.message_id), str(args.emoji), config)
+    except (PermissionError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"Error: chat react failed ({exc})", file=sys.stderr)
+        return 1
+    print(json.dumps({
+        "ok": ok,
+        "target": target.key,
+        "platform": target.platform,
+        "message_id": str(args.message_id),
+        "emoji": str(args.emoji),
+    }, ensure_ascii=False))
+    return 0 if ok else 1
+
+
 def _cmd_approve(args: argparse.Namespace) -> int:
     config = RelayConfig.from_env()
     decide_id = str(getattr(args, "decide", "") or "").strip()
@@ -282,6 +324,11 @@ def _help_json() -> dict:
         "version": __version__,
         "commands": {
             "serve": {"description": "Start HTTP /v1/turn, /v1/stream, /v1/inject, /v1/alert, /v1/webhook/*, /v1/a2a/* plus optional Telegram polling and Discord gateway"},
+            "chat": {
+                "description": "Unified outbound chat surface over canonical ChatTarget keys",
+                "subcommands": ["send", "react"],
+                "flags": ["--target", "--text", "--message-id", "--emoji"],
+            },
             "send": {
                 "description": "Send one Telegram message to an allowlisted chat id",
                 "flags": ["--user", "--chat-id", "--text"],
@@ -349,6 +396,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run one turn as an allowlisted Discord channel (thinking edits + JSON reply)",
     )
     _add_chat_text_flags(discord_inject_p)
+    chat_p = sub.add_parser("chat", help="Unified outbound ChatTarget surface")
+    chat_sub = chat_p.add_subparsers(dest="chat_cmd")
+    chat_send_p = chat_sub.add_parser("send", help="Send text to a canonical chat target")
+    chat_send_p.add_argument("--target", required=True, help="platform:space:channel[:thread]")
+    chat_send_p.add_argument("--text", required=True, help="Message body")
+    chat_react_p = chat_sub.add_parser("react", help="React to a platform message")
+    chat_react_p.add_argument("--target", required=True, help="platform:space:channel[:thread]")
+    chat_react_p.add_argument("--message-id", required=True, help="Platform message id")
+    chat_react_p.add_argument("--emoji", required=True, help="Unicode emoji or :shortcode:")
     approve_p = sub.add_parser("approve", help="Block until an approval file is decided")
     approve_p.add_argument("--user", dest="user", default="", help="Target chat id")
     approve_p.add_argument("--chat-id", dest="chat_id", default="", help="Alias for --user")
@@ -525,6 +581,12 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_discord_send(args)
     if args.command == "discord-inject":
         return _cmd_discord_inject(args)
+    if args.command == "chat":
+        if args.chat_cmd == "send":
+            return _cmd_chat_send(args)
+        if args.chat_cmd == "react":
+            return _cmd_chat_react(args)
+        return 2
     if args.command == "approve":
         return _cmd_approve(args)
     if args.command != "serve":

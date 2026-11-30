@@ -12,6 +12,7 @@ import re
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.parse
 from collections import deque
@@ -1404,6 +1405,7 @@ class TurnHandler(BaseHTTPRequestHandler):
         )
 
         if is_async:
+            from .chat_types import ConversationRef
             from .jobs import Job, get_registry
             from .telegram_adapter import chat_allowed, handle_inbound_text
 
@@ -1417,6 +1419,13 @@ class TurnHandler(BaseHTTPRequestHandler):
             reg = get_registry(cfg)
 
             def _run(job: Job) -> None:
+                room_mode = chat_id < 0
+                conv_ref = ConversationRef(
+                    "telegram",
+                    str(chat_id) if room_mode else "dm",
+                    str(chat_id),
+                )
+                conversation = conv_ref.key() if room_mode else ""
                 handle_inbound_text(
                     chat_id=chat_id,
                     text=stripped,
@@ -1425,9 +1434,22 @@ class TurnHandler(BaseHTTPRequestHandler):
                     user=str(chat_id),
                     on_pid=job.bind_pid,
                     cancelled=job.cancel.is_set,
+                    interrupt_file=job.interrupt_path,
+                    steer_file=job.steer_path,
+                    conversation=conversation,
+                    chat_target=conv_ref.key(),
+                    room_mode=room_mode,
                 )
 
-            job = reg.submit(chat_id, stripped[:80], _run)
+            job_key = ConversationRef("telegram", str(chat_id), str(chat_id)).key() if chat_id < 0 else chat_id
+            job = reg.submit(
+                job_key,
+                stripped[:80],
+                _run,
+                owner_user_id="system:http-inject",
+                actor_display="inject",
+                serial=True,
+            )
             if job is None:
                 self.send_error(429, "job queue full")
                 return
@@ -3114,6 +3136,18 @@ class TurnHandler(BaseHTTPRequestHandler):
         cfg = self._cfg()
         tok_ws = str(tok_rec.get("workspace") or "").strip()
         tok_hash = str(tok_rec.get("token_hash") or "").strip()
+        tok_target = str(tok_rec.get("chat_target") or "").strip()
+        tok_conversation = str(tok_rec.get("conversation") or "").strip()
+        tok_requester = str(tok_rec.get("requester_id") or "").strip()
+        tok_requester_provider = str(tok_rec.get("requester_provider") or "").strip()
+        body_target = str(body.get("chat_target") or req_obj.get("chat_target") or "").strip()
+        body_conversation = str(body.get("conversation") or req_obj.get("conversation") or "").strip()
+        if tok_target and body_target and body_target != tok_target:
+            self._write_json({"ok": False, "error": "chat target mismatch"}, 403)
+            return
+        if tok_conversation and body_conversation and body_conversation != tok_conversation:
+            self._write_json({"ok": False, "error": "conversation mismatch"}, 403)
+            return
         req_hash = approval_request_hash(req_obj)
         existing = read_approval(cfg, ident)
         if existing is not None:
@@ -3153,28 +3187,98 @@ class TurnHandler(BaseHTTPRequestHandler):
             self._write_json(out, 200)
             return
 
-        # cfg.approver pins the decision target — a caller-supplied
-        # "user" must never redirect the prompt (agents-relay#41).
-        raw_user = "" if cfg.approver else str(
-            body.get("user") or req_obj.get("user") or "")
-        chat_id, _ = resolve_approver_chat(
-            raw_user,
-            approver=cfg.approver,
-            allowed=cfg.telegram_allowed_chat_ids,
-        )
-        tg_chat = 0
-        send_tg = False
-        if cfg.telegram_bot_token and chat_id is not None:
-            from .telegram_adapter import chat_allowed
+        # The turn token carries the host-selected origin target. A child can
+        # describe that target but cannot change it; configured approver pins
+        # remain an explicit operator override for legacy single-user installs.
+        from .chat_types import ConversationRef
 
-            if chat_allowed(chat_id, cfg):
-                tg_chat = chat_id
-                send_tg = True
+        origin_ref = None
+        if tok_target:
+            try:
+                origin_ref = ConversationRef.parse(tok_target)
+            except ValueError:
+                self._write_json({"ok": False, "error": "invalid token chat target"}, 403)
+                return
+
+        tg_chat = 0
+        discord_channel = 0
+        prompt_target = ""
+        target_platform = origin_ref.platform if origin_ref is not None else ""
+
+        if target_platform in ("", "telegram") and cfg.telegram_bot_token:
+            chat_id = None
+            if cfg.approver:
+                chat_id, _ = resolve_approver_chat(
+                    "",
+                    approver=cfg.approver,
+                    allowed=cfg.telegram_allowed_chat_ids,
+                )
+                if chat_id is not None:
+                    prompt_target = ConversationRef("telegram", "dm", str(chat_id)).key()
+            elif origin_ref is not None and origin_ref.platform == "telegram":
+                raw_id = origin_ref.channel_id or origin_ref.space_id
+                try:
+                    chat_id = int(raw_id)
+                except (TypeError, ValueError):
+                    chat_id = None
+                if chat_id is not None:
+                    prompt_target = origin_ref.key()
+            else:
+                # Legacy HTTP/local turns have no room target. Keep the old
+                # sole-allowlisted-chat fallback rather than inventing one.
+                raw_user = str(body.get("user") or req_obj.get("user") or "")
+                chat_id, _ = resolve_approver_chat(
+                    raw_user,
+                    approver=cfg.approver,
+                    allowed=cfg.telegram_allowed_chat_ids,
+                )
+                if chat_id is not None:
+                    prompt_target = ConversationRef("telegram", "dm", str(chat_id)).key()
+            if chat_id is not None:
+                from .telegram_adapter import chat_allowed
+
+                if chat_allowed(chat_id, cfg):
+                    tg_chat = chat_id
+                else:
+                    chat_id = None
+                    prompt_target = ""
+
+        if (
+            target_platform == "discord"
+            or (target_platform == "" and not tg_chat)
+        ) and cfg.discord_bot_token:
+            raw_channel = ""
+            if cfg.discord_approver:
+                raw_channel = cfg.discord_approver
+                prompt_target = ConversationRef("discord", "dm", raw_channel).key()
+            elif origin_ref is not None and origin_ref.platform == "discord":
+                raw_channel = origin_ref.thread_id or origin_ref.channel_id
+                prompt_target = origin_ref.key()
+            elif target_platform == "" and len(cfg.discord_allowed_channel_ids) == 1:
+                raw_channel = str(cfg.discord_allowed_channel_ids[0])
+                prompt_target = ConversationRef("discord", "dm", raw_channel).key()
+            try:
+                candidate = int(raw_channel)
+            except (TypeError, ValueError):
+                candidate = 0
+            if candidate:
+                from .discord_adapter import channel_allowed
+
+                parent_id = ""
+                if origin_ref is not None and origin_ref.platform == "discord" and origin_ref.thread_id == str(candidate):
+                    parent_id = origin_ref.channel_id
+                if channel_allowed(candidate, cfg, parent_id=parent_id):
+                    discord_channel = candidate
+                else:
+                    prompt_target = ""
 
         req_payload = dict(req_obj)
         req_payload["id"] = ident
         if tok_ws:
             req_payload["workspace"] = tok_ws
+        # Host-bound target/conversation live on the approval record itself.
+        # Do not rewrite the child request object: retries must hash the same
+        # bytes the child originally signed up for.
         if "preview" in req_payload:
             clean_prev = sanitize_preview(req_payload.get("preview"))
             if clean_prev is not None:
@@ -3183,24 +3287,75 @@ class TurnHandler(BaseHTTPRequestHandler):
                 req_payload.pop("preview", None)
         rec = create_pending(
             cfg,
-            tg_chat,
+            tg_chat or discord_channel,
             req_payload,
             workspace=tok_ws,
             token_hash=tok_hash,
+            chat_target=prompt_target,
+            conversation=tok_conversation,
+            requester_id=tok_requester,
+            requester_provider=tok_requester_provider,
         )
-        if send_tg:
+        def _record_prompt_delivery(platform: str, target: str, message_ids: list[str]) -> None:
+            if not message_ids or not target or not tok_ws:
+                return
             try:
-                from .telegram_adapter import send_message
+                from .chat_feedback import record_delivery
+                from .workspaces import get_workspace
 
-                send_message(
-                    cfg.telegram_bot_token,
-                    tg_chat,
-                    format_approval_html(req_payload),
-                    parse_mode="HTML",
-                    reply_markup=approval_keyboard(ident),
+                record_delivery(
+                    get_workspace(tok_ws),
+                    platform=platform,
+                    conversation=target,
+                    session=str(req_payload.get("session") or ""),
+                    platform_message_ids=message_ids,
+                    actor={"kind": "system", "provider": platform},
+                    approval_id=ident,
+                    producer="http-adapter",
                 )
             except Exception:
-                log.warning("approval telegram prompt failed for %s", ident)
+                log.warning("approval %s delivery correlation failed for %s", platform, ident)
+
+        if tg_chat:
+            def _send_telegram_prompt() -> None:
+                try:
+                    from .telegram_adapter import _telegram_message_id, send_message
+
+                    sent = send_message(
+                        cfg.telegram_bot_token,
+                        tg_chat,
+                        format_approval_html(req_payload),
+                        parse_mode="HTML",
+                        reply_markup=approval_keyboard(ident),
+                        message_thread_id=(
+                            origin_ref.thread_id
+                            if origin_ref is not None and origin_ref.platform == "telegram" and prompt_target == origin_ref.key()
+                            else None
+                        ),
+                    )
+                    mid = _telegram_message_id(sent)
+                    _record_prompt_delivery("telegram", prompt_target, [mid] if mid else [])
+                except Exception:
+                    log.warning("approval telegram prompt failed for %s", ident)
+
+            threading.Thread(target=_send_telegram_prompt, name=f"approval-tg-{ident}", daemon=True).start()
+        if discord_channel:
+            def _send_discord_prompt() -> None:
+                try:
+                    from .discord_adapter import approval_components, format_approval_markdown, send_message as discord_send_message
+
+                    sent = discord_send_message(
+                        cfg.discord_bot_token,
+                        discord_channel,
+                        format_approval_markdown(req_payload),
+                        components=approval_components(ident),
+                    )
+                    mid = str((sent or {}).get("id") or "") if isinstance(sent, dict) else ""
+                    _record_prompt_delivery("discord", prompt_target, [mid] if mid else [])
+                except Exception:
+                    log.warning("approval discord prompt failed for %s", ident)
+
+            threading.Thread(target=_send_discord_prompt, name=f"approval-dc-{ident}", daemon=True).start()
 
         _emit_relay_event("approval.changed", {"action": "pending", "id": ident}, workspace=tok_ws)
         self._write_json(

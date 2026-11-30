@@ -167,6 +167,20 @@ def steer_active(session: str, text: str, *, workspace: str = "",
             "persona": persona,
             "ts": time.time(),
         })
+    steer_path = str(entry.get("steer_path") or "")
+    if steer_path:
+        try:
+            from .jobs import append_steer_row
+
+            user = str((entry.get("meta") or {}).get("user") or "web")
+            append_steer_row(
+                steer_path,
+                clean_text,
+                actor_display=user,
+                actor={"kind": "user", "provider": "web", "subject": user, "display_name": user},
+            )
+        except Exception:
+            log.warning("could not append web steering row for run %s", run_id)
     payload = {"type": "steer", "text": clean_text, "session": clean_session}
     _publish(entry, payload)
     _write_steer_pipe(entry, clean_text)
@@ -682,6 +696,11 @@ def handle_chat_stream(handler: BaseHTTPRequestHandler, body: dict) -> bool:
         "persona": persona_ref,
         "user": config.web_user,
     }
+    from .state import resolve_state_dir
+
+    state_dir = ws.relay_state if ws is not None else resolve_state_dir(config)
+    steer_path = state_dir / "interrupts" / f"web-{run}.steer.jsonl"
+    entry["steer_path"] = str(steer_path)
     params = TurnParams(
         channel="web",
         user=config.web_user,
@@ -700,6 +719,7 @@ def handle_chat_stream(handler: BaseHTTPRequestHandler, body: dict) -> bool:
         thought_level=str(body.get("thought_level") or "").strip(),
         speed=str(body.get("speed") or "").strip(),
         attachments=attach_paths,
+        steer_file=str(steer_path),
     )
 
     # The turn runs in its own thread and publishes into the run entry;

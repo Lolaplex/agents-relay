@@ -421,7 +421,7 @@ class TestDiscordDispatch(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertTrue(any("No running jobs" in row["text"] for row in self.io.sent))
 
-    def test_new_message_interrupts_single_running_job(self):
+    def test_same_author_followup_queues_without_kill(self):
         from agents_relay.discord_adapter import dispatch_message
 
         first_started = threading.Event()
@@ -435,16 +435,16 @@ class TestDiscordDispatch(unittest.TestCase):
             if message == "first":
                 first_started.set()
                 self.assertTrue(release_first.wait(2.0))
-            else:
+            if message == "second":
                 second_done.set()
             return _result("ok")
 
         stopped = []
         original_stop = self.registry.stop
 
-        def spy_stop(chat_id, job_id=None):
+        def spy_stop(chat_id, job_id=None, **kwargs):
             stopped.append((chat_id, job_id))
-            return original_stop(chat_id, job_id)
+            return original_stop(chat_id, job_id, **kwargs)
 
         self.registry.stop = spy_stop  # type: ignore[method-assign]
         try:
@@ -463,7 +463,51 @@ class TestDiscordDispatch(unittest.TestCase):
                 registry=self.registry,
                 bot_user_id=999,
             )
-            self.assertEqual(stopped, [(123, None)])
+            self.assertEqual(stopped, [])
+            self.assertEqual(seen, ["first"])
+            self.assertEqual(len(self.registry.list_chat("discord:777:123")), 2)
+            release_first.set()
+            self._wait_event(second_done)
+        finally:
+            release_first.set()
+        self.assertEqual(seen, ["first", "second"])
+
+    def test_other_author_followup_queues_and_starts_after_active_turn(self):
+        from agents_relay.discord_adapter import dispatch_message
+
+        first_started = threading.Event()
+        release_first = threading.Event()
+        second_done = threading.Event()
+        seen: list[str] = []
+
+        def fake_turn(**kwargs):
+            message = str(kwargs.get("message") or "")
+            seen.append(message)
+            if message == "first":
+                first_started.set()
+                self.assertTrue(release_first.wait(2.0))
+            if message == "second":
+                second_done.set()
+            return _result("ok")
+
+        try:
+            dispatch_message(
+                _message("<@999> first", author_id="42"),
+                config=self.cfg,
+                on_turn=fake_turn,
+                registry=self.registry,
+                bot_user_id=999,
+            )
+            self._wait_event(first_started)
+            dispatch_message(
+                _message("<@999> second", author_id="43"),
+                config=self.cfg,
+                on_turn=fake_turn,
+                registry=self.registry,
+                bot_user_id=999,
+            )
+            self.assertEqual(seen, ["first"])
+            self.assertEqual(len(self.registry.list_chat("discord:777:123")), 2)
             release_first.set()
             self._wait_event(second_done)
         finally:
@@ -607,7 +651,7 @@ class TestDiscordGateway(unittest.TestCase):
                 row = _message("<@999> edited")
                 row["edited_timestamp"] = "2026-01-01T00:00:00Z"
                 router.dispatch("MESSAGE_UPDATE", row)
-            self.assertTrue(done.wait(2.0))
+                self.assertTrue(done.wait(2.0))
         finally:
             registry.shutdown()
             reset_registry(cfg)

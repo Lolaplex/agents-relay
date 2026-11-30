@@ -1261,6 +1261,14 @@ class TestDashboardApi(unittest.TestCase):
                 time.sleep(0.02)
             tg_sent.assert_called()
 
+            r_dup = self._req(
+                host, port, "POST", "/v1/approvals/request", req_payload,
+                headers={"Authorization": f"Bearer {token}"}, secret=False,
+            )
+            self.assertEqual(r_dup.status, 200)
+            dup = json.loads(r_dup.read().decode())
+            self.assertEqual(dup["status"], "pending")
+
             # Different turn's token cannot wait on this approval id -> 403
             r_other = self._req(
                 host, port, "GET", "/v1/approvals/req-http-1/wait?timeout=1",
@@ -1462,12 +1470,12 @@ class TestMemberRoleAuthz(unittest.TestCase):
     def _cfg(self, allowed=()):
         return _test_config(telegram_allowed_chat_ids=allowed)
 
-    def test_member_chat_allowed(self):
+    def test_member_chat_id_is_not_identity_or_room_grant(self):
         from agents_workspace.members import write_members
         from agents_relay.telegram_adapter import chat_allowed
 
         write_members(self.ws, [{"id": "999", "role": "member"}])
-        self.assertTrue(chat_allowed(999, self._cfg(allowed=())))
+        self.assertFalse(chat_allowed(999, self._cfg(allowed=())))
 
     def test_nonmember_falls_back_to_env_list(self):
         from agents_relay.telegram_adapter import chat_allowed
