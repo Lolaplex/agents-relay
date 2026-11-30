@@ -1971,7 +1971,9 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(404, f"unknown workspace: {ws_ref}")
                 return
             ws = host.workspace(ws_ref)
-            if not (ws.personas / persona / "persona.json").is_file():
+            from .workspaces import get_persona
+
+            if get_persona(ws, persona) is None:
                 self.send_error(404, f"unknown persona: {persona}")
                 return
             from .coding_jobs import create_job
@@ -4132,6 +4134,40 @@ class TurnHandler(BaseHTTPRequestHandler):
             # workspace.changed is emitted once inside patch_workspace
             # (canonical "workspace" key — agents-relay#45).
             self._write_json({"ok": True, "workspace": row}, 200)
+            return
+        # PATCH /v1/workspaces/<ws>/personas/<p> — edit one manifest.
+        # On a ws-share peer this materializes a synced-only persona as the
+        # local override that klanker's next projection tick owns.
+        if (len(parts) == 6 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "personas"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            body = self._read_json()
+            if body is None:
+                return
+            try:
+                ws, persona = self._ws_and_persona(parts)
+            except KeyError:
+                self.send_error(404, "unknown workspace")
+                return
+            except ValueError as exc:
+                self.send_error(400, str(exc))
+                return
+            from .workspaces import create_persona, get_persona
+
+            if get_persona(ws, persona) is None:
+                self.send_error(404, "unknown persona")
+                return
+            try:
+                row = create_persona(ws, persona, body)
+            except ValueError as exc:
+                self.send_error(400, str(exc))
+                return
+            _emit_relay_event(
+                "persona.changed", {"action": "update", "persona": persona},
+                workspace=ws.id)
+            self._write_json({"ok": True, "persona": row}, 200)
             return
         if path == "/v1/host":
             if not _check_secret(self, self.relay_secret, query_params,
