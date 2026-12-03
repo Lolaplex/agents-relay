@@ -422,6 +422,26 @@ def build_loop_argv(params: TurnParams, config: RelayConfig) -> list[str]:
     return argv
 
 
+def _trace_sync_scope(params: TurnParams) -> str:
+    """Replication scope for runner.loop trace events in this turn."""
+    existing = os.environ.get("AGENTS_TRACE_SYNC_SCOPE", "").strip()
+    if existing:
+        return existing
+    try:
+        from agents_workspace import Host
+
+        host = Host.from_env()
+        if params.workspace:
+            ws = host.workspace(params.workspace)
+        else:
+            ws = host.select_workspace(env=dict(os.environ))
+        if not ws.is_syncable():
+            return "none"
+    except Exception:
+        return "none"
+    return "room" if params.room_mode else "workspace"
+
+
 def prepare_loop(params: TurnParams, config: RelayConfig) -> tuple[TurnParams, list[str], dict[str, str]]:
     """Mirror attachments into the workdir and decide the vision notice.
 
@@ -457,6 +477,9 @@ def prepare_loop(params: TurnParams, config: RelayConfig) -> tuple[TurnParams, l
         extra["AGENTS_ACP_THOUGHT_LEVEL"] = params.thought_level
     if params.speed:
         extra["AGENTS_ACP_SPEED"] = params.speed
+    trace_scope = _trace_sync_scope(params)
+    if trace_scope:
+        extra["AGENTS_TRACE_SYNC_SCOPE"] = trace_scope
     if params.room_mode:
         extra["AGENTS_ROOM_MODE"] = "1"
     if params.chat_target:

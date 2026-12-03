@@ -557,3 +557,59 @@ def test_list_sessions_no_traces_still_serves_synced(ws, store_db,
     # get/delete degrade the same way
     assert get_session(ws, "default", "s1")["title"] == "hi"
     assert delete_session(ws, "default", "s1") is True
+
+
+def _set_mtime(path, iso):
+    import os
+    from datetime import datetime
+
+    ts = datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    os.utime(path, (ts, ts))
+
+
+def test_newer_synced_persona_wins_and_retracted_fields_clear(ws, store_db):
+    pdir = ws.personas / "ops"
+    pdir.mkdir(parents=True, exist_ok=True)
+    manifest = pdir / "persona.json"
+    disk_text = json.dumps({
+        "id": "ops", "name": "Local Ops", "role": "stale-local",
+        "system_append": "stale prompt", "model": "old",
+    }) + "\n"
+    manifest.write_text(disk_text, encoding="utf-8")
+    _set_mtime(manifest, "2026-11-21T12:00:00Z")
+    _persona(store_db, "ops", seq=1, name="Synced Ops",
+             doc={"name": "Synced Ops", "system_append": "newer prompt",
+                  "notes": "portable"})
+
+    row = get_persona(ws, "ops")
+    assert row is not None
+    assert row["source"] == "synced"
+    assert row["name"] == "Synced Ops"
+    assert row["system_append"] == "newer prompt"
+    assert row["notes"] == "portable"
+    assert "role" not in row
+    assert "model" not in row
+    assert "synced" not in row
+    # Reads converge without mutating the local override file.
+    assert manifest.read_text(encoding="utf-8") == disk_text
+    synced = synced_personas(ws)["live"]["ops"]
+    assert int(synced["_updated_ms"]) == int(
+        __import__("datetime").datetime.fromisoformat("2026-11-22T12:00:00+00:00").timestamp() * 1000)
+
+
+def test_newer_disk_persona_wins_and_empty_system_append_clears_prompt_alias(ws, store_db):
+    pdir = ws.personas / "ops"
+    pdir.mkdir(parents=True, exist_ok=True)
+    manifest = pdir / "persona.json"
+    manifest.write_text(json.dumps({
+        "id": "ops", "name": "Local Ops", "system_append": "",
+    }) + "\n", encoding="utf-8")
+    _set_mtime(manifest, "2026-11-23T12:00:00Z")
+    _persona(store_db, "ops", seq=1, name="Synced Ops", prompt="remote prompt")
+
+    row = get_persona(ws, "ops")
+    assert row is not None
+    assert row["source"] == "workspace"
+    assert row["name"] == "Local Ops"
+    assert row["system_append"] == ""
+    assert row["prompt"] == ""

@@ -43,6 +43,7 @@ class _Server:
     def close(self) -> None:
         self.server.shutdown()
         self.thread.join(timeout=2)
+        self.server.server_close()
 
     def request(self, method: str, path: str, body: dict | None = None):
         conn = HTTPConnection(self.host, self.port, timeout=10)
@@ -1085,3 +1086,17 @@ class TestTurnWorkspaceWorkdir(unittest.TestCase):
                     os.path.normcase(env["AGENTS_WORKDIR"]),
                     os.path.normcase(str(Path(tmp) / "explicit")),
                 )
+
+
+class TestPersonaTrailingSlashRegression(unittest.TestCase):
+    def test_patch_persona_trailing_slash_returns_400_not_500(self):
+        from agents_workspace import Host
+
+        Host.from_env().create("demo")
+        srv = _Server(_cfg())
+        try:
+            resp = srv.request("PATCH", "/v1/workspaces/demo/personas/", {"role": "x"})
+            self.assertEqual(resp.status, 400)
+            resp.read()
+        finally:
+            srv.close()

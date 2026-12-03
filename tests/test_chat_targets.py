@@ -57,6 +57,7 @@ class TestChatDispatch(unittest.TestCase):
             ids = send_text(target, "hello", _cfg())
         self.assertEqual(ids, ["d1"])
         self.assertEqual(send.call_args.kwargs["channel_id"], 456)
+        self.assertEqual(send.call_args.kwargs["parent_id"], 123)
 
     def test_react_routes_platform_emoji(self):
         from agents_relay.chat_dispatch import react
@@ -80,6 +81,34 @@ class TestChatDispatch(unittest.TestCase):
         react = parser.parse_args(["chat", "react", "--target", "discord:777:123", "--message-id", "9", "--emoji", "👍"])
         self.assertEqual(react.message_id, "9")
 
+
+
+class TestDiscordThreadParentAllowlist(unittest.TestCase):
+    def test_thread_delivery_uses_parent_channel_allowlist_unmocked_permission_check(self):
+        from agents_relay.chat_dispatch import send_text
+
+        target = ChatTarget.parse("discord:777:123:456")
+        cfg = _cfg()
+        object.__setattr__(cfg, "discord_allowed_channel_ids", (123,))
+        with patch("agents_relay.discord_adapter.deliver_markdown", return_value=["m1"]), \
+                patch("agents_traces.assemble.record_message", side_effect=Exception):
+            # The send path itself performs the permission check; only the
+            # HTTP markdown delivery is replaced.
+            try:
+                ids = send_text(target, "hello", cfg)
+            except Exception as exc:
+                self.fail(f"parent-allowlisted thread delivery raised {exc!r}")
+        self.assertEqual(ids, ["m1"])
+
+    def test_thread_delivery_still_denies_when_neither_thread_nor_parent_allowed(self):
+        from agents_relay.chat_dispatch import send_text
+
+        target = ChatTarget.parse("discord:777:123:456")
+        cfg = _cfg()
+        object.__setattr__(cfg, "discord_allowed_channel_ids", (999,))
+        with patch("agents_relay.discord_adapter.deliver_markdown", return_value=["m1"]):
+            with self.assertRaises(PermissionError):
+                send_text(target, "hello", cfg)
 
 if __name__ == "__main__":
     unittest.main()

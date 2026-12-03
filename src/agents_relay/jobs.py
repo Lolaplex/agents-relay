@@ -303,6 +303,15 @@ class JobRegistry:
         for chat_id in chat_ids:
             self.stop(chat_id, None, is_admin=True)
 
+    @staticmethod
+    def _cleanup_job_files(job: Job) -> None:
+        for raw in (job.interrupt_path, job.steer_path):
+            if raw:
+                try:
+                    Path(raw).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def finish(self, job: Job) -> None:
         nxt: tuple[Job, Callable[[Job], None]] | None = None
         with self._lock:
@@ -312,6 +321,7 @@ class JobRegistry:
             self._jobs.pop(job.id, None)
             nxt = self._pop_next_locked()
         job.done.set()
+        self._cleanup_job_files(job)
         if nxt is not None:
             self._start(nxt[0], nxt[1])
 
