@@ -34,8 +34,8 @@ def _cfg(**overrides) -> RelayConfig:
 
 
 class _Srv:
-    def __init__(self, cfg: RelayConfig) -> None:
-        self.server = serve_http(cfg)
+    def __init__(self, cfg: RelayConfig, on_turn=None) -> None:
+        self.server = serve_http(cfg, on_turn=on_turn)
         self.server.events_heartbeat_sec = 0.05  # type: ignore[attr-defined]
         self.host, self.port = self.server.server_address  # type: ignore[misc]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -45,6 +45,25 @@ class _Srv:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
+
+
+def _post(srv: _Srv, path: str, body: dict) -> tuple[int, dict]:
+    conn = HTTPConnection(srv.host, srv.port, timeout=3)
+    try:
+        conn.request(
+            "POST",
+            path,
+            body=json.dumps(body),
+            headers={
+                "Authorization": "Bearer expected",
+                "Content-Type": "application/json",
+            },
+        )
+        resp = conn.getresponse()
+        raw = resp.read()
+        return resp.status, json.loads(raw or b"{}")
+    finally:
+        conn.close()
 
 
 class TestEventsSSE(unittest.TestCase):
@@ -156,6 +175,92 @@ class TestEventsSSE(unittest.TestCase):
         finally:
             events.unsubscribe(sub)
             events.unsubscribe(sub_all)
+
+    def test_inbox_changed_create_handoff_wake_and_workspace_filter(self):
+        from agents_workspace import Host
+
+        from agents_relay import wake
+        from agents_relay.turn import LoopTurnResult
+        from agents_relay.workspaces import create_persona
+
+        def hook(**kwargs):
+            return LoopTurnResult(
+                reply="wake reply", session=str(kwargs.get("session") or ""),
+                user_id="", alias="", returncode=0, stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            with patch.dict(os.environ, {"AGENTS_HOST_DIR": td}):
+                ws = Host.from_env().create("ws-inbox")
+                create_persona(ws, "cos", {})
+                srv = _Srv(_cfg(), on_turn=hook)
+                sub = events.subscribe(workspace="ws-inbox")
+                other = events.subscribe(workspace="other-ws")
+                try:
+                    status, body = _post(
+                        srv,
+                        "/v1/workspaces/ws-inbox/personas/default/inbox",
+                        {"title": "first task", "user": "tester"},
+                    )
+                    self.assertEqual(status, 201)
+                    tid = str(body["task"]["id"])
+                    evt = sub.queue.get(timeout=1.0)
+                    self.assertEqual(evt["kind"], "inbox.changed")
+                    self.assertEqual(evt["workspace"], "ws-inbox")
+                    self.assertEqual(evt["payload"], {
+                        "workspace": "ws-inbox",
+                        "persona": "default",
+                        "task": tid,
+                        "action": "create",
+                    })
+
+                    status, _body = _post(
+                        srv,
+                        f"/v1/workspaces/ws-inbox/personas/default/inbox/{tid}/handoff",
+                        {"to": "cos"},
+                    )
+                    self.assertEqual(status, 200)
+                    evt = sub.queue.get(timeout=1.0)
+                    self.assertEqual(evt["kind"], "inbox.changed")
+                    self.assertEqual(evt["payload"], {
+                        "workspace": "ws-inbox",
+                        "persona": "default",
+                        "task": tid,
+                        "action": "handoff",
+                        "to": "cos",
+                    })
+
+                    status, body = _post(
+                        srv,
+                        "/v1/workspaces/ws-inbox/personas/default/inbox",
+                        {"title": "wake task", "user": "tester"},
+                    )
+                    self.assertEqual(status, 201)
+                    wake_tid = str(body["task"]["id"])
+                    self.assertEqual(
+                        sub.queue.get(timeout=1.0)["payload"]["action"], "create")
+                    status, _body = _post(
+                        srv,
+                        f"/v1/workspaces/ws-inbox/personas/default/inbox/{wake_tid}/handoff?wake=1",
+                        {"to": "cos"},
+                    )
+                    self.assertEqual(status, 202)
+                    actions = []
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        evt = sub.queue.get(timeout=1.0)
+                        if evt["kind"] != "inbox.changed":
+                            continue
+                        actions.append(str(evt["payload"].get("action") or ""))
+                        if actions[-1] == "wake_done":
+                            break
+                    self.assertEqual(
+                        actions, ["handoff", "wake_start", "wake_done"])
+                    self.assertTrue(other.queue.empty())
+                finally:
+                    events.unsubscribe(sub)
+                    events.unsubscribe(other)
+                    wake.drain(timeout=2)
+                    srv.close()
 
     def test_disconnect_tag_poisons_device_subscriptions(self):
         """Revocation kills a device's event streams immediately."""

@@ -909,6 +909,14 @@ def _emit_relay_event(kind: str, payload: dict[str, Any] | None = None, *, works
         pass
 
 
+def _emit_inbox_wake_change(action: str, payload: dict[str, Any]) -> None:
+    data = dict(payload or {})
+    data.setdefault("action", action)
+    _emit_relay_event(
+        "inbox.changed", data,
+        workspace=str(data.get("workspace") or ""))
+
+
 def _relay_host_label() -> str:
     """Hub host display label for pairing responses; empty when unavailable."""
     try:
@@ -2849,6 +2857,16 @@ class TurnHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self.send_error(400, str(exc))
                 return
+            _emit_relay_event(
+                "inbox.changed",
+                {
+                    "workspace": ws.id,
+                    "persona": persona,
+                    "task": str(task.get("id") or ""),
+                    "action": "create",
+                },
+                workspace=ws.id,
+            )
             self._write_json({"ok": True, "task": task}, 201)
             return
         if (len(parts) == 9 and parts[6] == "inbox"
@@ -2869,6 +2887,17 @@ class TurnHandler(BaseHTTPRequestHandler):
                 msg = str(exc)
                 self.send_error(404 if "unknown task" in msg else 400, msg)
                 return
+            _emit_relay_event(
+                "inbox.changed",
+                {
+                    "workspace": ws.id,
+                    "persona": persona,
+                    "task": str(task.get("id") or parts[7]),
+                    "action": "handoff",
+                    "to": to,
+                },
+                workspace=ws.id,
+            )
             wake = (
                 str(query_params.get("wake") or body.get("wake") or "")
                 .strip().lower() in ("1", "true", "yes")
@@ -2876,7 +2905,9 @@ class TurnHandler(BaseHTTPRequestHandler):
             if wake:
                 from .wake import wake_task
 
-                wake_task(ws, task, run_turn=lambda **kw: self._run_turn(kw))
+                wake_task(
+                    ws, task, run_turn=lambda **kw: self._run_turn(kw),
+                    on_change=_emit_inbox_wake_change)
                 self._write_json({"ok": True, "task": task, "wake": True}, 202)
                 return
             self._write_json({"ok": True, "task": task}, 200)
@@ -4701,7 +4732,8 @@ def serve_http(config: RelayConfig, *, on_turn: Callable[..., LoopTurnResult] | 
             run_turn = attrs["turn_hook"]
         else:
             run_turn = lambda **kw: run_loop_turn(config=effective_cfg, **kw)  # noqa: E731
-        replayed = replay_all(run_turn=run_turn)
+        replayed = replay_all(
+            run_turn=run_turn, on_change=_emit_inbox_wake_change)
         if replayed:
             log.info("replayed %d unfinished handoff wake(s)", sum(replayed.values()))
     except Exception:  # noqa: BLE001 - replay never blocks boot

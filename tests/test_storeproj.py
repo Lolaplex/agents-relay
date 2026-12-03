@@ -276,15 +276,24 @@ def test_synced_persona_passes_job_existence_gate(ws, store_db):
 
 
 def test_synced_only_session_lists(ws, store_db):
+    latest = "synced reply\n" + ("x" * 180) + "\nend"
+    expected = " ".join(latest.split())[:160]
     _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user", "day one opener",
          seq=1, user="me")
-    _msg(store_db, "s1", "2026-11-20T09:00:05Z", "assistant", "reply", seq=2)
+    _msg(store_db, "s1", "2026-11-20T09:00:05Z", "assistant", latest, seq=2)
     rows = list_sessions(ws, persona="default", empty_grace_sec=0)
     assert [r["id"] for r in rows] == ["s1"]
     assert rows[0]["title"] == "day one opener"
     assert rows[0]["last_active"] == "2026-11-20T09:00:05Z"
+    assert rows[0]["last_message"] == expected
+    assert rows[0]["last_role"] == "assistant"
+    assert len(rows[0]["last_message"]) <= 160
+    assert "\n" not in rows[0]["last_message"]
     assert rows[0]["host"] == "hostA"
     assert rows[0]["persona"] == "default"
+    meta = synced_sessions(ws)["live"]["s1"]
+    assert meta["last_message"] == expected
+    assert meta["last_role"] == "assistant"
 
 
 def test_synced_binding_fields_exposed(ws, store_db):
@@ -491,6 +500,31 @@ def test_list_sessions_user_filter_rejects_unstamped(ws, store_db):
     ids = {r["id"] for r in rows}
     # s2 carries no msg:user stamp — unknown owner must not leak
     assert ids == {"s1"}
+
+
+def test_newer_synced_preview_wins_local_trace(ws, store_db):
+    sdir = ws.personas / "default" / "sessions"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "s1.json").write_text(json.dumps(
+        {"id": "s1", "user": "u_x", "start_date": "2026-11-20",
+         "last_active": "2026-11-20T09:01:00Z"}) + "\n",
+        encoding="utf-8")
+    (ws.traces / "2026-11-20.jsonl").write_text(json.dumps({
+        "ts": "2026-11-20T09:01:00Z", "session": "s1", "type": "message",
+        "metadata": {"role": "assistant", "content": "local older"},
+    }) + "\n", encoding="utf-8")
+    _msg(store_db, "s1", "2026-11-20T09:01:00Z", "assistant",
+         "local older", seq=1)
+    _msg(store_db, "s1", "2026-11-21T09:01:00Z", "user",
+         "synced newer", seq=2)
+    rows = list_sessions(ws, persona="default", include_empty=True)
+    row = next(r for r in rows if r["id"] == "s1")
+    assert row["last_message"] == "synced newer"
+    assert row["last_role"] == "user"
+    one = get_session(ws, "default", "s1")
+    assert one is not None
+    assert one["last_message"] == "synced newer"
+    assert one["last_role"] == "user"
 
 
 def test_list_sessions_live_synced_survives_grace(ws, store_db):
