@@ -31,6 +31,10 @@ from typing import Any
 _CHUNK = 500
 
 
+def _clip_preview(text: str, limit: int = 160) -> str:
+    return " ".join(str(text or "").split())[: max(0, int(limit))]
+
+
 def _timestamp_ms(value: object) -> int:
     """Epoch milliseconds from an HLC key, epoch number, or ISO timestamp."""
     raw = str(value or "").strip()
@@ -199,6 +203,17 @@ def _meta_from(session_id: str, attrs: dict[str, str],
     last_active = str(attrs.get("last_active") or "")
     if not last_active and live:
         last_active = str(live[-1].get("ts") or "")
+    last_message = ""
+    last_role = ""
+    for row in reversed(live):
+        role = str(row.get("role") or "")
+        if role not in ("user", "assistant"):
+            continue
+        text = _clip_preview(str(row.get("text") or ""))
+        if text:
+            last_message = text
+            last_role = role
+            break
     persona = user = ""
     for r in live:
         if r.get("persona") or r.get("user"):
@@ -209,6 +224,8 @@ def _meta_from(session_id: str, attrs: dict[str, str],
         "id": session_id,
         "title": title,
         "last_active": last_active,
+        "last_message": last_message,
+        "last_role": last_role,
         # session:host binding when present; else the last projecting host
         "host": str(
             attrs.get("host") or (live[-1].get("host") if live else "") or ""

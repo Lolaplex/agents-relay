@@ -11,6 +11,7 @@ from agents_workspace import Host, Workspace
 from agents_workspace.workspace import _slug, _valid_id
 
 from .read_cache import relay_read_cache
+from .storeproj import _clip_preview
 
 
 WS_PERSONA_FIELDS = frozenset(
@@ -418,6 +419,31 @@ def _session_store(ws: Workspace):
     return SessionStore(ws)
 
 
+def _trace_message_preview(ws: Workspace, session_id: str) -> tuple[str, str, str] | None:
+    try:
+        from agents_traces.store import TraceStore
+    except ImportError:
+        return None
+    latest: tuple[str, str, str] | None = None
+    try:
+        for e in TraceStore(ws.traces).iter_events(session_id=session_id):
+            if e.type != "message":
+                continue
+            md = e.metadata or {}
+            role = str(md.get("role") or "")
+            if role not in ("user", "assistant"):
+                continue
+            text = _clip_preview(str(md.get("content") or ""))
+            if not text:
+                continue
+            ts = str(e.ts or "")
+            if latest is None or ts >= latest[0]:
+                latest = (ts, role, text)
+    except Exception:
+        return None
+    return latest
+
+
 def _synced_row(ws: Workspace, sid: str, meta: dict, persona: str) -> dict:
     """Session-record-shaped dict for a synced-only session."""
     effective = meta.get("persona") or getattr(ws, "default_persona", "") \
@@ -429,7 +455,8 @@ def _synced_row(ws: Workspace, sid: str, meta: dict, persona: str) -> dict:
         "workspace": getattr(ws, "id", ""),
         "synced": True,
     }
-    for key in ("title", "last_active", "host", "branch", "repo"):
+    for key in ("title", "last_active", "last_message", "last_role",
+                "host", "branch", "repo"):
         if meta.get(key):
             row[key] = meta[key]
     if meta.get("wip_unpushed"):
@@ -472,6 +499,7 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
     # day's prompt, not the newest. Skipped entirely when want is empty —
     # a synced-only ws must not walk the trace dir (agents-relay#45).
     titles: dict[str, str] = {}
+    last_msg: dict[str, tuple[str, str, str]] = {}
     scan_ok = False
     if want:
         try:
@@ -480,31 +508,51 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
             files = list(reversed(store_t.list_trace_files()))
             for e in store_t.iter_events(files=files):
                 sid = e.session
-                if sid not in want or sid in titles or e.type != "message":
+                if sid not in want or e.type != "message":
                     continue
                 md = e.metadata or {}
-                if md.get("role") != "user":
+                role = str(md.get("role") or "")
+                if role not in ("user", "assistant"):
                     continue
-                text = " ".join(str(md.get("content") or "").split())
-                if text:
-                    titles[sid] = text[:160]
-                if len(titles) >= len(want):
-                    break
+                text = _clip_preview(str(md.get("content") or ""))
+                if not text:
+                    continue
+                if role == "user" and sid not in titles:
+                    titles[sid] = text
+                ts = str(e.ts or "")
+                prior = last_msg.get(sid)
+                if prior is None or ts >= prior[0]:
+                    last_msg[sid] = (ts, role, text)
             for r in rows:
-                title = titles.get(str(r.get("id") or ""))
+                rid = str(r.get("id") or "")
+                title = titles.get(rid)
                 if title:
                     r["title"] = title
+                preview = last_msg.get(rid)
+                if preview:
+                    r["last_message"] = preview[2]
+                    r["last_role"] = preview[1]
             scan_ok = True
         except Exception:
             pass
     # Enrich listed rows with synced state (title/last_active/binding).
     live_synced = synced.get("live") or {}
     for r in rows:
-        meta = live_synced.get(str(r.get("id") or ""))
+        rid = str(r.get("id") or "")
+        meta = live_synced.get(rid)
         if not meta:
             continue
         if not r.get("title") and meta.get("title"):
             r["title"] = meta["title"]
+        local_preview = last_msg.get(rid)
+        meta_ts = str(meta.get("last_active") or "")
+        local_ts = str((local_preview or ("", "", ""))[0])
+        if meta.get("last_message") \
+                and meta.get("last_role") in ("user", "assistant") \
+                and (local_preview is None
+                     or (meta_ts and (not local_ts or meta_ts >= local_ts))):
+            r["last_message"] = meta["last_message"]
+            r["last_role"] = meta["last_role"]
         for key in ("last_active", "host", "branch", "repo"):
             if meta.get(key) and not r.get(key):
                 r[key] = meta[key]
@@ -593,10 +641,22 @@ def get_session(ws: Workspace, persona: str, session_id: str) -> dict | None:
             return None
         return row
     out = rec.to_dict()
+    local_preview = _trace_message_preview(ws, session_id)
+    if local_preview:
+        out["last_message"] = local_preview[2]
+        out["last_role"] = local_preview[1]
     if meta:
         # synced-only fields fill gaps; store last_active wins when newer
         if not out.get("title") and meta.get("title"):
             out["title"] = meta["title"]
+        meta_ts = str(meta.get("last_active") or "")
+        local_ts = str((local_preview or ("", "", ""))[0])
+        if meta.get("last_message") \
+                and meta.get("last_role") in ("user", "assistant") \
+                and (local_preview is None
+                     or (meta_ts and (not local_ts or meta_ts >= local_ts))):
+            out["last_message"] = meta["last_message"]
+            out["last_role"] = meta["last_role"]
         for key in ("host", "branch", "repo"):
             if meta.get(key) and not out.get(key):
                 out[key] = meta[key]

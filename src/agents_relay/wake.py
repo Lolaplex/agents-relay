@@ -48,6 +48,26 @@ def _ts() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def _notify_change(
+    on_change: Callable[[str, dict[str, Any]], None] | None,
+    action: str,
+    ws,
+    task_id: str,
+    owner: str,
+) -> None:
+    if on_change is None:
+        return
+    try:
+        on_change(action, {
+            "workspace": str(getattr(ws, "id", "") or ""),
+            "persona": owner,
+            "task": task_id,
+            "action": action,
+        })
+    except Exception:  # noqa: BLE001 - observers must not kill wakes
+        log.exception("handoff wake %s change hook failed", task_id)
+
+
 def _write_status(
     ws,
     task_id: str,
@@ -169,6 +189,7 @@ def wake_task(
     *,
     run_turn: Callable[..., Any],
     timeout_sec: int = 900,
+    on_change: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> None:
     """Mark ``task`` running and execute it detached in a daemon thread.
 
@@ -183,10 +204,12 @@ def wake_task(
     if refusal:
         _write_status(ws, task_id, "failed", note=f"wake refused: {refusal}")
         _dequeue(ws, task_id)
+        _notify_change(on_change, "wake_failed", ws, task_id, owner)
         log.warning("handoff wake %s refused: %s", task_id, refusal)
         return
     _enqueue(ws, task)
     _write_status(ws, task_id, "running", note="wake spawned")
+    _notify_change(on_change, "wake_start", ws, task_id, owner)
 
     def _run() -> None:
         status, result, summary = "failed", "", ""
@@ -220,6 +243,13 @@ def wake_task(
         else:
             _dequeue(ws, task_id)
         finally:
+            _notify_change(
+                on_change,
+                "wake_done" if status == "done" else "wake_failed",
+                ws,
+                task_id,
+                owner,
+            )
             _THREADS.discard(threading.current_thread())
 
     t = threading.Thread(target=_run, daemon=True, name=f"wake-{task_id}")
@@ -263,7 +293,13 @@ def team_inbox(ws, *, limit: int = _RECENT_LIMIT) -> dict[str, Any]:
     return {"personas": personas, "recent": recent[: max(1, int(limit))]}
 
 
-def replay(ws, *, run_turn: Callable[..., Any], timeout_sec: int = 900) -> int:
+def replay(
+    ws,
+    *,
+    run_turn: Callable[..., Any],
+    timeout_sec: int = 900,
+    on_change: Callable[[str, dict[str, Any]], None] | None = None,
+) -> int:
     """Re-wake unfinished queued handoffs in ``ws`` after a restart (#93).
 
     Queue files whose task vanished or reached a terminal status are
@@ -288,12 +324,19 @@ def replay(ws, *, run_turn: Callable[..., Any], timeout_sec: int = 900) -> int:
             path.unlink(missing_ok=True)
             continue
         _owner, task = hit
-        wake_task(ws, task, run_turn=run_turn, timeout_sec=timeout_sec)
+        wake_task(
+            ws, task, run_turn=run_turn, timeout_sec=timeout_sec,
+            on_change=on_change)
         n += 1
     return n
 
 
-def replay_all(*, run_turn: Callable[..., Any], timeout_sec: int = 900) -> dict[str, int]:
+def replay_all(
+    *,
+    run_turn: Callable[..., Any],
+    timeout_sec: int = 900,
+    on_change: Callable[[str, dict[str, Any]], None] | None = None,
+) -> dict[str, int]:
     """Boot-time replay across every workspace; ``{ws_id: wakes}``."""
     from .workspaces import list_workspaces
 
@@ -305,7 +348,9 @@ def replay_all(*, run_turn: Callable[..., Any], timeout_sec: int = 900) -> dict[
         return out
     for ws in workspaces:
         try:
-            n = replay(ws, run_turn=run_turn, timeout_sec=timeout_sec)
+            n = replay(
+                ws, run_turn=run_turn, timeout_sec=timeout_sec,
+                on_change=on_change)
         except Exception:  # noqa: BLE001 - one bad ws must not stop boot
             log.exception("handoff replay failed for %s", getattr(ws, "id", ws))
             continue
