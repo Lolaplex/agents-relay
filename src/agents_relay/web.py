@@ -851,6 +851,17 @@ def _drive_run(run: str, entry: dict[str, Any], params: Any, config: Any) -> Non
             entry["done"] = True
             entry["done_at"] = time.monotonic()
             entry["cond"].notify_all()
+        steer_raw = str(entry.get("steer_path") or "")
+        if steer_raw:
+            steer_path = Path(steer_raw)
+            interrupt_path = steer_path.with_name(
+                steer_path.name.replace(".steer.jsonl", ".interrupt")
+            )
+            for path in (steer_path, interrupt_path):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
         if run_done_hook is not None:
             try:
                 run_done_hook(run, entry)

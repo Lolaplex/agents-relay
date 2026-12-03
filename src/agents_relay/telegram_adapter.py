@@ -196,7 +196,21 @@ def _migrate_pref_key(pref_key: str, legacy_chat_id: int | str, config: RelayCon
 
 def _message_access(message: dict, config: RelayConfig, pref_key: str, room_mode: bool) -> tuple[ChatActor, ChatAccess]:
     actor = actor_from_message(message)
-    legacy_dm = not room_mode and chat_allowed(actor.subject, config)
+    # Telegram allowlists delivery chats, not human users. In a private chat
+    # the canonical pref key carries that chat id even when a test/fixture or
+    # compressed payload omits ``from.id``; rooms already passed the outer
+    # channel gate and remain guests until known_as proves membership.
+    platform_user_allowed = True
+    if not room_mode:
+        chat_id = actor.subject
+        try:
+            ref = ConversationRef.parse(pref_key)
+            if ref.platform == "telegram" and ref.space_id == "dm":
+                chat_id = ref.channel_id
+        except ValueError:
+            pass
+        platform_user_allowed = chat_allowed(chat_id, config)
+    legacy_dm = not room_mode and platform_user_allowed
     try:
         ws = _resolve_ws(pref_key, config)
     except Exception:
@@ -204,9 +218,16 @@ def _message_access(message: dict, config: RelayConfig, pref_key: str, room_mode
             actor=actor,
             room_mode=room_mode,
             legacy_dm_fallback=legacy_dm,
+            platform_user_allowed=platform_user_allowed,
             known_as_configured=room_mode,
         )
-    access = access_for_actor(ws, actor, room_mode=room_mode, legacy_dm_allowed=legacy_dm)
+    access = access_for_actor(
+        ws,
+        actor,
+        room_mode=room_mode,
+        legacy_dm_allowed=legacy_dm,
+        platform_user_allowed=platform_user_allowed,
+    )
     return actor_with_member(actor, access), access
 
 

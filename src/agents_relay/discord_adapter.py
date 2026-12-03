@@ -44,6 +44,7 @@ from .telegram_format import extract_traces, humanize_status, visible_reply
 log = logging.getLogger("agents_relay.discord")
 
 _THREAD_TYPES = {10, 11, 12}
+_THREAD_PARENT_CACHE_MAX = 2048
 _thread_parent_cache: dict[str, str] = {}
 
 API_BASE = "https://discord.com/api/v10"
@@ -120,7 +121,10 @@ def cache_thread_channel(channel: dict) -> None:
     channel_id = str(channel.get("id") or "").strip()
     parent_id = str(channel.get("parent_id") or "").strip()
     if ctype in _THREAD_TYPES and channel_id and parent_id:
+        _thread_parent_cache.pop(channel_id, None)
         _thread_parent_cache[channel_id] = parent_id
+        while len(_thread_parent_cache) > _THREAD_PARENT_CACHE_MAX:
+            _thread_parent_cache.pop(next(iter(_thread_parent_cache)))
 
 
 def _lookup_thread_parent(channel_id: str, config: RelayConfig | None) -> str:
@@ -210,7 +214,8 @@ def _migrate_pref_key(pref_key: str, legacy_channel_id: int | str) -> None:
 
 def _message_access(message: dict, config: RelayConfig, pref_key: str, room_mode: bool) -> tuple[ChatActor, ChatAccess]:
     actor = actor_from_message(message)
-    legacy_dm = not room_mode and user_allowed(actor.subject, config)
+    platform_user_allowed = user_allowed(actor.subject, config)
+    legacy_dm = not room_mode and platform_user_allowed
     try:
         ws = _resolve_ws(pref_key)
     except Exception:
@@ -218,9 +223,16 @@ def _message_access(message: dict, config: RelayConfig, pref_key: str, room_mode
             actor=actor,
             room_mode=room_mode,
             legacy_dm_fallback=legacy_dm,
+            platform_user_allowed=platform_user_allowed,
             known_as_configured=room_mode,
         )
-    access = access_for_actor(ws, actor, room_mode=room_mode, legacy_dm_allowed=legacy_dm)
+    access = access_for_actor(
+        ws,
+        actor,
+        room_mode=room_mode,
+        legacy_dm_allowed=legacy_dm,
+        platform_user_allowed=platform_user_allowed,
+    )
     return actor_with_member(actor, access), access
 
 
@@ -348,14 +360,17 @@ def _resolve_discord_emoji(token: str, emoji: str, guild_id: str = "") -> str:
         if guild not in _guild_emoji_cache:
             try:
                 rows = _api_request(token, "GET", f"/guilds/{urllib.parse.quote(guild, safe='')}/emojis", timeout=10, retries=0)
-                _guild_emoji_cache[guild] = {
-                    str(row.get("name") or ""): f"{row.get('name')}:{row.get('id')}"
-                    for row in rows
-                    if isinstance(row, dict) and row.get("name") and row.get("id")
-                } if isinstance(rows, list) else {}
+                if isinstance(rows, list):
+                    _guild_emoji_cache[guild] = {
+                        str(row.get("name") or ""): f"{row.get('name')}:{row.get('id')}"
+                        for row in rows
+                        if isinstance(row, dict) and row.get("name") and row.get("id")
+                    }
             except Exception:
-                _guild_emoji_cache[guild] = {}
-        custom = _guild_emoji_cache[guild].get(name)
+                # Transient REST/network failures must not pin an empty cache
+                # entry forever; the next reaction may retry the lookup.
+                pass
+        custom = _guild_emoji_cache.get(guild, {}).get(name)
         if custom:
             return custom
     return ""
@@ -448,12 +463,17 @@ def send_to_user(
     text: str,
     allowed: tuple[int, ...],
     allow_anyone: bool = False,
+    parent_id: int | None = None,
 ) -> dict:
     if not token:
         raise ValueError("DISCORD_BOT_TOKEN is not set")
     if not channel_id:
         raise ValueError("channel_id is required")
-    permitted = channel_id in allowed or (not allowed and allow_anyone)
+    permitted = (
+        channel_id in allowed
+        or (parent_id is not None and parent_id in allowed)
+        or (not allowed and allow_anyone)
+    )
     if not permitted:
         raise PermissionError("channel_id not in DISCORD_ALLOWED_CHANNEL_IDS")
     ids = deliver_markdown(token, channel_id, text)
@@ -1271,7 +1291,8 @@ def _target_matches_discord_channel(target: str, channel_id: int) -> bool:
 def _approval_access(interaction: dict, config: RelayConfig, record: dict) -> tuple[ChatActor, ChatAccess]:
     actor = actor_from_interaction(interaction)
     room_mode = bool(interaction.get("guild_id"))
-    legacy_dm = not room_mode and user_allowed(actor.subject, config)
+    platform_user_allowed = user_allowed(actor.subject, config)
+    legacy_dm = not room_mode and platform_user_allowed
     ws = None
     ws_id = str(record.get("workspace") or "").strip()
     try:
@@ -1287,7 +1308,13 @@ def _approval_access(interaction: dict, config: RelayConfig, record: dict) -> tu
         ws = None
     if ws is None:
         return actor, ChatAccess(actor=actor, room_mode=room_mode, legacy_dm_fallback=legacy_dm)
-    access = access_for_actor(ws, actor, room_mode=room_mode, legacy_dm_allowed=legacy_dm)
+    access = access_for_actor(
+        ws,
+        actor,
+        room_mode=room_mode,
+        legacy_dm_allowed=legacy_dm,
+        platform_user_allowed=platform_user_allowed,
+    )
     return actor_with_member(actor, access), access
 
 
@@ -1323,16 +1350,24 @@ def _interaction_access(
     room_mode: bool,
 ) -> tuple[ChatActor, ChatAccess]:
     actor = actor_from_interaction(interaction)
-    legacy_dm = not room_mode and user_allowed(actor.subject, config)
+    platform_user_allowed = user_allowed(actor.subject, config)
+    legacy_dm = not room_mode and platform_user_allowed
     ws = _workspace_for_pref(pref_key)
     if ws is None:
         return actor, ChatAccess(
             actor=actor,
             room_mode=room_mode,
             legacy_dm_fallback=legacy_dm,
+            platform_user_allowed=platform_user_allowed,
             known_as_configured=room_mode,
         )
-    access = access_for_actor(ws, actor, room_mode=room_mode, legacy_dm_allowed=legacy_dm)
+    access = access_for_actor(
+        ws,
+        actor,
+        room_mode=room_mode,
+        legacy_dm_allowed=legacy_dm,
+        platform_user_allowed=platform_user_allowed,
+    )
     return actor_with_member(actor, access), access
 
 
@@ -1639,13 +1674,30 @@ def handle_reaction_event(
         channel_id = int(channel_raw)
     except (TypeError, ValueError):
         return None
+    parent_id = conv_ref.channel_id if conv_ref.thread_id else ""
+    if not channel_allowed(channel_id, config, parent_id=parent_id):
+        return None
     ws, target = _workspace_and_mapping_for_discord_reaction(channel_id, conversation, message_id)
     if ws is None or not target or not target.get("session"):
         return None
     conversation = str(target.get("conversation") or conversation)
 
     if action in {"add", "remove"}:
-        actor = actor_from_reaction(data).to_dict()
+        actor_obj = actor_from_reaction(data)
+        if user_id:
+            room_mode = bool(data.get("guild_id"))
+            platform_user_allowed = user_allowed(user_id, config)
+            access = access_for_actor(
+                ws,
+                actor_obj,
+                room_mode=room_mode,
+                legacy_dm_allowed=(not room_mode and platform_user_allowed),
+                platform_user_allowed=platform_user_allowed,
+            )
+            if not access.can_chat:
+                return None
+            actor_obj = actor_with_member(actor_obj, access)
+        actor = actor_obj.to_dict()
     else:
         actor = {"kind": "system", "provider": "discord", "subject": str(data.get("guild_id") or "dm")}
     emoji = _reaction_emoji(data, fallback_all=action == "remove_all")
@@ -1759,8 +1811,11 @@ class DiscordEventRouter:
                     daemon=True,
                 ).start()
             return
-        if event_type in {"THREAD_CREATE", "THREAD_UPDATE", "THREAD_DELETE"} and isinstance(data, dict):
+        if event_type in {"THREAD_CREATE", "THREAD_UPDATE"} and isinstance(data, dict):
             cache_thread_channel(data)
+            return
+        if event_type == "THREAD_DELETE" and isinstance(data, dict):
+            _thread_parent_cache.pop(str(data.get("id") or "").strip(), None)
             return
         if event_type == "GUILD_CREATE" and isinstance(data, dict):
             for channel in data.get("channels") or []:

@@ -477,3 +477,30 @@ class TestTelegramCommandPlane(unittest.TestCase):
         self.assertIsNone(invalid)
         legacy = parse_telegram_control_command({"text": "/stop abc"})
         self.assertEqual(legacy, ("stop", "abc"))
+
+
+class TestReactionAuthorizationRegression(unittest.TestCase):
+    def test_discord_reaction_from_non_allowlisted_user_is_denied(self):
+        from agents_workspace import Host
+        from agents_relay.discord_adapter import handle_reaction_event
+
+        ws = Host.from_env().create("demo")
+        record_delivery_mapping(
+            ws.relay_state,
+            platform="discord",
+            conversation="discord:777:123",
+            platform_message_ids=["555"],
+            session="ses_room",
+        )
+        data = {
+            "channel_id": "123",
+            "guild_id": "777",
+            "message_id": "555",
+            "user_id": "99",
+            "member": {"user": {"id": "99", "username": "mallory"}},
+            "emoji": {"name": "👍"},
+        }
+        ev = handle_reaction_event(data, config=_cfg(discord_allowed_user_ids=(42,)), action="add", bot_user_id=999)
+        self.assertIsNone(ev)
+        rows = [row for row in _trace_rows(ws) if row.get("type") == "chat_reaction"]
+        self.assertEqual(rows, [])

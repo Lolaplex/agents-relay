@@ -195,24 +195,96 @@ def _synced_persona_row(persona_id: str, attrs: dict) -> dict:
     return row
 
 
-def _merge_persona_row(persona_id: str, disk_row: dict | None,
-                       synced_attrs: dict | None) -> dict:
-    """Synced fields fill gaps; local disk values win on conflicts."""
-    if synced_attrs:
-        row = _synced_persona_row(persona_id, synced_attrs)
+def _timestamp_ms(value) -> float:
+    """Normalize epoch seconds/milliseconds, ISO timestamps, or HLC keys to ms."""
+    if value in (None, ""):
+        return 0.0
+    if isinstance(value, (int, float)):
+        numeric = float(value)
     else:
-        row = {"id": persona_id}
-    if disk_row is not None:
+        raw = str(value).strip()
+        if not raw:
+            return 0.0
+        head = raw.split(".", 1)[0]
+        if head.isdigit() and len(head) >= 12 and "." in raw:
+            numeric = float(head)
+        else:
+            try:
+                numeric = float(raw)
+            except ValueError:
+                try:
+                    stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                    numeric = stamp.timestamp() * 1000.0
+                except (TypeError, ValueError):
+                    return 0.0
+    if numeric <= 0:
+        return 0.0
+    # Epoch seconds are ten digits at present; epoch milliseconds are thirteen.
+    if numeric < 100_000_000_000:
+        return numeric * 1000.0
+    return numeric
+
+
+def _synced_persona_ms(attrs: dict | None) -> float:
+    if not attrs:
+        return 0.0
+    return max(
+        (_timestamp_ms(attrs.get(key))
+         for key in ("updated_at", "persona:updated_at", "updated_ms", "_updated_ms")),
+        default=0.0,
+    )
+
+
+# Fields owned by the portable persona projection. When the newer synced state
+# retracts one, the older local manifest value must not leak back into reads.
+_SYNCED_WIN_CLEAR_FIELDS = frozenset(
+    (WS_PERSONA_FIELDS | _SYNCED_PERSONA_KEEP_FIELDS | {"prompt", "source"}) - {"id"}
+)
+
+
+def _merge_persona_row(
+    persona_id: str,
+    disk_row: dict | None,
+    synced_attrs: dict | None,
+    disk_mtime_ms: float = 0.0,
+) -> dict:
+    """Merge local and synced personas by last-write-wins timestamp.
+
+    Disk wins equal/unknown timestamps as the local override. A strictly newer
+    synced projection wins the portable persona fields without ever writing
+    that state back to ``persona.json``.
+    """
+    synced_row = _synced_persona_row(persona_id, synced_attrs) if synced_attrs else {"id": persona_id}
+    if disk_row is None:
+        synced_row.setdefault("id", persona_id)
+        synced_row["source"] = "synced"
+        return synced_row
+    synced_ms = _synced_persona_ms(synced_attrs)
+    disk_ms = _timestamp_ms(disk_mtime_ms)
+    if synced_ms and (not disk_ms or synced_ms > disk_ms):
+        row = dict(disk_row)
+        for key in _SYNCED_WIN_CLEAR_FIELDS:
+            row.pop(key, None)
+        row.update(synced_row)
+        row["source"] = "synced"
+    else:
+        row = dict(synced_row)
         row.update(disk_row)
-        row.setdefault("id", persona_id)
+        if disk_row.get("system_append") == "" and "prompt" not in disk_row:
+            # An empty local prompt retracts the synced prompt alias too;
+            # otherwise the stale synced value survives through the fallback.
+            row["prompt"] = ""
+        row["source"] = "workspace"
+    row["id"] = persona_id
     return row
 
 
 def list_personas(ws: Workspace) -> list[dict]:
     """Local persona manifests unioned with live synced ``persona:*`` rows.
 
-    Disk wins conflicts as the local override; ``persona:deleted`` synced
-    tombstones suppress both disk and projected rows. Synced-only rows carry
+    Newer synced state wins portable fields by LWW; equal/unknown timestamps
+    keep disk as the local override. ``persona:deleted`` synced tombstones
+    suppress both disk and projected rows. Synced-only rows carry
     ``synced: True`` so clients can distinguish them from local manifests.
     """
     root = Path(ws.personas)
@@ -224,22 +296,23 @@ def list_personas(ws: Workspace) -> list[dict]:
                 continue
             try:
                 data = json.loads(manifest.read_text(encoding="utf-8"))
+                mtime_ms = manifest.stat().st_mtime * 1000.0
             except (OSError, json.JSONDecodeError):
                 continue
             if isinstance(data, dict):
                 data.setdefault("id", entry.name)
-                disk_rows.append(data)
+                disk_rows.append((data, mtime_ms))
     synced = _synced_persona_state(ws)
     dead = synced.get("dead") or set()
     live = synced.get("live") or {}
-    disk_by_id: dict[str, dict] = {}
-    for row in disk_rows:
+    disk_by_id: dict[str, tuple[dict, float]] = {}
+    for row, mtime_ms in disk_rows:
         pid = str(row.get("id") or "")
         if pid and pid not in dead:
-            disk_by_id[pid] = row
+            disk_by_id[pid] = (row, mtime_ms)
     rows = []
-    for pid, disk_row in disk_by_id.items():
-        rows.append(_merge_persona_row(pid, disk_row, live.get(pid)))
+    for pid, (disk_row, mtime_ms) in disk_by_id.items():
+        rows.append(_merge_persona_row(pid, disk_row, live.get(pid), mtime_ms))
     for pid in sorted(live):
         if pid in disk_by_id:
             continue
@@ -253,9 +326,11 @@ def get_persona(ws: Workspace, persona_id: str) -> dict | None:
     _valid_id(persona_id)
     manifest = Path(ws.personas) / persona_id / "persona.json"
     disk_row = None
+    disk_mtime_ms = 0.0
     if manifest.is_file():
         try:
             data = json.loads(manifest.read_text(encoding="utf-8"))
+            disk_mtime_ms = manifest.stat().st_mtime * 1000.0
         except (OSError, json.JSONDecodeError):
             data = None
         if isinstance(data, dict):
@@ -267,7 +342,7 @@ def get_persona(ws: Workspace, persona_id: str) -> dict | None:
     attrs = (synced.get("live") or {}).get(persona_id)
     if disk_row is None and attrs is None:
         return None
-    row = _merge_persona_row(persona_id, disk_row, attrs)
+    row = _merge_persona_row(persona_id, disk_row, attrs, disk_mtime_ms)
     if disk_row is None:
         row["synced"] = True
     return row

@@ -51,6 +51,7 @@ class _Server:
     def close(self) -> None:
         self.server.shutdown()
         self.thread.join(timeout=2)
+        self.server.server_close()
 
     def request(self, method: str, path: str, body: dict | None = None, headers: dict | None = None):
         conn = HTTPConnection(self.host, self.port, timeout=10)
@@ -866,3 +867,24 @@ class TestTurnSurvivesClientDrop(unittest.TestCase):
         self.assertEqual(h.out, 400)
         with web_mod._ACTIVE_LOCK:
             self.assertNotIn("bad1", web_mod._ACTIVE)
+
+
+class TestWebRunFileCleanup(unittest.TestCase):
+    def test_drive_run_finally_unlinks_web_steer_and_interrupt_files(self):
+        from types import SimpleNamespace
+
+        from agents_relay import web as web_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            steer = Path(tmp) / "web-r1.steer.jsonl"
+            interrupt = Path(tmp) / "web-r1.interrupt"
+            steer.write_text("", encoding="utf-8")
+            interrupt.write_text("", encoding="utf-8")
+            entry = web_mod._new_run_entry()
+            entry["steer_path"] = str(steer)
+            with patch.object(web_mod, "iter_loop_stream_live", return_value=iter(())), \
+                    patch.object(web_mod, "_schedule_reap", lambda *args: None):
+                web_mod._drive_run("r1", entry, SimpleNamespace(), _cfg())
+            self.assertTrue(entry["done"])
+            self.assertFalse(steer.exists())
+            self.assertFalse(interrupt.exists())

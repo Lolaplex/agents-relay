@@ -4290,6 +4290,16 @@ class TurnHandler(BaseHTTPRequestHandler):
             # (canonical "workspace" key — agents-relay#45).
             self._write_json({"ok": True, "workspace": row}, 200)
             return
+        # PATCH /v1/workspaces/<ws>/personas[/] names no persona. Query
+        # parsing normalizes the trailing slash away, so reject the empty
+        # collection ref explicitly instead of falling through to 404/500.
+        if (len(parts) == 5 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "personas"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            self.send_error(400, "persona id is required")
+            return
         # PATCH /v1/workspaces/<ws>/personas/<p> — edit one manifest.
         # On a ws-share peer this materializes a synced-only persona as the
         # local override that klanker's next projection tick owns.
@@ -4311,7 +4321,12 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             from .workspaces import create_persona, get_persona
 
-            if get_persona(ws, persona) is None:
+            try:
+                existing_persona = get_persona(ws, persona)
+            except ValueError as exc:
+                self.send_error(400, str(exc))
+                return
+            if existing_persona is None:
                 self.send_error(404, "unknown persona")
                 return
             try:

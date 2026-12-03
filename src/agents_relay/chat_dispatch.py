@@ -81,6 +81,7 @@ def send_text(target: ChatTarget | str, text: str, config: RelayConfig | None = 
             text=text,
             allowed=cfg.discord_allowed_channel_ids,
             allow_anyone=cfg.allow_anyone,
+            parent_id=int(ref.channel_id) if ref.thread_id else None,
         )
         return [str(mid) for mid in result.get("message_ids") or []]
     raise ValueError(f"unsupported chat platform: {ref.platform!r}")

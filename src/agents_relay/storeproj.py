@@ -22,12 +22,35 @@ from __future__ import annotations
 
 import hashlib
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 # SQLite caps bound variables at 999 — chunk every literal IN () well
 # under that (agents-relay#45: >999-msg sessions silently vanished).
 _CHUNK = 500
+
+
+def _timestamp_ms(value: object) -> int:
+    """Epoch milliseconds from an HLC key, epoch number, or ISO timestamp."""
+    raw = str(value or "").strip()
+    if not raw:
+        return 0
+    head = raw.split(".", 1)[0]
+    if head.isdigit() and len(head) >= 12 and "." in raw:
+        try:
+            return int(head)
+        except ValueError:
+            return 0
+    try:
+        numeric = float(raw)
+        return int(numeric * 1000 if numeric < 100_000_000_000 else numeric)
+    except (TypeError, ValueError):
+        pass
+    try:
+        return int(datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp() * 1000)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _connect(ws):
@@ -269,6 +292,35 @@ def synced_personas(ws) -> dict:
             pid = entity.split(":", 1)[1]
             if pid:
                 rows.setdefault(pid, {})[a.split(":", 1)[1]] = str(v)
+        # Latest ordering key per persona, including retractions. Klanker's
+        # live projection uses the source manifest mtime as the HLC epoch,
+        # making this the two-way LWW timestamp relay reads need.
+        stamps: dict[str, int] = {}
+        for e, ord_text in conn.execute(
+                "SELECT e, MAX(ord) FROM datom"
+                " WHERE e LIKE 'persona:%' GROUP BY e"):
+            stamps[str(e)] = _timestamp_ms(ord_text)
+        # Legacy rows may predate HLC ord keys; fall back to the newest
+        # transaction's own HLC/timestamp rather than treating them as timeless.
+        for e, tx_id in conn.execute(
+                "SELECT e, MAX(tx) FROM datom"
+                " WHERE e LIKE 'persona:%' GROUP BY e"):
+            row = conn.execute(
+                "SELECT hlc, ts FROM tx WHERE id = ?", (tx_id,)).fetchone()
+            if row:
+                hlc_ms = _timestamp_ms(row[0])
+                # tx.ts is the local ingestion/record time. It is only a
+                # fallback for legacy rows without an HLC; preferring it over
+                # the HLC would confuse replication time with edit time.
+                tx_ms = _timestamp_ms(row[1]) if not hlc_ms else 0
+                entity = str(e)
+                stamps[entity] = max(stamps.get(entity, 0), hlc_ms, tx_ms)
+        for entity, ms in stamps.items():
+            if not entity.startswith("persona:"):
+                continue
+            pid = entity.split(":", 1)[1]
+            if pid and ms and pid in rows:
+                rows[pid]["_updated_ms"] = str(ms)
         live: dict[str, dict[str, str]] = {}
         dead: set[str] = set()
         for pid, attrs in rows.items():

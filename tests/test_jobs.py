@@ -42,6 +42,7 @@ class _Server:
     def close(self) -> None:
         self.server.shutdown()
         self.thread.join(timeout=2)
+        self.server.server_close()
 
     def request(self, method: str, path: str, body: dict | None = None):
         conn = HTTPConnection(self.host, self.port, timeout=10)
@@ -162,6 +163,25 @@ class TestCodingJobs(unittest.TestCase):
         finally:
             server.close()
 
+
+
+class TestJobFileCleanup(unittest.TestCase):
+    def test_finish_unlinks_interrupt_and_steer_files(self):
+        from pathlib import Path
+
+        from agents_relay.jobs import Job, JobRegistry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            interrupt = Path(tmp) / "job.interrupt"
+            steer = Path(tmp) / "job.steer.jsonl"
+            interrupt.write_text("", encoding="utf-8")
+            steer.write_text("", encoding="utf-8")
+            job = Job("job-cleanup", "chat", "goal")
+            job.interrupt_path = str(interrupt)
+            job.steer_path = str(steer)
+            JobRegistry().finish(job)
+            self.assertFalse(interrupt.exists())
+            self.assertFalse(steer.exists())
 
 if __name__ == "__main__":
     unittest.main()

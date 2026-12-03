@@ -15,23 +15,31 @@ class ChatAccess:
     role: str = ""
     room_mode: bool = False
     legacy_dm_fallback: bool = False
+    platform_user_allowed: bool = False
     known_as_configured: bool = False
     matched_known_as: dict[str, Any] | None = None
 
     @property
     def can_chat(self) -> bool:
-        # Platform room/chat allowlisting is checked before this object is
-        # built. Membership refines control authority; it never broadens the
-        # platform gate.
+        # Platform adapters supply their room/chat allowlist decision on this
+        # object. Membership refines control authority; it never broadens the
+        # platform gate for unbound outsiders.
         if self.member_id:
             return True
         if self.room_mode and not self.known_as_configured:
-            # Legacy installs have no bindings yet. Room participants may chat,
-            # but they remain guests with no control authority.
-            return True
+            # Legacy installs have no bindings yet. The platform adapter decides
+            # whether unbound room participants may chat; they remain guests
+            # with no control authority either way.
+            return self.platform_user_allowed
         if self.legacy_dm_fallback:
             return True
-        return not self.known_as_configured
+        if not self.room_mode and not self.known_as_configured:
+            # Telegram's platform boundary is the allowlisted chat rather than
+            # the sender id, while Discord passes its explicit user decision in
+            # the same field. Either way an unbound legacy DM must not become
+            # open merely because bindings are absent.
+            return self.platform_user_allowed
+        return False
 
     @property
     def can_approve(self) -> bool:
@@ -79,6 +87,7 @@ def access_for_actor(
     *,
     room_mode: bool,
     legacy_dm_allowed: bool = False,
+    platform_user_allowed: bool = False,
 ) -> ChatAccess:
     """Resolve actor authority without conflating platform ids and users.
 
@@ -100,6 +109,7 @@ def access_for_actor(
             member_id=str(member.get("id") or ""),
             role=str(member.get("role") or ""),
             room_mode=room_mode,
+            platform_user_allowed=platform_user_allowed,
             known_as_configured=configured,
             matched_known_as=dict(member.get("matched_known_as") or {}),
         )
@@ -107,6 +117,7 @@ def access_for_actor(
         actor=actor,
         room_mode=room_mode,
         legacy_dm_fallback=bool(legacy_dm_allowed and not room_mode and not configured),
+        platform_user_allowed=platform_user_allowed,
         known_as_configured=configured,
     )
 

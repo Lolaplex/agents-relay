@@ -490,10 +490,11 @@ class TestDiscordDispatch(unittest.TestCase):
                 second_done.set()
             return _result("ok")
 
+        cfg = _cfg(discord_allowed_user_ids=(42, 43))
         try:
             dispatch_message(
                 _message("<@999> first", author_id="42"),
-                config=self.cfg,
+                config=cfg,
                 on_turn=fake_turn,
                 registry=self.registry,
                 bot_user_id=999,
@@ -501,7 +502,7 @@ class TestDiscordDispatch(unittest.TestCase):
             self._wait_event(first_started)
             dispatch_message(
                 _message("<@999> second", author_id="43"),
-                config=self.cfg,
+                config=cfg,
                 on_turn=fake_turn,
                 registry=self.registry,
                 bot_user_id=999,
@@ -792,6 +793,142 @@ class TestDiscordGateway(unittest.TestCase):
             client._run_connection(ws, threading.Event())
         self.assertEqual(ws.timeout, 67.5)
 
+
+
+class TestDiscordFailClosedRegression(unittest.TestCase):
+    """P0: room membership refinement must never bypass the platform user gate."""
+
+    def test_guild_room_non_allowlisted_user_denied_without_known_as(self):
+        import tempfile
+        from pathlib import Path
+
+        from agents_workspace import Host
+        from agents_relay.discord_adapter import dispatch_message
+        from agents_relay.jobs import JobRegistry
+
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"AGENTS_HOST_DIR": str(Path(tmp) / "host")}, clear=False):
+            Host(dir=Path(tmp) / "host").create("demo")
+            dispatch_message(
+                _message("<@999> hi", author_id="99"),
+                config=_cfg(discord_allowed_user_ids=(42,)),
+                on_turn=lambda **kw: calls.append(kw) or _result(),
+                registry=JobRegistry(),
+                bot_user_id=999,
+            )
+        self.assertEqual(calls, [])
+
+    def test_known_as_member_retains_room_access_but_outsider_fails_closed(self):
+        from agents_workspace import Host
+        from agents_workspace.members import write_members
+        from agents_relay.discord_adapter import dispatch_message
+        from agents_relay.jobs import JobRegistry
+
+        ws = Host.from_env().create("demo")
+        write_members(ws, [
+            {"id": "u_member", "role": "member", "known_as": [{"provider": "discord", "subject": "99"}]},
+        ])
+        io = DiscordIoCapture()
+        registry = JobRegistry()
+        done = threading.Event()
+        calls = []
+        with io.patch():
+            dispatch_message(
+                _message("<@999> hi", author_id="99"),
+                config=_cfg(discord_allowed_user_ids=(42,)),
+                on_turn=lambda **kw: done.set() or _result(),
+                registry=registry,
+                bot_user_id=999,
+            )
+            self.assertTrue(done.wait(2), "known_as-bound member should retain room chat access")
+            dispatch_message(
+                _message("<@999> hi", author_id="100"),
+                config=_cfg(discord_allowed_user_ids=(42,)),
+                on_turn=lambda **kw: calls.append(kw) or _result(),
+                registry=registry,
+                bot_user_id=999,
+            )
+        registry.shutdown()
+        self.assertEqual(calls, [])
+
+    def test_slash_control_commands_deny_non_allowlisted_user_in_guild_and_dm(self):
+        import tempfile
+        from pathlib import Path
+
+        from agents_workspace import Host
+        from agents_relay.discord_adapter import handle_application_command
+        from agents_relay.jobs import JobRegistry
+
+        def interaction(name: str, *, guild: bool) -> dict:
+            row = {
+                "type": 2,
+                "id": "ix-deny",
+                "token": "tok-deny",
+                "channel_id": "123",
+                "channel": {"id": "123", "type": 0},
+                "data": {"name": name, "options": []},
+            }
+            if guild:
+                row["guild_id"] = "777"
+                row["member"] = {"user": {"id": "99", "username": "mallory"}}
+            else:
+                row["user"] = {"id": "99", "username": "mallory"}
+            return row
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"AGENTS_HOST_DIR": str(Path(tmp) / "host")}, clear=False):
+            Host(dir=Path(tmp) / "host").create("demo")
+            for guild in (True, False):
+                for name in ("jobs", "stop", "steer", "new", "persona", "model", "workspace"):
+                    with self.subTest(name=name, guild=guild), patch("agents_relay.discord_adapter.respond_interaction") as respond:
+                        handle_application_command(
+                            interaction(name, guild=guild),
+                            config=_cfg(discord_allowed_user_ids=(42,)),
+                            registry=JobRegistry(),
+                            on_turn=lambda **kw: self.fail("denied slash command must not start a turn"),
+                        )
+                    payload = respond.call_args.args[2]
+                    self.assertEqual(payload["data"]["content"], "Not allowed")
+
+
+class TestDiscordCacheHygiene(unittest.TestCase):
+    def test_thread_cache_is_bounded_and_delete_evicts(self):
+        from agents_relay.discord_adapter import (
+            DiscordEventRouter,
+            _THREAD_PARENT_CACHE_MAX,
+            _thread_parent_cache,
+            cache_thread_channel,
+        )
+
+        old = dict(_thread_parent_cache)
+        try:
+            _thread_parent_cache.clear()
+            for idx in range(_THREAD_PARENT_CACHE_MAX + 2):
+                cache_thread_channel({"id": str(idx), "parent_id": "p", "type": 11})
+            self.assertEqual(len(_thread_parent_cache), _THREAD_PARENT_CACHE_MAX)
+            self.assertNotIn("0", _thread_parent_cache)
+            self.assertNotIn("1", _thread_parent_cache)
+            cache_thread_channel({"id": "victim", "parent_id": "parent", "type": 11})
+            DiscordEventRouter(_cfg()).dispatch("THREAD_DELETE", {"id": "victim"})
+            self.assertNotIn("victim", _thread_parent_cache)
+        finally:
+            _thread_parent_cache.clear()
+            _thread_parent_cache.update(old)
+
+    def test_guild_emoji_lookup_retries_after_transient_failure(self):
+        from agents_relay import discord_adapter as adapter
+
+        adapter._guild_emoji_cache.pop("777", None)
+        try:
+            with patch(
+                "agents_relay.discord_adapter._api_request",
+                side_effect=[RuntimeError("offline"), {}, [{"name": "party", "id": "e1"}]],
+            ) as api:
+                self.assertEqual(adapter._resolve_discord_emoji("tok", ":party:", "777"), "")
+                self.assertEqual(adapter._resolve_discord_emoji("tok", ":party:", "777"), "")
+                self.assertEqual(adapter._resolve_discord_emoji("tok", ":party:", "777"), "party:e1")
+            self.assertEqual(api.call_count, 3)
+        finally:
+            adapter._guild_emoji_cache.pop("777", None)
 
 if __name__ == "__main__":
     unittest.main()

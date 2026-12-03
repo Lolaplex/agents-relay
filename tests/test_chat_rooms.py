@@ -473,5 +473,38 @@ class TestStrictRoomAuthorization(unittest.TestCase):
             thread.join(timeout=2)
 
 
+
+class TestTraceSyncScopePropagation(unittest.TestCase):
+    def test_prepare_loop_sets_scope_by_workspace_policy_and_room_mode(self):
+        from agents_workspace import Host
+        from agents_relay.turn import TurnParams, prepare_loop
+
+        host = Host.from_env()
+        synced = host.create("synced-ws", sync_policy="synced", sync_hosts=[])
+        local = host.create("local-ws", sync_policy="local")
+        cfg = _cfg()
+        for ws, room_mode, want in (
+            (synced, True, "room"),
+            (synced, False, "workspace"),
+            (local, True, "none"),
+            (local, False, "none"),
+        ):
+            with self.subTest(ws=ws.id, room_mode=room_mode):
+                _params, _notes, extra = prepare_loop(
+                    TurnParams(message="hi", workspace=ws.id, room_mode=room_mode), cfg
+                )
+                self.assertEqual(extra["AGENTS_TRACE_SYNC_SCOPE"], want)
+
+    def test_prepare_loop_preserves_explicit_trace_sync_scope(self):
+        from agents_workspace import Host
+        from agents_relay.turn import TurnParams, prepare_loop
+
+        ws = Host.from_env().create("synced-ws", sync_policy="synced", sync_hosts=[])
+        with patch.dict(os.environ, {"AGENTS_TRACE_SYNC_SCOPE": "none"}, clear=False):
+            _params, _notes, extra = prepare_loop(
+                TurnParams(message="hi", workspace=ws.id, room_mode=True), _cfg()
+            )
+        self.assertEqual(extra["AGENTS_TRACE_SYNC_SCOPE"], "none")
+
 if __name__ == "__main__":
     unittest.main()
