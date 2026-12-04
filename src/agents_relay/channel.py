@@ -411,6 +411,24 @@ class ChannelHub:
                         not str(payload.get("id") or "").strip():
                     malformed += 1
                     continue
+                # ws_member devices are workspace guests — mirroring
+                # approval asks/decisions is host/client operator
+                # surface. A guest injecting approval-req frames could
+                # phish operators with fake asks (agents-relay#46).
+                try:
+                    from .devices import load_devices
+
+                    sender_role = str(
+                        (load_devices().get(device_id) or {})
+                        .get("role") or "")
+                except Exception:  # noqa: BLE001 - registry read fails closed
+                    sender_role = ""
+                if sender_role == "ws_member":
+                    log.warning(
+                        "ws_member %s attempted %s frame injection — dropped",
+                        device_id, kind)
+                    malformed += 1
+                    continue
                 if kind == "approval-res":
                     # Forgery guard (agents-relay#44): only a client
                     # device the approval's workspace actually allows may

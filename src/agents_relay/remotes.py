@@ -555,6 +555,21 @@ def _proxy_via_channel(
                             413 if "too large" in str(exc) else 400)
         return
     req: dict = {"method": handler.command, "path": path}
+    # Caller role rides the RPC envelope so the spoke can enforce its
+    # own guest-execution/sync-policy ACLs — a compromised or confused
+    # hub must not be able to launder ws_member turns (agents-relay#46).
+    try:
+        caller_ctx = handler._auth_ctx()  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001
+        caller_ctx = {}
+    role = str(caller_ctx.get("role") or "")
+    # Narrowing-only transitive caller role from spoke->hub->spoke hops:
+    # a header may tighten a host/admin caller to ws_member, never widen.
+    if role != "ws_member":
+        hdr_role = str(handler.headers.get("X-Caller-Role") or "").strip()
+        if hdr_role == "ws_member":
+            role = "ws_member"
+    req["caller_role"] = role
     if data is not None:
         import base64
 

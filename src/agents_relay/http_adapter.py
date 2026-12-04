@@ -300,14 +300,14 @@ _WS_MEMBER_ALWAYS = frozenset({
 })
 _WS_MEMBER_TURN = frozenset({
     "/v1/turn", "/v1/chat/stream", "/v1/stream",
-    "/v1/runs/stream", "/v1/chat/stop", "/v1/inject",
+    "/v1/runs/stream", "/v1/chat/stop",
 })
 # Body keys a ws_member caller may never set — exec/policy escapes
 # (workdir, browser_profile, force-driven host switch) are host trust
 # boundaries, not guest surface (agents-relay#44).
 _WS_MEMBER_DENY_KEYS = frozenset({
     "sync_hosts", "approval_mode", "workdir", "workdir_lock",
-    "browser_profile", "force", "new_host", "label",
+    "browser_profile", "force", "new_host", "host", "label",
     "sync_policy", "default_host", "repos", "execution",
 })
 
@@ -401,6 +401,11 @@ def _ws_member_gate(ctx: dict, method: str, path: str,
             return "archive management is denied to workspace guests"
         if not _ws_allowed(ctx, ws_id):
             return "workspace not in allowlist"
+        # Session host switches move execution between devices — host
+        # trust surface, never guest surface (agents-relay#46).
+        if (len(parts) == 7 and parts[4] == "sessions"
+                and parts[6] == "host"):
+            return "session host switch is denied to workspace guests"
         if method == "DELETE":
             if len(parts) == 4:
                 return "ws_member cannot delete workspaces"
@@ -410,6 +415,69 @@ def _ws_member_gate(ctx: dict, method: str, path: str,
                 return "ws_member cannot hard-delete"
         return ""
     return "denied to workspace guests"
+
+
+def _guest_execution_denied(ws_id: str) -> str:
+    """Rejection reason when a guest turn would execute unsandboxed in
+    ``ws_id``; "" when the workspace is container-sandboxed or the owner
+    explicitly opted in. Fail-closed on every resolution error.
+
+    Older agents-workspace versions lack ``guest_execution_allowed`` —
+    the fallback demands ``isolation == "container"`` verbatim
+    (agents-relay#46)."""
+    try:
+        from .workspaces import get_workspace
+
+        ws = get_workspace(ws_id)
+    except Exception:  # noqa: BLE001 - resolution fails closed
+        return f"unknown workspace: {ws_id!r}"
+    try:
+        from agents_workspace.runtime import guest_execution_allowed
+    except ImportError:
+        guest_execution_allowed = None
+    if guest_execution_allowed is not None:
+        try:
+            ok, reason = guest_execution_allowed(ws)
+        except Exception:  # noqa: BLE001 - policy evaluation fails closed
+            return "guest execution policy unavailable"
+        return "" if ok else str(reason or "guest execution denied")
+    mode = str(getattr(ws, "isolation", "") or "").strip().lower()
+    if mode == "container":
+        return ""
+    return "guest execution requires isolation=container"
+
+
+def _ws_member_turn_denied(ctx: dict, body: dict) -> str:
+    """Turn-gate reason for ws_member callers, else "".
+
+    acp.* providers spawn arbitrary local agent binaries — host exec
+    surface, never guest surface. Unsandboxed ``local`` workspaces
+    refuse guest turns outright (agents-relay#46)."""
+    if ctx.get("role") != "ws_member":
+        return ""
+    provider = str((body or {}).get("provider") or "").strip()
+    if provider.startswith("acp."):
+        return "acp providers are denied to workspace guests"
+    return _guest_execution_denied(_body_ws(body))
+
+
+_PROVIDER_GUEST_KEYS = frozenset({
+    "id", "name", "label", "kind", "models", "default", "configured",
+})
+
+
+def _is_acp_provider_row(row: dict) -> bool:
+    """acp.* rows spawn arbitrary local agent binaries — never guest-visible."""
+    return (str((row or {}).get("name") or "").startswith("acp.")
+            or str((row or {}).get("id") or "").startswith("acp.")
+            or str((row or {}).get("kind") or "") == "acp-agent")
+
+
+def _guest_provider_row(row: dict) -> dict:
+    """Display/selection metadata only — host internals (urls, key envs,
+    commands, paths) never leak to workspace guests (agents-relay#46)."""
+    return {k: v for k, v in dict(row or {}).items()
+            if k in _PROVIDER_GUEST_KEYS}
 
 
 def _check_device(handler: BaseHTTPRequestHandler) -> str:
@@ -2548,6 +2616,10 @@ class TurnHandler(BaseHTTPRequestHandler):
             if _ws_member_body_denied(ctx, body):
                 self.send_error(403, "ws_member cannot set workdir/policy fields")
                 return
+            turn_denied = _ws_member_turn_denied(ctx, body)
+            if turn_denied:
+                self.send_error(403, turn_denied)
+                return
             directive_error = turn_directive_error(body)
             if directive_error:
                 self.send_error(400, directive_error)
@@ -2693,6 +2765,10 @@ class TurnHandler(BaseHTTPRequestHandler):
             if _ws_member_body_denied(ctx, body):
                 self.send_error(403, "ws_member cannot set workdir/policy fields")
                 return
+            turn_denied = _ws_member_turn_denied(ctx, body)
+            if turn_denied:
+                self.send_error(403, turn_denied)
+                return
             directive_error = turn_directive_error(body)
             if directive_error:
                 self.send_error(400, directive_error)
@@ -2739,6 +2815,10 @@ class TurnHandler(BaseHTTPRequestHandler):
             return
         if _ws_member_body_denied(ctx, body):
             self.send_error(403, "ws_member cannot set workdir/policy fields")
+            return
+        turn_denied = _ws_member_turn_denied(ctx, body)
+        if turn_denied:
+            self.send_error(403, turn_denied)
             return
         if path == "/v1/turn":
             directive_error = turn_directive_error(body)
@@ -2985,6 +3065,12 @@ class TurnHandler(BaseHTTPRequestHandler):
                 .strip().lower() in ("1", "true", "yes")
             ) or bool(task.get("wake"))
             if wake:
+                hctx = self._auth_ctx()
+                if hctx.get("role") == "ws_member":
+                    guest_denied = _guest_execution_denied(ws.id)
+                    if guest_denied:
+                        self.send_error(403, guest_denied)
+                        return
                 from .wake import wake_task
 
                 wake_task(
@@ -3888,6 +3974,12 @@ class TurnHandler(BaseHTTPRequestHandler):
                     rctx, str(query_params.get("workspace") or "")):
                 self.send_error(403, "workspace not in allowlist")
                 return
+            if rctx.get("role") == "ws_member":
+                guest_denied = _guest_execution_denied(
+                    str(query_params.get("workspace") or ""))
+                if guest_denied:
+                    self.send_error(403, guest_denied)
+                    return
             # re-attach follows the run's executing host, not the local
             # (empty) _ACTIVE table (klanker#148)
             if remote_query_dispatch is not None and remote_query_dispatch(
@@ -3970,6 +4062,11 @@ class TurnHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self.send_error(500, f"providers unavailable: {exc}")
                 return
+            if self._auth_ctx().get("role") == "ws_member":
+                rows = [_guest_provider_row(r) for r in rows
+                        if not _is_acp_provider_row(r)]
+                hidden_list = [h for h in hidden_list
+                               if not str(h).startswith("acp.")]
             self._write_json({"ok": True, "providers": rows, "hidden": hidden_list}, 200)
             return
         if path == "/v1/host":
