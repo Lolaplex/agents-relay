@@ -346,6 +346,89 @@ def _rpc_http(params: dict, cfg: RelayConfig) -> Iterator[dict]:
         except (TypeError, ValueError):
             pass
 
+    # Workspace-aware ACLs (agents-relay#46): the spoke executes with
+    # its own master secret, so a hub — compromised or confused — must
+    # never reach local-only workspaces or launder unsandboxed guest
+    # turns through this proxy.
+    import json as _json
+
+    clean_path = path.rstrip("/")
+    ws_ref = ""
+    if clean_path == "/v1/workspaces":
+        # Bare enumeration would leak private "local" workspaces that
+        # were never announced to any hub — denied outright.
+        yield {"error": "channel http rpc denied: workspace enumeration",
+               "status": 403, "done": True}
+        return
+    if clean_path.startswith("/v1/workspaces/"):
+        wparts = clean_path.split("/")
+        if len(wparts) >= 4:
+            ws_ref = wparts[3]
+    if not ws_ref and query:
+        ws_ref = urllib.parse.parse_qs(query).get("workspace", [""])[0]
+    body_json: dict = {}
+    if data is not None:
+        try:
+            parsed = _json.loads(data.decode("utf-8"))
+            if isinstance(parsed, dict):
+                body_json = parsed
+        except (UnicodeDecodeError, ValueError):
+            body_json = {}
+    if not ws_ref:
+        ws_ref = str(body_json.get("workspace") or "").strip()
+
+    ws_obj = None
+    if ws_ref:
+        try:
+            from .workspaces import get_workspace
+
+            ws_obj = get_workspace(ws_ref)
+        except Exception:  # noqa: BLE001 - unknown ws resolves to None
+            ws_obj = None
+    if ws_obj is not None:
+        policy = str(getattr(ws_obj, "sync_policy", "") or "").strip().lower()
+        if policy not in ("synced", "shared"):
+            yield {"error": "local-only workspace refuses remote rpc",
+                   "status": 403, "done": True}
+            return
+    if clean_path.startswith("/v1/traces") or clean_path.startswith("/v1/klanker/git"):
+        # Trace/git surfaces expose workspace content — they require a
+        # valid synced workspace target, never a local-only or unknown one.
+        if ws_obj is None:
+            yield {"error": "channel http rpc denied: no valid synced workspace",
+                   "status": 403, "done": True}
+            return
+    caller_role = str(req.get("caller_role") or "")
+    is_handoff_wake = (
+        clean_path.endswith("/handoff")
+        and (
+            str((urllib.parse.parse_qs(query).get("wake", [""])[0] if query else "")).strip().lower() in ("1", "true", "yes")
+            or bool(body_json.get("wake"))
+        )
+    )
+    if caller_role == "ws_member" and (
+            clean_path in ("/v1/turn", "/v1/chat/stream", "/v1/stream", "/v1/runs/stream")
+            or is_handoff_wake):
+        provider = str(body_json.get("provider") or "").strip()
+        if provider.startswith("acp."):
+            yield {"error": "acp providers are denied to workspace guests",
+                   "status": 403, "done": True}
+            return
+        guest_ws = ws_ref
+        if not guest_ws:
+            try:
+                from agents_workspace import select_workspace
+
+                guest_ws = str(select_workspace().id or "")
+            except Exception:  # noqa: BLE001
+                guest_ws = ""
+        from .http_adapter import _guest_execution_denied
+
+        denied_reason = _guest_execution_denied(guest_ws)
+        if denied_reason:
+            yield {"error": denied_reason, "status": 403, "done": True}
+            return
+
     url = f"http://127.0.0.1:{cfg.relay_port}{path}{sep + query if sep else ''}"
     hreq = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
