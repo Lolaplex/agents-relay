@@ -313,7 +313,7 @@ class TestWorkspaceRoutes(unittest.TestCase):
                          / "default" / "persona.json").is_file())
 
     def test_get_personas_workspace_scoped(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         resp = self.srv.request("GET", "/v1/personas?workspace=demo")
         self.assertEqual(resp.status, 200)
         data = json.loads(resp.read().decode())
@@ -326,7 +326,7 @@ class TestWorkspaceRoutes(unittest.TestCase):
         self.assertEqual(resp.status, 400)
 
     def test_session_roundtrip(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         base = "/v1/workspaces/demo/personas/cos"
         # create the persona manifest explicitly (equal persona, not default)
         resp = self.srv.request(
@@ -359,7 +359,7 @@ class TestWorkspaceRoutes(unittest.TestCase):
         self.assertEqual(json.loads(resp.read().decode())["sessions"], [])
 
     def test_session_list_filters_empty_and_delegate(self):
-        ws = create_workspace("demo")
+        ws = create_workspace(ws_id="demo")
         base = "/v1/workspaces/demo/personas/cos"
         resp = self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
@@ -395,13 +395,13 @@ class TestWorkspaceRoutes(unittest.TestCase):
         self.assertEqual(ids, {fresh, dlg, stale})
 
     def test_session_routes_reject_traversal(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         resp = self.srv.request(
             "GET", "/v1/workspaces/demo/personas/..%2Fevil/sessions")
         self.assertIn(resp.status, (400, 404))
 
     def test_inbox_handoff_roundtrip(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         resp = self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         self.assertEqual(resp.status, 201)
@@ -435,7 +435,7 @@ class TestWorkspaceRoutes(unittest.TestCase):
         self.assertEqual(resp.status, 400)
 
     def test_inbox_requires_title(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         resp = self.srv.request(
             "POST", "/v1/workspaces/demo/personas/default/inbox", {})
         self.assertEqual(resp.status, 400)
@@ -443,7 +443,7 @@ class TestWorkspaceRoutes(unittest.TestCase):
     def test_create_persona_enforces_field_allowlist(self):
         from agents_relay.workspaces import create_persona, get_persona
 
-        ws = create_workspace("demo")
+        ws = create_workspace(ws_id="demo")
         row = create_persona(
             ws,
             "analyst",
@@ -489,7 +489,7 @@ class TestWorkspaceRoutes(unittest.TestCase):
         self.assertNotIn("allowed_kinds", ops_disk)
 
     def test_upsert_persona_updates_existing_manifest_and_preserves_empty_post(self):
-        ws = create_workspace("demo")
+        ws = create_workspace(ws_id="demo")
         resp1 = self.srv.request(
             "POST",
             "/v1/workspaces/demo/personas",
@@ -544,7 +544,7 @@ class TestWorkspaceRoutes(unittest.TestCase):
     def test_get_persona_rejects_invalid_id(self):
         from agents_relay.workspaces import get_persona
 
-        ws = create_workspace("demo")
+        ws = create_workspace(ws_id="demo")
         self.assertIsNone(get_persona(ws, "missing-persona"))
         for bad in ("../evil", "a/b", ""):
             with self.assertRaises(ValueError):
@@ -556,8 +556,8 @@ class TestWorkspaceRoutes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {"AGENTS_HOST_DIR": tmp}, clear=False):
                 os.environ.pop("AGENTS_WORKSPACES_DIR", None)
-                create_workspace("alpha")
-                create_workspace("beta")
+                create_workspace(ws_id="alpha")
+                create_workspace(ws_id="beta")
                 with warnings.catch_warnings(record=True) as seen:
                     warnings.simplefilter("always")
                     ids = [w.id for w in list_workspaces()]
@@ -623,7 +623,7 @@ class TestHandoffWake(unittest.TestCase):
         self.fail(f"task {tid} never reached {status}")
 
     def test_wake_runs_detached_turn(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         tid = self._mk_task()
@@ -650,7 +650,7 @@ class TestHandoffWake(unittest.TestCase):
         self.assertEqual(env["AGENTS_PERSONA_HOP"], "1")
 
     def test_wake_honors_target_peer_policy(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas",
             {"id": "cos", "accepts_messages": False})
@@ -664,7 +664,7 @@ class TestHandoffWake(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_wake_marks_failed_on_turn_error(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         self.srv.close()
@@ -722,7 +722,7 @@ class TestHandoffWake(unittest.TestCase):
         self.srv = _Server(_cfg(), on_turn=hook)
 
     def test_wake_queue_cleared_on_finish(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         tid = self._mk_task()
@@ -742,7 +742,7 @@ class TestHandoffWake(unittest.TestCase):
         self.assertEqual(list(qdir.glob("*.json")), [])
 
     def test_boot_replays_stranded_handoff(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         tid = self._mk_task()
@@ -759,7 +759,7 @@ class TestHandoffWake(unittest.TestCase):
             list((ws.relay_state / "handoffs").glob("*.json")), [])
 
     def test_replay_honors_post_move_policy(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         tid = self._mk_task()
@@ -779,7 +779,7 @@ class TestHandoffWake(unittest.TestCase):
             list((ws.relay_state / "handoffs").glob("*.json")), [])
 
     def test_replay_drops_terminal_and_missing_tasks(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         tid = self._mk_task()
@@ -798,7 +798,7 @@ class TestHandoffWake(unittest.TestCase):
 
     def test_handler_error_returns_500_not_disconnect(self):
         """A crashing handler must answer 500 JSON, not drop the socket."""
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         tid = self._mk_task()
@@ -813,7 +813,7 @@ class TestHandoffWake(unittest.TestCase):
         self.assertFalse(data["ok"])
 
     def test_team_inbox_feed(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         tid = self._mk_task()
@@ -958,7 +958,7 @@ class TestPatchWorkspace(unittest.TestCase):
         self.dir.cleanup()
 
     def test_patch_updates_and_get_reflects(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         proj = Path(self.dir.name) / "projA"
         proj.mkdir()
         resp = self.srv.request(
@@ -982,7 +982,7 @@ class TestPatchWorkspace(unittest.TestCase):
         self.assertEqual(row["approval_mode"], "strict")
 
     def test_patch_requires_auth(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         conn = HTTPConnection(self.srv.host, self.srv.port, timeout=10)
         conn.request(
             "PATCH", "/v1/workspaces/demo",
@@ -1000,14 +1000,14 @@ class TestPatchWorkspace(unittest.TestCase):
         self.assertEqual(resp.status, 404)
 
     def test_patch_invalid_approval_400(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         resp = self.srv.request(
             "PATCH", "/v1/workspaces/demo", {"approval_mode": "yolo"})
         resp.read()
         self.assertEqual(resp.status, 400)
 
     def test_patch_secret_workdir_400(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         from agents_workspace import Host
 
         host = Host.from_env()
@@ -1018,7 +1018,7 @@ class TestPatchWorkspace(unittest.TestCase):
         self.assertEqual(resp.status, 400)
 
     def test_patch_unknown_field_400(self):
-        create_workspace("demo")
+        create_workspace(ws_id="demo")
         resp = self.srv.request(
             "PATCH", "/v1/workspaces/demo", {"secret_key": "x"})
         resp.read()

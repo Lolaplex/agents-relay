@@ -152,7 +152,7 @@ def test_vapid_authorization_claims_and_es256_signature():
 
 
 def test_send_push_all_native_delivered_prunes_dead_and_scopes_workspace(monkeypatch):
-    create_workspace("demo")
+    create_workspace(ws_id="demo")
     monkeypatch.setattr(push_mod, "_import_pywebpush", lambda: None)
     rows = [
         _subscription("https://push.example/live", "demo"),
