@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import secrets
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
 from agents_workspace import Host, Workspace
-from agents_workspace.workspace import _slug, _valid_id
+from agents_workspace.workspace import _valid_id
 
 from .read_cache import relay_read_cache
 from .storeproj import _clip_preview
@@ -44,10 +47,93 @@ def list_workspaces() -> list[Workspace]:
     return items
 
 
+def _host_workspaces_dir(host: Host) -> Path:
+    """Effective workspaces root, including the legacy env override."""
+    try:
+        fn = getattr(host, "_workspaces_dir", None)
+        if callable(fn):
+            return Path(fn())
+    except Exception:  # noqa: BLE001
+        pass
+    return Path(host.workspaces_dir)
+
+
+def _read_json_object(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_json_object(path: Path, data: dict) -> None:
+    try:
+        from agents_workspace.workspace import _atomic_json_write
+    except Exception:  # noqa: BLE001 - older agents-workspace
+        path.write_text(
+            json.dumps(data, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8")
+    else:
+        _atomic_json_write(path, data)
+
+
+def _ensure_workspace_origin(host: Host, ws: Workspace) -> None:
+    """Backfill origin_host_id for older agents-workspace creates."""
+    path = Path(getattr(ws, "workspace_file", Path(ws.dir) / "workspace.json"))
+    meta = _read_json_object(path)
+    if str(meta.get("origin_host_id") or ""):
+        return
+    try:
+        host_id = str(host.host_id() or "")
+    except Exception:  # noqa: BLE001
+        host_id = ""
+    if not host_id:
+        return
+    meta["origin_host_id"] = host_id
+    try:
+        _write_json_object(path, meta)
+    except OSError:
+        pass
+
+
+def _mint_workspace_id(host: Host) -> str:
+    try:
+        import agents_workspace
+
+        fn = getattr(agents_workspace, "new_workspace_id", None)
+    except Exception:  # noqa: BLE001
+        fn = None
+    if callable(fn):
+        try:
+            return str(fn())
+        except TypeError:
+            return str(fn(host))
+    return f"ws_{secrets.token_hex(6)}"
+
+
+def _new_workspace_id(host: Host) -> str:
+    root = _host_workspaces_dir(host)
+    for _ in range(100):
+        cand = _mint_workspace_id(host).strip()
+        try:
+            cand = _valid_id(cand)
+        except ValueError:
+            continue
+        try:
+            exists = host.workspace_exists(cand)
+        except Exception:  # noqa: BLE001
+            exists = False
+        if not exists and not (root / cand).exists():
+            return cand
+    raise RuntimeError("could not mint a unique workspace id")
+
+
 def create_workspace(label: str = "", ws_id: str = "") -> Workspace:
-    """Create by explicit id (preferred) or by label slug."""
+    """Create by explicit id, or mint a collision-free background id."""
     host = Host.from_env()
-    ws = host.create(ws_id or _slug(label), label=label)
+    clean_id = str(ws_id or "").strip()
+    ws = host.create(clean_id or _new_workspace_id(host), label=label)
+    _ensure_workspace_origin(host, ws)
     invalidate_workspace_read_cache()
     return ws
 
@@ -80,7 +166,197 @@ def workspace_row(ws: Workspace) -> dict:
     row["workdir_lock"] = bool(meta.get("workdir_lock"))
     row["browser_profile"] = str(meta.get("browser_profile") or "")
     row["approval_mode"] = str(approval.get("mode") or "")
+    row["origin_host_id"] = str(
+        getattr(ws, "origin_host_id", "") or meta.get("origin_host_id") or "")
     return row
+
+_ARCHIVE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,160}$")
+_ARCHIVE_STAMP_RE = re.compile(r"-(\d{8}T\d{6})(?:-[0-9A-Fa-f]{4})?$")
+
+
+def _valid_archive_id(archive_id: str) -> str:
+    """One archive directory name — never a path or traversal fragment."""
+    clean = str(archive_id or "").strip()
+    if (not clean or not _ARCHIVE_ID_RE.fullmatch(clean)
+            or "/" in clean or "\\" in clean or ".." in clean
+            or chr(0) in clean):
+        raise ValueError(f"invalid archive id: {archive_id!r}")
+    return clean
+
+
+def _archive_target(trash: Path, archive_id: str) -> Path:
+    clean = _valid_archive_id(archive_id)
+    target = Path(trash) / clean
+    try:
+        if target.is_symlink() or not target.is_dir():
+            raise KeyError(clean)
+        base_resolved = Path(trash).resolve()
+        target_resolved = target.resolve()
+        if target_resolved.parent != base_resolved:
+            raise KeyError(clean)
+    except FileNotFoundError as exc:
+        raise KeyError(clean) from exc
+    return target
+
+
+def _strip_archive_stamp(name: str) -> str:
+    return _ARCHIVE_STAMP_RE.sub("", str(name or ""))
+
+
+def _archived_at(meta: dict, name: str, path: Path) -> str:
+    raw = meta.get("archived_at")
+    if isinstance(raw, (int, float)) and raw:
+        seconds = float(raw) / (1000.0 if float(raw) > 100_000_000_000 else 1.0)
+        return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
+    if str(raw or "").strip():
+        return str(raw).strip()
+    match = _ARCHIVE_STAMP_RE.search(name)
+    if match:
+        try:
+            stamp = datetime.strptime(match.group(1), "%Y%m%dT%H%M%S")
+            return stamp.replace(tzinfo=timezone.utc).isoformat()
+        except ValueError:
+            pass
+    try:
+        return datetime.fromtimestamp(
+            path.stat().st_mtime, timezone.utc).isoformat()
+    except OSError:
+        return ""
+
+
+def _sort_archive_rows(rows: list[dict]) -> list[dict]:
+    return sorted(
+        rows, key=lambda row: str(row.get("archived_at") or ""), reverse=True)
+
+
+def _workspace_archive_row(target: Path, meta: dict) -> dict:
+    ws_id = str(meta.get("id") or _strip_archive_stamp(target.name))
+    return {
+        "archive_id": target.name,
+        "id": ws_id,
+        "label": str(meta.get("label") or ws_id),
+        "origin_host_id": str(meta.get("origin_host_id") or ""),
+        "archived_at": _archived_at(meta, target.name, target),
+    }
+
+
+def _normalized_host_archive_rows(rows) -> list[dict]:
+    out = []
+    for row in rows or []:
+        source = row if isinstance(row, dict) else {
+            "archive_id": getattr(row, "archive_id", ""),
+            "id": getattr(row, "id", ""),
+            "label": getattr(row, "label", ""),
+            "origin_host_id": getattr(row, "origin_host_id", ""),
+            "archived_at": getattr(row, "archived_at", ""),
+        }
+        item = {
+            "archive_id": str(source.get("archive_id") or ""),
+            "id": str(source.get("id") or ""),
+            "label": str(source.get("label") or ""),
+            "origin_host_id": str(source.get("origin_host_id") or ""),
+            "archived_at": str(source.get("archived_at") or ""),
+        }
+        if item["archive_id"]:
+            out.append(item)
+    return _sort_archive_rows(out)
+
+
+def list_archived_workspaces() -> list[dict]:
+    host = Host.from_env()
+    fn = getattr(host, "list_archived_workspaces", None)
+    if callable(fn):
+        return _normalized_host_archive_rows(fn())
+    trash = _host_workspaces_dir(host) / ".trash"
+    rows = []
+    if trash.is_dir():
+        for entry in sorted(trash.iterdir()):
+            try:
+                _valid_archive_id(entry.name)
+            except ValueError:
+                continue
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if not (entry / "workspace.json").is_file():
+                continue
+            rows.append(_workspace_archive_row(
+                entry, _read_json_object(entry / "workspace.json")))
+    return _sort_archive_rows(rows)
+
+
+def _archived_workspace_id(host: Host, archive_id: str) -> str:
+    try:
+        target = _archive_target(
+            _host_workspaces_dir(host) / ".trash", archive_id)
+    except (KeyError, ValueError):
+        return ""
+    meta = _read_json_object(target / "workspace.json")
+    ws_id = str(meta.get("id") or _strip_archive_stamp(target.name))
+    try:
+        return _valid_id(ws_id)
+    except ValueError:
+        return ""
+
+
+def _workspace_from_host_restore(host: Host, out, archive_id: str,
+                                 prior_ws_id: str) -> Workspace:
+    if hasattr(out, "id") and hasattr(out, "dir"):
+        return out
+    candidate = ""
+    if isinstance(out, dict):
+        candidate = str(out.get("id") or out.get("workspace") or "")
+    elif isinstance(out, (str, Path)):
+        text = str(out)
+        meta = _read_json_object(Path(text) / "workspace.json")
+        candidate = str(meta.get("id") or "")
+        if not candidate and Path(text).name == prior_ws_id:
+            candidate = prior_ws_id
+    candidate = candidate or prior_ws_id
+    if candidate:
+        return host.workspace(candidate)
+    raise KeyError(archive_id)
+
+
+def restore_workspace(archive_id: str) -> dict:
+    """Move one archived workspace back and return its serialized row."""
+    clean = _valid_archive_id(archive_id)
+    host = Host.from_env()
+    prior_ws_id = _archived_workspace_id(host, clean)
+    fn = getattr(host, "restore_workspace", None)
+    if callable(fn):
+        out = fn(clean)
+        ws = _workspace_from_host_restore(host, out, clean, prior_ws_id)
+    else:
+        trash = _host_workspaces_dir(host) / ".trash"
+        target = _archive_target(trash, clean)
+        if not (target / "workspace.json").is_file():
+            raise KeyError(clean)
+        meta = _read_json_object(target / "workspace.json")
+        ws_id = _valid_id(str(meta.get("id") or _strip_archive_stamp(clean)))
+        root = _host_workspaces_dir(host)
+        dest = root / ws_id
+        if dest.exists():
+            raise ValueError(f"workspace id already exists: {ws_id!r}")
+        shutil.move(str(target), str(dest))
+        ws = host.workspace(ws_id)
+    invalidate_workspace_read_cache()
+    return workspace_row(ws)
+
+
+def purge_archived_workspace(archive_id: str) -> str:
+    """Permanently remove one archived workspace directory."""
+    clean = _valid_archive_id(archive_id)
+    host = Host.from_env()
+    fn = getattr(host, "purge_archived_workspace", None)
+    if callable(fn):
+        fn(clean)
+    else:
+        target = _archive_target(_host_workspaces_dir(host) / ".trash", clean)
+        if not (target / "workspace.json").is_file():
+            raise KeyError(clean)
+        shutil.rmtree(target)
+    invalidate_workspace_read_cache()
+    return clean
 
 
 _PATCH_FIELDS = frozenset(
@@ -405,9 +681,91 @@ def delete_persona(ws: Workspace, persona_id: str, *, hard: bool = False) -> Pat
     trash.mkdir(exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     dst = trash / f"{persona_id}-{stamp}"
+    while dst.exists() or dst.is_symlink():
+        dst = trash / f"{persona_id}-{stamp}-{secrets.token_hex(2)}"
     shutil.move(str(pdir), str(dst))
     invalidate_workspace_read_cache()
     return dst
+
+def _persona_archive_row(target: Path, meta: dict) -> dict:
+    pid = str(meta.get("id") or _strip_archive_stamp(target.name))
+    return {
+        "archive_id": target.name,
+        "id": pid,
+        "name": str(meta.get("name") or pid),
+        "role": str(meta.get("role") or ""),
+        "archived_at": _archived_at(meta, target.name, target),
+    }
+
+
+def list_archived_personas(ws: Workspace) -> list[dict]:
+    """Archived persona manifests under ``<ws>/personas/.trash``."""
+    trash = Path(ws.personas) / ".trash"
+    rows = []
+    if trash.is_dir():
+        for entry in sorted(trash.iterdir()):
+            try:
+                _valid_archive_id(entry.name)
+            except ValueError:
+                continue
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            manifest = entry / "persona.json"
+            if not manifest.is_file():
+                continue
+            rows.append(_persona_archive_row(
+                entry, _read_json_object(manifest)))
+    return _sort_archive_rows(rows)
+
+
+def _persona_archive_target(ws: Workspace, archive_id: str) -> Path:
+    target = _archive_target(Path(ws.personas) / ".trash", archive_id)
+    if not (target / "persona.json").is_file():
+        raise KeyError(_valid_archive_id(archive_id))
+    return target
+
+
+def restore_persona(ws: Workspace, archive_id: str) -> dict:
+    """Move one archived persona back and clear its synced tombstone."""
+    clean = _valid_archive_id(archive_id)
+    target = _persona_archive_target(ws, clean)
+    meta = _read_json_object(target / "persona.json")
+    pid = str(meta.get("id") or _strip_archive_stamp(clean))
+    pid = _valid_id(pid)
+    dest = Path(ws.personas) / pid
+    if dest.exists():
+        raise ValueError(f"persona id already exists: {pid!r}")
+    shutil.move(str(target), str(dest))
+    manifest = dest / "persona.json"
+    try:
+        os.utime(manifest, None)
+    except OSError:
+        pass
+    try:
+        from .storeproj import clear_persona_tombstone
+
+        clear_persona_tombstone(ws, pid)
+    except Exception:  # noqa: BLE001 - restore must never fail on sync state
+        pass
+    invalidate_workspace_read_cache()
+    try:
+        row = get_persona(ws, pid)
+    except ValueError:
+        row = None
+    if row is not None:
+        return row
+    meta["id"] = pid
+    return meta
+
+
+def purge_archived_persona(ws: Workspace, archive_id: str) -> str:
+    """Permanently remove one archived persona directory."""
+    clean = _valid_archive_id(archive_id)
+    target = _persona_archive_target(ws, clean)
+    shutil.rmtree(target)
+    invalidate_workspace_read_cache()
+    return clean
+
 
 
 def _session_store(ws: Workspace):

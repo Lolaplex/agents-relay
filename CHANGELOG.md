@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Hub session run-lock leases (`POST /v1/hub/lease` acquire/renew/release, device-token auth; admin `GET /v1/hub/leases` snapshot): one live run per (ws, session), TTL 45s with ~15s renew, fencing token per grant. Re-acquire by the same (holder, run_id) is idempotent (same fence, TTL extended). The fence high-water mark persists in `<host>/clients/hub_leases.json` (seeded from wall-clock ms when absent) so fences stay monotonic across hub restarts. Malformed or non-positive `fence` on renew/release returns 400.
 - `GET /v1/providers/agents` reports curated Devin/Claude/Codex ACP CLI candidates with live binary detection, resolved absolute paths, and whether the matching `acp.<name>` provider manifest exists. The read-only endpoint never returns secret values, is denied to device tokens, and is blocked from channel RPC proxying.
 - Session list/detail rows now carry single-line `last_message`/`last_role` previews from local traces or newer synced store projections, and `inbox.changed` SSE events announce inbox create, handoff, and wake transitions so sidebar clients can update without polling.
+- Label-only workspace creation now mints collision-free `ws_<12hex>` background ids while preserving the human label and returning `origin_host_id`; explicit workspace ids keep their existing behavior. Repeated uses of the same label no longer collide.
+- Workspace and persona archive lifecycle management: operators can list archived workspaces/personas, restore them with collision reporting, or permanently purge them through `/v1/workspaces/archived` and `/v1/workspaces/<ws>/personas/archived` routes. Persona restores also clear synced deletion tombstones so restored personas reappear consistently across synced hosts.
 
 ### Fixed
 - `/v1/remote/<id>/*` now resolves symmetrically on paired spokes: a spoke can proxy directly to its paired hub for reads such as `GET /v1/providers` and turn streaming, while unknown `dev-*` peers are forwarded through the hub with device identity and hop-count loop protection. Workspace guests can read non-secret provider rows but remain unable to mutate provider manifests.
@@ -50,6 +52,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ACP agent executables resolve against the process `PATH`, live Windows user/machine registry `Path` entries, and well-known per-OS CLI install directories, then spawn by absolute path. Agents installed after a terminal or desktop shell started (notably `devin acp` on Windows) now probe and run without restarting that shell.
 - ACP agent spawn failures return a non-zero turn with one clean `ACP error: ...` stderr line instead of a Python traceback or an empty trailer. Legacy harness `kind: "acp"` provider stubs no longer route into `acp-run`; only `kind: "acp-agent"` manifests or configured `AGENTS_ACP_CMD*` commands do.
 - A streamed turn that exits non-zero without assistant text now emits a loud `error` SSE event carrying the last raw stderr line and includes the same `error` on the trailer/channel `done` frame, so web clients show the real failure instead of `(no reply)`.
+
+### Security
+- Archive restore/purge routes are operator-only, reject device credentials including workspace guests, and confine archive ids to one validated path segment so traversal fragments and symlinked archive entries cannot escape the trash directories.
+- Workspace guests can no longer rename another workspace through `PATCH /v1/workspaces/<id>` by supplying `label`.
 
 ### Added
 - Symmetric `RELAY_SECRET`/`RELAY_WEB_TOKEN` auth, `host_id` on `GET /health` (no host_dir leak), `LOOP_PROVIDER` default `openai.default`, `KLANKER_TELEGRAM_OPEN` → `AGENTS_RELAY_ALLOW_ANYONE` compat (#29).

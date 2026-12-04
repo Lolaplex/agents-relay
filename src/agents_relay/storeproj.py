@@ -488,6 +488,45 @@ def tombstone_session(ws, session_id: str, *, node: str = "") -> bool:
         conn.close()
 
 
+def clear_persona_tombstone(ws, persona_id: str, *, node: str = "") -> bool:
+    """Retract ``persona:deleted='true'`` for a restored persona.
+
+    Best-effort by contract: missing agents-store/store.db, a missing
+    tombstone, or any projection failure returns False instead of making
+    the filesystem restore fail.
+    """
+    conn = _connect(ws)
+    if conn is None:
+        return False
+    try:
+        entity = f"persona:{persona_id}"
+        row = conn.execute(
+            "SELECT v FROM v_current WHERE e = ? AND a = 'persona:deleted'"
+            " LIMIT 1", (entity,)).fetchone()
+        if not row or str(row[0]) != "true":
+            return False
+        conn.execute(
+            "INSERT OR IGNORE INTO attr"
+            " (name, value_type, cardinality, doc)"
+            " VALUES ('persona:deleted', 'bool', 'one',"
+            " 'persona tombstone')")
+        from agents_store.ingest import ingest
+
+        node = node or _node()
+        origin = f"relay@{node}:persona:{persona_id}:restore"
+        res = ingest(
+            conn, origin, _next_seq(conn, origin),
+            _fresh_ord(conn, node),
+            [(entity, "persona:deleted", "true", False)],
+        )
+        return bool(getattr(res, "applied", 0) or getattr(res, "dupes", 0))
+    except Exception:  # noqa: BLE001 - tombstone retraction is best-effort
+        return False
+    finally:
+        conn.close()
+
+
+
 def synced_messages(ws, session_id: str) -> list[dict]:
     """Live ``msg:*`` rows ``{role,text,ts,host,persona,user}``."""
     conn = _connect(ws)

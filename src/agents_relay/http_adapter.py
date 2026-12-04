@@ -307,7 +307,7 @@ _WS_MEMBER_TURN = frozenset({
 # boundaries, not guest surface (agents-relay#44).
 _WS_MEMBER_DENY_KEYS = frozenset({
     "sync_hosts", "approval_mode", "workdir", "workdir_lock",
-    "browser_profile", "force", "new_host",
+    "browser_profile", "force", "new_host", "label",
     "sync_policy", "default_host", "repos", "execution",
 })
 
@@ -325,6 +325,15 @@ def _device_admin_denied(ctx: dict) -> bool:
     """Workspace/admin mutations are operator surface — host/client
     device tokens never reach them (agents-relay#44)."""
     return ctx.get("kind") == "device" and ctx.get("role") != "ws_member"
+
+
+def _archive_error_status(exc: ValueError) -> int:
+    msg = str(exc).lower()
+    if "already exists" in msg:
+        return 409
+    if "unknown" in msg or "not found" in msg:
+        return 404
+    return 400
 
 
 def _workspace_owner_id(ws_id: str) -> str:
@@ -386,6 +395,10 @@ def _ws_member_gate(ctx: dict, method: str, path: str,
     if len(parts) >= 4 and parts[1] == "v1" \
             and parts[2] == "workspaces":
         ws_id = parts[3]
+        if ws_id == "archived" or (len(parts) >= 6
+                                   and parts[4] == "personas"
+                                   and parts[5] == "archived"):
+            return "archive management is denied to workspace guests"
         if not _ws_allowed(ctx, ws_id):
             return "workspace not in allowlist"
         if method == "DELETE":
@@ -1973,7 +1986,9 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(400, str(exc))
                 return
             _emit_relay_event("workspace.changed", {"action": "create", "workspace": ws.id}, workspace=ws.id)
-            self._write_json({"ok": True, "workspace": ws.to_dict()}, 201)
+            from .workspaces import workspace_row
+
+            self._write_json({"ok": True, "workspace": workspace_row(ws)}, 201)
             return
 
         if path == "/v1/jobs":
@@ -2037,6 +2052,69 @@ class TurnHandler(BaseHTTPRequestHandler):
             return
 
         parts = path.split("/")
+        # POST /v1/workspaces/archived/<archive_id>/restore — operator-only.
+        if (len(parts) == 6 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[3] == "archived"
+                and parts[5] == "restore"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            if _device_admin_denied(self._auth_ctx()):
+                self.send_error(403, "workspace archive admin is operator-only")
+                return
+            from .workspaces import restore_workspace
+
+            try:
+                row = restore_workspace(parts[4])
+            except KeyError:
+                self.send_error(404, "unknown archived workspace")
+                return
+            except ValueError as exc:
+                self.send_error(_archive_error_status(exc), str(exc))
+                return
+            _emit_relay_event(
+                "workspace.changed",
+                {"action": "restore", "workspace": str(row.get("id") or "")},
+                workspace=str(row.get("id") or ""))
+            self._write_json({"ok": True, "workspace": row}, 200)
+            return
+
+        # POST /v1/workspaces/<ws>/personas/archived/<archive_id>/restore.
+        if (len(parts) == 8 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "personas"
+                and parts[5] == "archived" and parts[7] == "restore"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            if _device_admin_denied(self._auth_ctx()):
+                self.send_error(403, "persona archive admin is operator-only")
+                return
+            ws_ref = parts[3]
+            if not valid_id(ws_ref):
+                self.send_error(400, f"invalid workspace id: {ws_ref!r}")
+                return
+            from .workspaces import get_workspace, restore_persona
+
+            try:
+                ws = get_workspace(ws_ref)
+            except KeyError:
+                self.send_error(404, "unknown workspace")
+                return
+            try:
+                row = restore_persona(ws, parts[6])
+            except KeyError:
+                self.send_error(404, "unknown archived persona")
+                return
+            except ValueError as exc:
+                self.send_error(_archive_error_status(exc), str(exc))
+                return
+            pid = str(row.get("id") or "")
+            _emit_relay_event(
+                "persona.changed", {"action": "restore", "persona": pid},
+                workspace=ws.id)
+            self._write_json({"ok": True, "persona": row}, 200)
+            return
+
         # POST /v1/workspaces/<ws>/store/append
         if (len(parts) == 6 and parts[1] == "v1"
                 and parts[2] == "workspaces" and parts[4] == "store"
@@ -3738,6 +3816,19 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self, workspace=ws_filter, heartbeat_sec=hb,
                 tag=str(self._auth_ctx().get("device_id") or ""))
             return
+        # GET /v1/workspaces/archived — operator-only archive listing.
+        if path == "/v1/workspaces/archived":
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            if _device_admin_denied(self._auth_ctx()):
+                self.send_error(403, "workspace archive admin is operator-only")
+                return
+            from .workspaces import list_archived_workspaces
+
+            self._write_json(
+                {"ok": True, "workspaces": list_archived_workspaces()}, 200)
+            return
         if path == "/v1/workspaces":
             if not _check_secret(self, self.relay_secret, query_params):
                 self.send_error(401, "unauthorized")
@@ -4084,6 +4175,31 @@ class TurnHandler(BaseHTTPRequestHandler):
             handle_proxy(self, rid, "/" + parts[4] if len(parts) > 4 else "/")
             return
         parts = path.split("/")
+        # GET /v1/workspaces/<ws>/personas/archived — operator-only.
+        if (len(parts) == 6 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "personas"
+                and parts[5] == "archived"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            if _device_admin_denied(self._auth_ctx()):
+                self.send_error(403, "persona archive admin is operator-only")
+                return
+            ws_ref = parts[3]
+            if not valid_id(ws_ref):
+                self.send_error(400, f"invalid workspace id: {ws_ref!r}")
+                return
+            from .workspaces import get_workspace, list_archived_personas
+
+            try:
+                ws = get_workspace(ws_ref)
+            except KeyError:
+                self.send_error(404, "unknown workspace")
+                return
+            self._write_json(
+                {"ok": True, "personas": list_archived_personas(ws)}, 200)
+            return
+
         # GET /v1/approvals/<id>/wait — turn-authenticated via Bearer AGENTS_APPROVAL_TOKEN
         if (len(parts) == 5 and parts[1] == "v1"
                 and parts[2] == "approvals" and parts[4] == "wait"):
@@ -4575,6 +4691,32 @@ class TurnHandler(BaseHTTPRequestHandler):
 
             handle_proxy(self, rid, rest)
             return
+        # DELETE /v1/workspaces/archived/<archive_id> — permanent purge.
+        if (len(parts) == 5 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[3] == "archived"
+                and parts[4]):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            if _device_admin_denied(self._auth_ctx()):
+                self.send_error(403, "workspace archive admin is operator-only")
+                return
+            from .workspaces import purge_archived_workspace
+
+            try:
+                archive_id = purge_archived_workspace(parts[4])
+            except KeyError:
+                self.send_error(404, "unknown archived workspace")
+                return
+            except ValueError as exc:
+                self.send_error(_archive_error_status(exc), str(exc))
+                return
+            _emit_relay_event(
+                "workspace.changed",
+                {"action": "purge", "archive_id": archive_id})
+            self._write_json({"ok": True, "archive_id": archive_id}, 200)
+            return
+
         # DELETE /v1/workspaces/<id>[?hard=1]
         if (len(parts) == 4 and parts[1] == "v1"
                 and parts[2] == "workspaces" and parts[3]):
@@ -4603,6 +4745,42 @@ class TurnHandler(BaseHTTPRequestHandler):
             self._write_json({"ok": True, "workspace": ws_id,
                               "archived": str(out)}, 200)
             return
+        # DELETE /v1/workspaces/<ws>/personas/archived/<archive_id> — purge.
+        if (len(parts) == 7 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "personas"
+                and parts[5] == "archived" and parts[6]):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            if _device_admin_denied(self._auth_ctx()):
+                self.send_error(403, "persona archive admin is operator-only")
+                return
+            ws_ref = parts[3]
+            if not valid_id(ws_ref):
+                self.send_error(400, f"invalid workspace id: {ws_ref!r}")
+                return
+            from .workspaces import get_workspace, purge_archived_persona
+
+            try:
+                ws = get_workspace(ws_ref)
+            except KeyError:
+                self.send_error(404, "unknown workspace")
+                return
+            try:
+                archive_id = purge_archived_persona(ws, parts[6])
+            except KeyError:
+                self.send_error(404, "unknown archived persona")
+                return
+            except ValueError as exc:
+                self.send_error(_archive_error_status(exc), str(exc))
+                return
+            _emit_relay_event(
+                "persona.changed",
+                {"action": "purge", "archive_id": archive_id},
+                workspace=ws.id)
+            self._write_json({"ok": True, "archive_id": archive_id}, 200)
+            return
+
         # DELETE /v1/workspaces/<ws>/personas/<p>[?hard=1]
         if (len(parts) == 6 and parts[1] == "v1"
                 and parts[2] == "workspaces" and parts[4] == "personas"):
