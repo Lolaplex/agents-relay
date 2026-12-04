@@ -4892,16 +4892,20 @@ def serve_http(config: RelayConfig, *, on_turn: Callable[..., LoopTurnResult] | 
     }
     if on_turn is not None:
         attrs["turn_hook"] = _TurnHook(on_turn)
-    try:
-        from agents_workspace.runtime import sweep
-
-        removed = sweep()
-        if removed:
-            log.info("swept %d stale klanker-ws containers", len(removed))
-    except Exception:
-        pass
     handler = type("ConfiguredRelayHandler", (TurnHandler,), attrs)
     server = _RelayHTTPServer((config.relay_host, config.relay_port), handler)
+
+    def _sweep_containers() -> None:
+        try:
+            from agents_workspace.runtime import sweep
+
+            removed = sweep()
+            if removed:
+                log.info("swept %d stale klanker-ws containers", len(removed))
+        except Exception:
+            pass
+
+    threading.Thread(target=_sweep_containers, name="klanker-ws-sweep", daemon=True).start()
     bound_url = _bound_relay_url(server)
     effective_cfg = config if config.relay_url else replace(config, relay_url=bound_url)
     handler.config = effective_cfg
