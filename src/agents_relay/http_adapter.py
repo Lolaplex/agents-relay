@@ -296,7 +296,7 @@ def _proxy_allowed(ctx: dict, rid: str = "", rest: str = "",
 # app reads/writes inside the allowlist — everything else is denied.
 _WS_MEMBER_ALWAYS = frozenset({
     "/v1/hub/stream", "/v1/hub/send", "/v1/hub/lease", "/v1/hub/leases",
-    "/v1/auth/status", "/health", "/v1/pair/redeem",
+    "/v1/auth/status", "/health", "/v1/pair/redeem", "/v1/providers",
 })
 _WS_MEMBER_TURN = frozenset({
     "/v1/turn", "/v1/chat/stream", "/v1/stream",
@@ -361,7 +361,11 @@ def _ws_member_gate(ctx: dict, method: str, path: str,
     or admin surfaces. POST remote turn/stream/stop proxying passes this
     path gate only; `_proxy_allowed` applies the ws/body/target ACL.
     """
-    if path in _WS_MEMBER_ALWAYS or path in _WS_MEMBER_TURN:
+    if path in _WS_MEMBER_ALWAYS:
+        if path == "/v1/providers" and method != "GET":
+            return "provider mutation is denied to workspace guests"
+        return ""
+    if path in _WS_MEMBER_TURN:
         return ""
     if path.startswith("/v1/remote/"):
         if method == "POST":

@@ -229,6 +229,64 @@ def list_public(config: RelayConfig) -> list[dict]:
     return rows
 
 
+def _paired_hubs() -> list[tuple[str, dict, str, str]]:
+    """Paired hub rows with a usable URL and vault token, sorted for determinism."""
+    try:
+        from .channel_client import _load_hubs, hub_token
+
+        rows = _load_hubs()
+    except Exception:  # noqa: BLE001 - missing/corrupt pair state means no virtual mounts
+        return []
+    out: list[tuple[str, dict, str, str]] = []
+    for hub_id in sorted(rows):
+        row = rows.get(hub_id)
+        if not isinstance(row, dict):
+            continue
+        hid = str(hub_id).strip()
+        hub_url = str(row.get("hub_url") or "").strip().rstrip("/")
+        token = str(hub_token(hid) or "").strip() if hid else ""
+        if hid and hub_url and token:
+            out.append((hid, row, hub_url, token))
+    return out
+
+
+def _hub_remote(hub_id: str, row: dict, hub_url: str, token: str,
+                via: str) -> dict:
+    return {
+        "base_url": hub_url,
+        "label": str(row.get("label") or hub_id),
+        "via": via,
+        "device_id": hub_id,
+        "self_device_id": str(row.get("device_id") or ""),
+        "secret": token,
+    }
+
+
+def _resolve_proxy_target(cfg: RelayConfig, rid: str, rest: str) -> tuple[dict | None, str]:
+    """Resolve a mounted remote, paired hub, or hub-mediated peer hop.
+
+    Explicit ``remotes.json`` rows always win. Virtual hub rows are lookup-only:
+    they are intentionally absent from ``load_remotes()``/``list_public()``.
+    ``rest`` must already be normalized so the peer-hop wrapper cannot smuggle
+    a path outside the proxy allowlist.
+    """
+    remote = load_remotes(cfg).get(rid)
+    if remote is not None:
+        return remote, rest
+
+    hubs = _paired_hubs()
+    for hub_id, row, hub_url, token in hubs:
+        if rid == hub_id or rid == f"dev-{hub_id}":
+            return _hub_remote(hub_id, row, hub_url, token, "hub"), rest
+
+    if rid.startswith("dev-"):
+        for hub_id, row, hub_url, token in hubs:
+            remote = _hub_remote(hub_id, row, hub_url, token, "hub_hop")
+            remote["bump_hop"] = True
+            return remote, f"/v1/remote/{rid}{rest}"
+    return None, rest
+
+
 def _host_key(url: str) -> str:
     """Normalized scheme://host[:port] — dedupe key for remotes (#144)."""
     try:
@@ -357,14 +415,22 @@ def handle_proxy(handler: BaseHTTPRequestHandler, rid: str, rest: str) -> None:
     Response status and body stream through verbatim — SSE included.
     """
     cfg = handler._cfg()  # type: ignore[attr-defined]
-    remote = load_remotes(cfg).get(rid)
-    if remote is None:
-        handler._write_json({"ok": False, "error": f"unknown remote: {rid}"}, 404)  # type: ignore[attr-defined]
-        return
     try:
         rest = _normalize_proxy_rest(rest)
     except ValueError as exc:
         handler._write_json({"ok": False, "error": str(exc)}, 400)  # type: ignore[attr-defined]
+        return
+    remote, upstream_rest = _resolve_proxy_target(cfg, rid, rest)
+    if remote is None:
+        handler._write_json({"ok": False, "error": f"unknown remote: {rid}"}, 404)  # type: ignore[attr-defined]
+        return
+    raw_hop = (handler.headers.get("X-Klanker-Hop") or "").strip()
+    try:
+        incoming_hop = max(0, int(raw_hop or "0"))
+    except ValueError:
+        incoming_hop = 1
+    if remote.get("via") == "hub_hop" and incoming_hop >= 2:
+        handler._write_json({"ok": False, "error": "dispatch_loop"}, 508)  # type: ignore[attr-defined]
         return
     # Non-admin callers stay behind the channel http-RPC denylist —
     # a mounted remote must never become a credential/policy pivot
@@ -391,7 +457,7 @@ def handle_proxy(handler: BaseHTTPRequestHandler, rid: str, rest: str) -> None:
     except ValueError as exc:
         handler._write_json({"ok": False, "error": str(exc)}, 400)  # type: ignore[attr-defined]
         return
-    url = f"{base_url}{rest}{'?' + qs if qs else ''}"
+    url = f"{base_url}{upstream_rest}{'?' + qs if qs else ''}"
 
     try:
         data = _read_proxy_body(handler)
@@ -410,6 +476,13 @@ def handle_proxy(handler: BaseHTTPRequestHandler, rid: str, rest: str) -> None:
     secret = str(remote.get("secret") or "").strip()
     if secret:
         req.add_header("Authorization", f"Bearer {secret}")
+    self_device_id = str(remote.get("self_device_id") or "").strip()
+    if self_device_id:
+        req.add_header("X-Device-Id", self_device_id)
+    if remote.get("bump_hop"):
+        req.add_header("X-Klanker-Hop", str(incoming_hop + 1))
+    elif self_device_id and raw_hop:
+        req.add_header("X-Klanker-Hop", str(incoming_hop))
     ctype = handler.headers.get("Content-Type")
     if ctype and data is not None:
         req.add_header("Content-Type", ctype)
