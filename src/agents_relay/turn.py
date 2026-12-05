@@ -84,6 +84,7 @@ class TurnParams:
     actor: dict[str, Any] = field(default_factory=dict)
     platform_message_id: str = ""
     room_mode: bool = False
+    ambient: bool = False
     steer_file: str = ""
 
 
@@ -449,6 +450,8 @@ def build_loop_argv(params: TurnParams, config: RelayConfig) -> list[str]:
         argv.extend(["--platform-message-id", params.platform_message_id])
     if runner_loop and params.room_mode:
         argv.append("--room-mode")
+    if runner_loop and params.ambient:
+        argv.append("--ambient")
     if params.new_session:
         argv.append("--new-session")
     if params.project:
@@ -761,6 +764,7 @@ def run_loop_turn(
     actor: dict[str, Any] | None = None,
     platform_message_id: str = "",
     room_mode: bool = False,
+    ambient: bool = False,
     steer_file: str = "",
 ) -> LoopTurnResult:
     params = TurnParams(
@@ -787,6 +791,7 @@ def run_loop_turn(
         actor=dict(actor or {}),
         platform_message_id=platform_message_id,
         room_mode=room_mode,
+        ambient=ambient,
         steer_file=steer_file,
     )
     cfg = config or RelayConfig.from_env()

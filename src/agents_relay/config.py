@@ -141,6 +141,7 @@ class RelayConfig:
     discord_allowed_user_ids: tuple[int, ...] = ()
     discord_require_mention: bool = False
     discord_approver: str = ""
+    discord_ambient: bool = False
 
     @classmethod
     def from_env(cls) -> "RelayConfig":
@@ -194,6 +195,7 @@ class RelayConfig:
             discord_allowed_user_ids=_int_list(os.environ.get("DISCORD_ALLOWED_USER_IDS", "")),
             discord_require_mention=_flag(os.environ.get("DISCORD_REQUIRE_MENTION", "")),
             discord_approver=_clean(os.environ.get("DISCORD_APPROVER", "")),
+            discord_ambient=_flag(os.environ.get("DISCORD_AMBIENT", "")),
         )
 
 

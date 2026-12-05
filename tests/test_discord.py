@@ -286,6 +286,10 @@ class TestDiscordDispatch(unittest.TestCase):
     def _wait_event(self, event: threading.Event) -> None:
         self.assertTrue(event.wait(2.0), "timed out waiting for discord job")
 
+    def _wait_jobs(self, chat: str = "discord:777:123") -> None:
+        for job in self.registry.list_chat(chat):
+            self.assertTrue(job.done.wait(2.0), "timed out waiting for discord job")
+
     def test_ignores_bot_authors(self):
         from agents_relay.discord_adapter import dispatch_message
 
@@ -300,23 +304,54 @@ class TestDiscordDispatch(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(self.io.sent, [])
 
-    def test_ignores_unallowlisted_channel_and_user(self):
+    def test_ignores_unlisted_channel_from_unallowlisted_user(self):
         from agents_relay.discord_adapter import dispatch_message
 
         calls = []
-        cfg = _cfg(discord_allowed_user_ids=(42,))
-        for msg in (
-            _message("<@999> hi", channel_id="124"),
-            _message("<@999> hi", author_id="99"),
-        ):
-            dispatch_message(
-                msg,
-                config=cfg,
-                on_turn=lambda **kw: calls.append(kw) or _result(),
-                registry=self.registry,
-                bot_user_id=999,
-            )
+        done = threading.Event()
+        # Non-allowlisted channel: mention alone does not admit a sender who
+        # is not in DISCORD_ALLOWED_USER_IDS.
+        dispatch_message(
+            _message("<@999> hi", channel_id="124", author_id="99"),
+            config=_cfg(discord_allowed_user_ids=(42,)),
+            on_turn=lambda **kw: done.set() or calls.append(kw) or _result(),
+            registry=self.registry,
+            bot_user_id=999,
+        )
+        self.assertFalse(done.wait(0.5))
         self.assertEqual(calls, [])
+
+    def test_allowlisted_channel_is_open_room_for_guests(self):
+        from agents_relay.discord_adapter import dispatch_message
+
+        done = threading.Event()
+        # An allowlisted channel is the room boundary: a sender outside the
+        # user allowlist still gets a turn (as a guest) when they mention.
+        dispatch_message(
+            _message("<@999> hi", author_id="99"),
+            config=_cfg(discord_allowed_user_ids=(42,)),
+            on_turn=lambda **kw: done.set() or _result(),
+            registry=self.registry,
+            bot_user_id=999,
+        )
+        self._wait_event(done)
+        self._wait_jobs()
+
+    def test_allowlisted_user_mentions_anywhere(self):
+        from agents_relay.discord_adapter import dispatch_message
+
+        done = threading.Event()
+        # Mention-anywhere: an allowlisted user summons the bot in a channel
+        # outside the allowlist.
+        dispatch_message(
+            _message("<@999> hi", channel_id="124", author_id="42"),
+            config=_cfg(discord_allowed_user_ids=(42,)),
+            on_turn=lambda **kw: done.set() or _result(),
+            registry=self.registry,
+            bot_user_id=999,
+        )
+        self._wait_event(done)
+        self._wait_jobs("discord:777:124")
 
     def test_require_mention_ignores_plain_guild_message(self):
         from agents_relay.discord_adapter import dispatch_message
@@ -514,6 +549,146 @@ class TestDiscordDispatch(unittest.TestCase):
         finally:
             release_first.set()
         self.assertEqual(seen, ["first", "second"])
+
+
+class TestDiscordAmbient(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cfg = _cfg(discord_ambient=True)
+        self.registry = reset_registry(self.cfg)
+        self.io = DiscordIoCapture()
+        self.patcher = self.io.patch()
+        self.patcher.start()
+
+    def tearDown(self) -> None:
+        self.patcher.stop()
+        self.registry.shutdown()
+        reset_registry(self.cfg)
+
+    def _wait_event(self, event: threading.Event) -> None:
+        self.assertTrue(event.wait(2.0), "timed out waiting for discord job")
+
+    def _wait_jobs(self, chat: str = "discord:777:123") -> None:
+        for job in self.registry.list_chat(chat):
+            self.assertTrue(job.done.wait(2.0), "timed out waiting for discord job")
+
+    def test_unaddressed_room_message_spawns_ambient_turn(self):
+        from agents_relay.discord_adapter import dispatch_message
+
+        seen = []
+        done = threading.Event()
+
+        def fake_turn(**kwargs):
+            seen.append(kwargs)
+            done.set()
+            return _result("sup")
+
+        with patch("agents_relay.discord_adapter._record_ambient_message") as rec:
+            dispatch_message(
+                _message("anyone up for a game?"),
+                config=self.cfg,
+                on_turn=fake_turn,
+                registry=self.registry,
+                bot_user_id=999,
+            )
+        self._wait_event(done)
+        self._wait_jobs()
+        self.assertTrue(seen[0]["ambient"])
+        self.assertEqual(seen[0]["message"], "anyone up for a game?")
+        rec.assert_called_once()
+
+    def test_ambient_silence_posts_nothing(self):
+        from agents_relay.discord_adapter import dispatch_message
+
+        done = threading.Event()
+
+        def fake_turn(**kwargs):
+            done.set()
+            return _result("<agents-silence/>")
+
+        with patch("agents_relay.discord_adapter._record_ambient_message"):
+            dispatch_message(
+                _message("just venting"),
+                config=self.cfg,
+                on_turn=fake_turn,
+                registry=self.registry,
+                bot_user_id=999,
+            )
+        self._wait_event(done)
+        self._wait_jobs()
+        self.assertEqual(self.io.sent, [])
+
+    def test_ambient_reply_posts_without_thinking_placeholder(self):
+        from agents_relay.discord_adapter import dispatch_message
+
+        done = threading.Event()
+
+        def fake_turn(**kwargs):
+            done.set()
+            return _result("happy to join")
+
+        with patch("agents_relay.discord_adapter._record_ambient_message"):
+            dispatch_message(
+                _message("who plays rocket league?"),
+                config=self.cfg,
+                on_turn=fake_turn,
+                registry=self.registry,
+                bot_user_id=999,
+            )
+        self._wait_event(done)
+        self._wait_jobs()
+        self.assertEqual(len(self.io.sent), 1)
+        self.assertEqual(self.io.sent[0]["text"], "happy to join")
+
+    def test_ambient_turn_skipped_while_job_active(self):
+        from agents_relay.discord_adapter import dispatch_message
+
+        first_started = threading.Event()
+        release_first = threading.Event()
+        seen: list[str] = []
+
+        def fake_turn(**kwargs):
+            message = str(kwargs.get("message") or "")
+            seen.append(message)
+            if message == "first":
+                first_started.set()
+                self.assertTrue(release_first.wait(2.0))
+            return _result("ok")
+
+        try:
+            dispatch_message(
+                _message("<@999> first"),
+                config=self.cfg,
+                on_turn=fake_turn,
+                registry=self.registry,
+                bot_user_id=999,
+            )
+            self._wait_event(first_started)
+            with patch("agents_relay.discord_adapter._record_ambient_message") as rec:
+                dispatch_message(
+                    _message("unaddressed chatter"),
+                    config=self.cfg,
+                    on_turn=fake_turn,
+                    registry=self.registry,
+                    bot_user_id=999,
+                )
+                rec.assert_called_once()
+            self.assertEqual(len(self.registry.list_chat("discord:777:123")), 1)
+        finally:
+            release_first.set()
+        self.assertEqual(seen, ["first"])
+
+    def test_ambient_disabled_keeps_require_mention_semantics(self):
+        from agents_relay.discord_adapter import dispatch_message
+
+        done = threading.Event()
+        dispatch_message(
+            _message("hello everyone"),
+            config=_cfg(discord_ambient=False),
+            on_turn=lambda **kw: done.set() or _result(),
+            registry=self.registry,
+            bot_user_id=999,
+        )
+        self.assertFalse(done.wait(0.5))
 
 
 class TestDiscordApprovals(unittest.TestCase):

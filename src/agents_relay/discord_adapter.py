@@ -50,6 +50,13 @@ _thread_parent_cache: dict[str, str] = {}
 API_BASE = "https://discord.com/api/v10"
 GATEWAY_INTENTS = (1 << 0) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 13) | (1 << 15)
 _THINKING = "_thinking._"
+SILENCE_MARKERS = frozenset(("<agents-silence/>", "<agents-silence>", "<silence>"))
+
+
+def is_silence_reply(reply: str) -> bool:
+    """Ambient turns may answer with a silence marker instead of text."""
+    text = (reply or "").strip()
+    return not text or text in SILENCE_MARKERS
 _THINKING_ANIMATION_SEC = 2.5
 
 
@@ -212,7 +219,9 @@ def _migrate_pref_key(pref_key: str, legacy_channel_id: int | str) -> None:
     write_json_atomic(_prefs_path(), data)
 
 
-def _message_access(message: dict, config: RelayConfig, pref_key: str, room_mode: bool) -> tuple[ChatActor, ChatAccess]:
+def _message_access(
+    message: dict, config: RelayConfig, pref_key: str, room_mode: bool, *, room_open: bool = False
+) -> tuple[ChatActor, ChatAccess]:
     actor = actor_from_message(message)
     platform_user_allowed = user_allowed(actor.subject, config)
     legacy_dm = not room_mode and platform_user_allowed
@@ -222,6 +231,7 @@ def _message_access(message: dict, config: RelayConfig, pref_key: str, room_mode
         return actor, ChatAccess(
             actor=actor,
             room_mode=room_mode,
+            room_open=room_open,
             legacy_dm_fallback=legacy_dm,
             platform_user_allowed=platform_user_allowed,
             known_as_configured=room_mode,
@@ -230,6 +240,7 @@ def _message_access(message: dict, config: RelayConfig, pref_key: str, room_mode
         ws,
         actor,
         room_mode=room_mode,
+        room_open=room_open,
         legacy_dm_allowed=legacy_dm,
         platform_user_allowed=platform_user_allowed,
     )
@@ -600,6 +611,43 @@ def _record_turn_output(
             log.warning("discord agent reaction trace failed for session %s", session)
 
 
+def _record_ambient_message(
+    message: dict,
+    actor: ChatActor,
+    conversation: str,
+    pref_key: str,
+) -> None:
+    """Record unaddressed room chatter so the room projection keeps context.
+
+    Rows land under a stable room session (no turn spawned); natural_key
+    dedupes by platform message id if the same event is seen twice.
+    """
+    ws = _workspace_for_pref(pref_key)
+    if ws is None or not conversation:
+        return
+    try:
+        from agents_traces.chat_events import record_chat_message
+
+        from .chat_feedback import trace_store_for_workspace
+
+        record_chat_message(
+            "room:" + conversation,
+            "user",
+            str(message.get("content") or ""),
+            store=trace_store_for_workspace(ws),
+            actor=actor.to_dict(),
+            conversation=conversation,
+            platform="discord",
+            platform_message_id=str(message.get("id") or ""),
+            delivery_kind="ambient",
+            room_mode=True,
+            producer="discord-adapter",
+            sync_scope="room",
+        )
+    except Exception:
+        log.warning("discord ambient context trace failed for %s", pref_key)
+
+
 def inbound_payload(result: LoopTurnResult) -> dict:
     _, err_traces = extract_traces(result.stderr or "")
     traces: list[str] = []
@@ -639,6 +687,7 @@ def handle_inbound_text(
     platform_message_id: str = "",
     run_id: str = "",
     steer_file: str = "",
+    ambient: bool = False,
 ) -> LoopTurnResult:
     token = config.discord_bot_token
     if not token:
@@ -648,7 +697,7 @@ def handle_inbound_text(
     pref_key = _pref_key(channel_id, conversation)
     chat_target = str(chat_target or conversation or ConversationRef("discord", "dm", str(channel_id)).key())
 
-    thinking_msg = send_message(token, channel_id, _THINKING)
+    thinking_msg = None if ambient else send_message(token, channel_id, _THINKING)
     thinking_id = thinking_msg.get("id") if isinstance(thinking_msg, dict) else None
 
     anim_done = threading.Event()
@@ -696,6 +745,7 @@ def handle_inbound_text(
             "chat_target": chat_target,
             "actor": actor_obj.to_dict() if actor_obj else {},
             "room_mode": bool(room_mode),
+            "ambient": bool(ambient),
             "platform_message_id": str(platform_message_id or ""),
         }
         if actor_obj and actor_obj.user_id:
@@ -722,6 +772,7 @@ def handle_inbound_text(
                 if key not in (
                     "attachments", "on_pid", "persona", "workspace", "interrupt_file", "provider", "model",
                     "conversation", "chat_target", "actor", "room_mode", "platform_message_id", "user_id", "steer_file",
+                    "ambient",
                 )
             }
             try:
@@ -766,6 +817,9 @@ def handle_inbound_text(
         )
 
     anim_done.set()
+    # Ambient turns may legitimately stay silent — or fail quietly — without
+    # posting anything back to the room.
+    silent_ambient = ambient and (result.returncode != 0 or is_silence_reply(result.reply))
     successful_reactions: list[dict] = []
     guild_id = ""
     try:
@@ -786,9 +840,9 @@ def handle_inbound_text(
     delivery_ids: list[str] = []
     if thinking_id:
         delete_message(token, channel_id, thinking_id)
-    if not reaction_only:
+    if not reaction_only and not silent_ambient:
         delivery_ids = deliver_markdown(token, channel_id, reply_text) or []
-    if result.session:
+    if result.session and not silent_ambient:
         _record_turn_output(
             pref_key=pref_key,
             conversation=chat_target or conversation,
@@ -830,6 +884,8 @@ def process_message(
     config: RelayConfig,
     on_turn: Callable[..., LoopTurnResult] | None = None,
     job: Job | None = None,
+    ambient: bool = False,
+    allow_unlisted_channel: bool = False,
 ) -> None:
     try:
         channel_id = int(message.get("channel_id") or 0)
@@ -847,7 +903,8 @@ def process_message(
         return
     conv_ref = conversation_from_message(message, config)
     parent_id = conv_ref.channel_id if conv_ref.thread_id else ""
-    if not channel_allowed(channel_id, config, parent_id=parent_id):
+    room_allowed = channel_allowed(channel_id, config, parent_id=parent_id)
+    if not room_allowed and not allow_unlisted_channel:
         return
     text = str(message.get("content") or "").strip()
     attachments, attachment_notes = _collect_attachments(message, config)
@@ -863,7 +920,7 @@ def process_message(
     conversation = conv_ref.key() if room_mode else ""
     pref_key = _pref_key(channel_id, conversation)
     _migrate_pref_key(pref_key, channel_id)
-    actor, access = _message_access(message, config, pref_key, room_mode)
+    actor, access = _message_access(message, config, pref_key, room_mode, room_open=room_allowed)
     if not access.can_chat:
         log.info("discord sender %s has no workspace chat access in %s", actor.subject, pref_key)
         return
@@ -884,6 +941,7 @@ def process_message(
         room_mode=room_mode,
         platform_message_id=str(message.get("id") or ""),
         run_id=job.id if job is not None else "",
+        ambient=ambient,
         steer_file=job.steer_path if job is not None else "",
     )
 
@@ -1114,8 +1172,8 @@ def dispatch_message(
     except (TypeError, ValueError):
         return
     is_dm = not message.get("guild_id")
-    # Channel allowlisting gates rooms; per-user env gates remain the legacy
-    # DM boundary. Room membership authority comes from workspace known_as.
+    # Channel allowlisting opens a room to every sender; per-user env gates
+    # remain the DM boundary plus mention-anywhere summons elsewhere.
     if is_dm and not user_allowed(author_id, config):
         return
     msg_type = int(message.get("type") or 0)
@@ -1125,17 +1183,28 @@ def dispatch_message(
     room_mode = not is_dm
     conv_ref = conversation_from_message(message, config)
     parent_id = conv_ref.channel_id if conv_ref.thread_id else ""
-    if not channel_allowed(channel_id, config, parent_id=parent_id):
-        return
+    room_allowed = channel_allowed(channel_id, config, parent_id=parent_id)
+    addressed = is_dm or _mentions_bot(raw_content, bot_user_id) or _replies_to_bot(message, bot_user_id)
+    if not room_allowed:
+        # Outside allowlisted channels only allowlisted users may summon the
+        # bot, and only by mention or reply.
+        if not user_allowed(author_id, config) or not addressed:
+            return
     conversation = conv_ref.key() if room_mode else ""
     pref_key = _pref_key(channel_id, conversation)
     _migrate_pref_key(pref_key, channel_id)
-    actor, access = _message_access(message, config, pref_key, room_mode)
+    actor, access = _message_access(message, config, pref_key, room_mode, room_open=room_allowed)
     if not access.can_chat:
         log.info("discord sender %s has no workspace chat access in %s", actor.subject, pref_key)
         return
-    addressed = is_dm or _mentions_bot(raw_content, bot_user_id) or _replies_to_bot(message, bot_user_id)
-    if config.discord_require_mention and not addressed:
+    ambient = (
+        room_mode
+        and room_allowed
+        and not addressed
+        and config.discord_ambient
+        and not raw_content.strip().startswith("/")
+    )
+    if room_mode and room_allowed and not addressed and not ambient and config.discord_require_mention:
         return
     content = _strip_bot_mentions(raw_content, bot_user_id).strip()
     command = parse_control_command(content) if content.startswith("/") else None
@@ -1152,12 +1221,41 @@ def dispatch_message(
             room_mode=room_mode,
         )
         return
+    if ambient:
+        # Ambient chatter: recorded for room context even when no turn runs;
+        # only spawn a quiet turn while no job is active for the conversation.
+        if any(not j.done.is_set() for j in reg.list_chat(pref_key)):
+            _record_ambient_message(message, actor, conversation, pref_key)
+            return
+        _record_ambient_message(message, actor, conversation, pref_key)
+        preview = content or "(attachment)"
+        work_message = dict(message)
+        work_message["content"] = content
+
+        def _run_ambient(job: Job) -> None:
+            process_message(work_message, config=config, on_turn=on_turn, job=job, ambient=True)
+
+        reg.submit(
+            pref_key,
+            preview,
+            _run_ambient,
+            owner_user_id=actor.user_id or actor.subject,
+            actor_display=actor_display(actor),
+            serial=True,
+        )
+        return
     preview = content or "(attachment)"
     work_message = dict(message)
     work_message["content"] = content
 
     def _run(job: Job) -> None:
-        process_message(work_message, config=config, on_turn=on_turn, job=job)
+        process_message(
+            work_message,
+            config=config,
+            on_turn=on_turn,
+            job=job,
+            allow_unlisted_channel=not room_allowed,
+        )
 
     owner_id = actor.user_id or actor.subject
     job = reg.submit(

@@ -14,6 +14,7 @@ class ChatAccess:
     member_id: str = ""
     role: str = ""
     room_mode: bool = False
+    room_open: bool = False
     legacy_dm_fallback: bool = False
     platform_user_allowed: bool = False
     known_as_configured: bool = False
@@ -25,6 +26,10 @@ class ChatAccess:
         # object. Membership refines control authority; it never broadens the
         # platform gate for unbound outsiders.
         if self.member_id:
+            return True
+        if self.room_mode and self.room_open:
+            # An allowlisted channel is the room boundary: everyone inside
+            # may chat; known_as still decides control authority.
             return True
         if self.room_mode and not self.known_as_configured:
             # Legacy installs have no bindings yet. The platform adapter decides
@@ -39,7 +44,9 @@ class ChatAccess:
             # the same field. Either way an unbound legacy DM must not become
             # open merely because bindings are absent.
             return self.platform_user_allowed
-        return False
+        # Bindings exist: an explicitly user-allowlisted sender may still
+        # summon the bot outside allowlisted channels (mention-anywhere).
+        return self.platform_user_allowed
 
     @property
     def can_approve(self) -> bool:
@@ -86,6 +93,7 @@ def access_for_actor(
     actor: ChatActor,
     *,
     room_mode: bool,
+    room_open: bool = False,
     legacy_dm_allowed: bool = False,
     platform_user_allowed: bool = False,
 ) -> ChatAccess:
@@ -109,6 +117,7 @@ def access_for_actor(
             member_id=str(member.get("id") or ""),
             role=str(member.get("role") or ""),
             room_mode=room_mode,
+            room_open=room_open,
             platform_user_allowed=platform_user_allowed,
             known_as_configured=configured,
             matched_known_as=dict(member.get("matched_known_as") or {}),
@@ -116,6 +125,7 @@ def access_for_actor(
     return ChatAccess(
         actor=actor,
         room_mode=room_mode,
+        room_open=room_open,
         legacy_dm_fallback=bool(legacy_dm_allowed and not room_mode and not configured),
         platform_user_allowed=platform_user_allowed,
         known_as_configured=configured,
