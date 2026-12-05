@@ -512,7 +512,10 @@ def _download_discord_attachment(attachment: dict, dest_dir: Path) -> tuple[Path
     try:
         dest_dir.mkdir(parents=True, exist_ok=True)
         target = dest_dir / f"{uuid.uuid4().hex[:8]}_{name}"
-        req = urllib.request.Request(url)
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": f"agents-relay (https://github.com/Lolaplex/agents-relay, {__version__})"},
+        )
         with urllib.request.urlopen(req, timeout=30) as resp:
             blob = read_capped(resp, MAX_ATTACHMENT_BYTES)
         if blob is None:
