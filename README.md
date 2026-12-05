@@ -95,6 +95,7 @@ Machine-readable catalog: `python -m agents_relay --help-json` (do not scrape `-
 | `agents-relay serve --no-telegram --no-discord` | HTTP only |
 | `agents-relay chat send --target <platform:space:channel[:thread]> --text "..."` | One outbound message to a canonical ChatTarget. Allowlist + token from env |
 | `agents-relay chat react --target <platform:space:channel[:thread]> --message-id <id> --emoji "👍"` | Add one expressive reaction to a platform message |
+| `agents-relay chat invite-url [--client-id <id>] [--permissions <int>]` | Print the Discord OAuth2 bot invite URL (client id decoded from `DISCORD_BOT_TOKEN`) |
 | `agents-relay send --user <chat_id> --text "..."` | Legacy one outbound Telegram message (`--chat-id` alias). Allowlist + token from env |
 | `agents-relay inject --user <chat_id> --text "..."` | Same inbound handler as poll (thinking edits + final). JSON on stdout. Allowlist + token from env |
 | `agents-relay discord-send --user <channel_id> --text "..."` | One outbound Discord channel message (`--chat-id` alias). Allowlist + token from env |

@@ -7,10 +7,19 @@ its capabilities without leaking provider internals.
 
 from __future__ import annotations
 
+import base64
+from urllib.parse import urlencode
+
 from .chat_types import AdapterCapabilities, ChatTarget
 from .config import RelayConfig
 
 _PLATFORMS = {"telegram", "discord"}
+
+# OAuth2 bot-invite permission integer: add_reactions, view_channel,
+# send_messages, embed_links, attach_files, read_message_history,
+# use_external_emojis, use_application_commands, create_public_threads,
+# create_private_threads, send_messages_in_threads.
+DISCORD_INVITE_PERMISSIONS = 380104985664
 
 
 def parse_target(spec: str) -> ChatTarget:
@@ -52,6 +61,36 @@ def target_allowed(target: ChatTarget, config: RelayConfig) -> bool:
             return False
         return channel_allowed(channel_id, config, parent_id=parent_id)
     return False
+
+
+def discord_client_id(config: RelayConfig) -> str:
+    """Application id decoded from the bot token's first base64 segment."""
+    token = str(getattr(config, "discord_bot_token", "") or "").strip()
+    first = token.split(".", 1)[0] if token else ""
+    if not first:
+        return ""
+    try:
+        raw = base64.urlsafe_b64decode(first + "=" * (-len(first) % 4))
+        client_id = raw.decode("ascii").strip()
+    except Exception:
+        return ""
+    return client_id if client_id.isdigit() else ""
+
+
+def discord_invite_url(
+    config: RelayConfig,
+    *,
+    client_id: str = "",
+    permissions: int = DISCORD_INVITE_PERMISSIONS,
+) -> str:
+    cid = str(client_id or "").strip() or discord_client_id(config)
+    if not cid:
+        raise ValueError("Discord client id unknown — pass --client-id or set DISCORD_BOT_TOKEN")
+    return "https://discord.com/oauth2/authorize?" + urlencode({
+        "client_id": cid,
+        "permissions": str(int(permissions)),
+        "scope": "bot applications.commands",
+    })
 
 
 def send_text(target: ChatTarget | str, text: str, config: RelayConfig | None = None) -> list[str]:
