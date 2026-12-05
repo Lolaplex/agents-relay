@@ -309,6 +309,9 @@ _WS_MEMBER_DENY_KEYS = frozenset({
     "sync_hosts", "approval_mode", "workdir", "workdir_lock",
     "browser_profile", "force", "new_host", "host", "label",
     "sync_policy", "default_host", "repos", "execution",
+    # klanker#175/#176: attached host paths + sandbox policy are operator
+    # trust surface — guests must never write them.
+    "folders", "isolation",
 })
 
 
@@ -319,6 +322,25 @@ def _ws_member_body_denied(ctx: dict, body: Any) -> bool:
     if not isinstance(body, dict):
         return True
     return bool(set(body or {}) & _WS_MEMBER_DENY_KEYS)
+
+
+def _workspace_rows_for_caller(rows: list, ctx: dict) -> list:
+    """Drop host-local ``folders`` for ws_member callers (klanker#175) —
+    host filesystem paths are operator surface, never guest surface.
+    Copies rows so the read cache entries stay intact for operators."""
+    if ctx.get("role") != "ws_member":
+        return rows
+    return [
+        {k: v for k, v in row.items() if k != "folders"}
+        if isinstance(row, dict) else row
+        for row in rows
+    ]
+
+
+def _workspace_row_for_caller(row: dict, ctx: dict) -> dict:
+    if ctx.get("role") != "ws_member" or not isinstance(row, dict):
+        return row
+    return {k: v for k, v in row.items() if k != "folders"}
 
 
 def _device_admin_denied(ctx: dict) -> bool:
@@ -3933,6 +3955,7 @@ class TurnHandler(BaseHTTPRequestHandler):
 
             rows = relay_read_cache.get_or_load(
                 key, 5.0, _load_workspaces, refresh=refresh)
+            rows = _workspace_rows_for_caller(rows, self._auth_ctx())
             self._write_json({"ok": True, "workspaces": rows}, 200)
             return
         if path == "/v1/personas":
@@ -4549,6 +4572,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             # workspace.changed is emitted once inside patch_workspace
             # (canonical "workspace" key — agents-relay#45).
+            row = _workspace_row_for_caller(row, ctx)
             self._write_json({"ok": True, "workspace": row}, 200)
             return
         # PATCH /v1/workspaces/<ws>/personas[/] names no persona. Query

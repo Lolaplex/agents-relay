@@ -153,7 +153,11 @@ def select_workspace() -> Workspace:
 
 
 def workspace_row(ws: Workspace) -> dict:
-    """Serialized workspace: base fields + per-workspace separation config."""
+    """Serialized workspace: base fields + per-workspace separation config.
+
+    ``folders`` is the host-local attached-folder list (klanker#175) —
+    operators only; ws_member callers never see it (stripped one layer up
+    in http_adapter, never leaked to guests)."""
     from agents_workspace import read_workspace_config, workspace_config
 
     row = ws.to_dict()
@@ -168,6 +172,25 @@ def workspace_row(ws: Workspace) -> dict:
     row["approval_mode"] = str(approval.get("mode") or "")
     row["origin_host_id"] = str(
         getattr(ws, "origin_host_id", "") or meta.get("origin_host_id") or "")
+    # klanker#175/#176: attached folders + isolation surface. Reads are
+    # defensive — older agents-workspace versions degrade to empty values.
+    try:
+        row["folders"] = list(ws.host.get_folders(ws.id)) if ws.host else []
+    except Exception:  # noqa: BLE001
+        row["folders"] = []
+    row["isolation"] = str(getattr(ws, "isolation", "") or "")
+    try:
+        from agents_workspace.runtime import isolation_of
+
+        row["effective_isolation"] = isolation_of(ws)
+    except Exception:  # noqa: BLE001
+        row["effective_isolation"] = row["isolation"] or "local"
+    try:
+        from agents_workspace import effective_workdir_lock
+
+        row["effective_workdir_lock"] = bool(effective_workdir_lock(ws))
+    except Exception:  # noqa: BLE001
+        row["effective_workdir_lock"] = row["workdir_lock"]
     return row
 
 _ARCHIVE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,160}$")
@@ -361,7 +384,7 @@ def purge_archived_workspace(archive_id: str) -> str:
 
 _PATCH_FIELDS = frozenset(
     {"label", "workdir", "workdir_lock", "browser_profile",
-     "approval_mode"}
+     "approval_mode", "folders", "isolation"}
 )
 
 # Ownership/share fields (agents-relay#43) — strict write validation
@@ -398,12 +421,30 @@ def patch_workspace(ws_id: str, payload: dict) -> dict:
         kwargs["workdir_lock"] = bool(payload["workdir_lock"])
     if "browser_profile" in payload:
         kwargs["browser_profile"] = payload["browser_profile"]
+    if "isolation" in payload:
+        kwargs["isolation"] = payload["isolation"]
+    # Attached folders validate BEFORE any mutation so a bad entry never
+    # leaves a half-patched workspace; they persist strictly host-local
+    # in host_paths.json (klanker#175), never in synced workspace.json.
+    folders_validated = None
+    if "folders" in payload:
+        raw_folders = payload["folders"]
+        if not isinstance(raw_folders, (list, tuple)):
+            raise ValueError("folders must be a list of paths")
+        try:
+            from agents_workspace import validate_folders
+        except ImportError as exc:  # older agents-workspace
+            raise ValueError("folders unsupported by workspace engine") from exc
+        folders_validated = validate_folders(raw_folders)
     # ownership fields pass through verbatim — update_workspace runs
     # the strict validators and raises ValueError on anything off.
     for f in _POLICY_FIELDS:
         if f in payload:
             kwargs[f] = payload[f]
     ws = host.update_workspace(ws_id, **kwargs)
+    if folders_validated is not None:
+        # host-local only — never part of synced workspace.json.
+        ws.host.set_folders(ws_id, folders_validated)
     if "approval_mode" in payload:
         mode = payload["approval_mode"]
         update_workspace_config(

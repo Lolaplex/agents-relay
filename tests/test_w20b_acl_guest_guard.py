@@ -471,3 +471,118 @@ class TestChannelApprovalFrames(_Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestW22FoldersGuestAcl(_Base):
+    """klanker#175/#176: folders never leak to guests; guest_mode blocks."""
+
+    def _member(self, srv):
+        _owner, m = self._pair_ws_member(srv)
+        return m
+
+    def test_deny_keys_include_folders_isolation(self):
+        self.assertIn("folders", ha._WS_MEMBER_DENY_KEYS)
+        self.assertIn("isolation", ha._WS_MEMBER_DENY_KEYS)
+
+    def test_member_workspace_enumeration_denied_and_rows_stripped(self):
+        # Bare /v1/workspaces enumeration is not guest surface at all —
+        # and _workspace_rows_for_caller strips folders as defense in
+        # depth for every row a ws_member may ever receive.
+        ws = self._mk_ws("w1")
+        folder = Path(self.td.name) / "host-docs"
+        folder.mkdir()
+        Host.from_env().set_folders("w1", [str(folder)])
+        rows = [{"id": "w1", "folders": [str(folder)], "label": "x"}]
+        ctx = {"role": "ws_member"}
+        stripped = ha._workspace_rows_for_caller(rows, ctx)
+        self.assertNotIn("folders", stripped[0])
+        # operator rows pass through untouched (same objects)
+        self.assertIs(ha._workspace_rows_for_caller(rows, {"role": "host"}), rows)
+        row = {"id": "w1", "folders": [str(folder)]}
+        self.assertNotIn("folders", ha._workspace_row_for_caller(row, ctx))
+        srv = _Srv(_cfg())
+        try:
+            m = self._member(srv)
+            st, _body = srv.req("GET", "/v1/workspaces",
+                                headers=self._auth(m))
+            self.assertEqual(st, 403)
+            # operator view keeps folders
+            st, op = srv.req("GET", "/v1/workspaces",
+                             headers={"X-Relay-Secret": "expected"})
+            self.assertEqual(st, 200, op)
+            op_row = next(r for r in op["workspaces"] if r["id"] == "w1")
+            self.assertEqual(op_row["folders"], [str(folder.resolve())])
+        finally:
+            srv.close()
+
+    def test_member_patch_folders_denied_403(self):
+        self._mk_ws("w1")
+        srv = _Srv(_cfg())
+        try:
+            m = self._member(srv)
+            st, body = srv.req(
+                "PATCH", "/v1/workspaces/w1",
+                {"folders": [str(Path(self.td.name))]},
+                headers=self._auth(m))
+            self.assertEqual(st, 403, body)
+        finally:
+            srv.close()
+
+    def test_member_patch_isolation_denied_403(self):
+        self._mk_ws("w1")
+        srv = _Srv(_cfg())
+        try:
+            m = self._member(srv)
+            st, body = srv.req(
+                "PATCH", "/v1/workspaces/w1", {"isolation": "container"},
+                headers=self._auth(m))
+            self.assertEqual(st, 403, body)
+        finally:
+            srv.close()
+
+    def test_member_patch_guest_mode_denied_403(self):
+        self._mk_ws("w1")
+        srv = _Srv(_cfg())
+        try:
+            m = self._member(srv)
+            st, body = srv.req(
+                "PATCH", "/v1/workspaces/w1",
+                {"execution": {"owner": "", "failover": "none",
+                               "lease_sec": 45, "guest_mode": "sync_only"}},
+                headers=self._auth(m))
+            self.assertEqual(st, 403, body)
+        finally:
+            srv.close()
+
+    def test_sync_only_blocks_member_turns_even_on_container(self):
+        ws = self._mk_ws("w1", isolation="container", execution={
+            "owner": "", "failover": "none", "lease_sec": 45,
+            "guest_mode": "sync_only"})
+        srv = _Srv(_cfg())
+        try:
+            m = self._member(srv)
+            for path in ("/v1/turn", "/v1/chat/stream"):
+                st, body = srv.req(
+                    "POST", path, {"text": "hi", "workspace": "w1"},
+                    headers=self._auth(m))
+                self.assertEqual(st, 403, (path, body))
+                self.assertIn("sync_only", str(body))
+        finally:
+            srv.close()
+
+    def test_container_guest_mode_allows_member_turn(self):
+        ws = self._mk_ws("w1", isolation="container", execution={
+            "owner": "", "failover": "none", "lease_sec": 45,
+            "guest_mode": "container"})
+        srv = _Srv(_cfg())
+        try:
+            m = self._member(srv)
+            st, body = srv.req(
+                "POST", "/v1/turn", {"text": "hi", "workspace": "w1"},
+                headers=self._auth(m))
+            # the guest gate must pass — a 502 from the container spawn
+            # itself (no docker image in CI) is fine, a 403 is not.
+            self.assertNotEqual(st, 403, body)
+            self.assertNotIn("guest execution", str(body))
+        finally:
+            srv.close()
