@@ -212,14 +212,55 @@ def _resolve_provider_and_model(
     return _prefer_configured_default(config.loop_provider), model
 
 
+def _is_loopback_url(url: str) -> bool:
+    try:
+        from urllib.parse import urlparse
+
+        host = (urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+
+
+def _auto_pick_candidate(row: dict) -> bool:
+    """Heuristic candidacy for ``_prefer_configured_default``.
+
+    The first-class registry ships url-carrying rows on every host, so
+    "manifest url set" alone no longer implies operator intent. A candidate
+    must look *usable*: keyed rows need their key present; keyless rows on
+    conventional loopback urls (lmstudio/ollama registry entries) only count
+    with discovery proof-of-life — auto-picking a possibly-dead local server
+    over the loud-failure stub is worse than keeping the stub."""
+    url = str(row.get("url") or "").strip()
+    if not url:
+        return False
+    name = str(row.get("name") or "")
+    if name.lower().startswith("scripted"):
+        return False
+    if str(row.get("kind") or "") in ("echo", "acp", "acp-agent"):
+        return False
+    try:
+        from .providers_api import _is_key_present, _key_required, read_models_cache
+    except Exception:
+        return True  # legacy fallback: url alone
+    if _key_required(row):
+        return _is_key_present(row)
+    if _is_loopback_url(url):
+        try:
+            return bool(read_models_cache(name, url).get("models"))
+        except Exception:
+            return False
+    return True
+
+
 def _prefer_configured_default(provider: str) -> str:
     """Prefer a self-configured provider over the unusable ``openai.default`` stub.
 
     ``openai.default`` ships no ``url`` — it only works when the operator sets
     ``LLM_BASE_URL``. When nothing explicit was picked and the fallback is that
-    stub while exactly one configured provider (manifest ``url`` set) exists,
-    use it. Zero or ambiguous candidates keep the stub: loud failure beats a
-    surprising silent pick.
+    stub while exactly one configured provider exists, use it. Zero or
+    ambiguous candidates keep the stub: loud failure beats a surprising
+    silent pick.
     """
     if provider.strip().lower() != "openai.default":
         return provider
@@ -228,11 +269,9 @@ def _prefer_configured_default(provider: str) -> str:
     except ImportError:
         return provider
     candidates = [
-        row.get("name", "")
+        str(row.get("name") or "")
         for row in list_providers()
-        if str(row.get("url") or "").strip()
-        and not str(row.get("name") or "").lower().startswith("scripted")
-        and str(row.get("kind") or "") not in ("echo", "acp", "acp-agent")
+        if _auto_pick_candidate(row)
     ]
     if len(candidates) == 1:
         return candidates[0]

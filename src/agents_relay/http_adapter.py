@@ -1016,6 +1016,13 @@ def _emit_relay_event(kind: str, payload: dict[str, Any] | None = None, *, works
         pass
 
 
+def _discovery_done(provider: str) -> None:
+    """Background model-discovery completion: fresh rows + SSE so pickers
+    populate without a restart (Zed-style secret→discover flow)."""
+    _invalidate_provider_reads()
+    _emit_relay_event("provider.changed", {"action": "discovered", "provider": provider})
+
+
 def _emit_inbox_wake_change(action: str, payload: dict[str, Any]) -> None:
     data = dict(payload or {})
     data.setdefault("action", action)
@@ -2558,6 +2565,14 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(500, f"provider secret write failed: {exc}")
                 return
             _emit_relay_event("provider.changed", {"action": "secret", "key_env": out["key_env"]})
+            # Secret landed: kick discovery for providers resolving keys
+            # through this env — provider.changed fires again per provider
+            # when discovery finishes (models appear without restart).
+            from .providers_api import providers_using_key_env, schedule_discovery
+
+            affected = providers_using_key_env(str(out.get("key_env") or ""))
+            if affected:
+                schedule_discovery(names=affected, force=True, on_done=_discovery_done)
             self._write_json({"ok": True, **out}, 200)
             return
 
@@ -4059,9 +4074,31 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(401, "unauthorized")
                 return
             try:
-                from .providers_api import hidden_providers, provider_rows
+                from .providers_api import (
+                    hidden_providers,
+                    provider_rows,
+                    schedule_discovery,
+                    wait_for_discovery,
+                )
 
                 refresh = _refresh_requested(query_params)
+                # ws_member guests may read cached rows but never trigger
+                # host key use or network fanout (agents-relay w25b).
+                is_guest = self._auth_ctx().get("role") == "ws_member"
+                if not is_guest:
+                    if refresh:
+                        # Forced refresh: fan out in parallel, bounded wait,
+                        # then serve rows with the fresh cache merged in.
+                        schedule_discovery(force=True, on_done=_discovery_done)
+                        wait_for_discovery(timeout=9.0)
+                        _invalidate_provider_reads()
+                    else:
+                        # Plain GET stays network-free: stale/missing caches
+                        # refresh on background threads, rows serve immediately.
+                        # Passive completion deliberately neither invalidates
+                        # the read cache (hot-read coalescing) nor emits —
+                        # fresh rows surface at natural TTL expiry.
+                        schedule_discovery()
                 include_hidden = str(query_params.get("include_hidden") or "").strip().lower() in ("1", "true", "yes")
                 key = cache_key(
                     "providers",
@@ -4127,6 +4164,10 @@ class TurnHandler(BaseHTTPRequestHandler):
                 and probe_parts[2] == "providers" and probe_parts[4] == "probe"):
             if not _check_secret(self, self.relay_secret, query_params):
                 self.send_error(401, "unauthorized")
+                return
+            # Probe forces network fanout with host keys — never guest surface.
+            if self._auth_ctx().get("role") == "ws_member":
+                self.send_error(403, "probe is denied to workspace guests")
                 return
             from .providers_api import ProviderError, probe_provider
 
@@ -4999,6 +5040,14 @@ class _RelayHTTPServer(ThreadingHTTPServer):
             from .events import shutdown_all
 
             shutdown_all()
+        except Exception:
+            pass
+        # Drain in-flight model discovery so cache writes never race host
+        # teardown (daemon threads otherwise outlive the server).
+        try:
+            from .providers_api import wait_for_discovery
+
+            wait_for_discovery(timeout=5.0)
         except Exception:
             pass
         super().shutdown()
