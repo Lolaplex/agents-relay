@@ -287,5 +287,557 @@ class TestSessionPicksAndFavorites(unittest.TestCase):
         self.assertEqual(data["favorites"], [])
 
 
+_CLEAR_KEY_ENV = {
+    "LLM_API_KEY": "",
+    "LLM_BASE_URL": "",
+    "OPENROUTER_API_KEY": "",
+    "OPENAI_API_KEY": "",
+    "GEMINI_API_KEY": "",
+    "LMSTUDIO_API_KEY": "",
+    "OLLAMA_API_KEY": "",
+    "TEST_W25_KEY": "",
+}
+
+
+class _DiscoveryBase(unittest.TestCase):
+    """Shared host+server fixture with every real-world key env blanked so
+    readiness/discovery assertions stay deterministic on dev machines."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = {"AGENTS_HOST_DIR": self.tmp.name, **_CLEAR_KEY_ENV}
+        self.env = patch.dict(os.environ, env, clear=False)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.host = Host(dir=Path(self.tmp.name))
+        self.ws = self.host.create("qa", env=os.environ)
+        self.srv = _Server(_cfg(state_dir=str(Path(self.tmp.name) / "relay")))
+        self.addCleanup(self.srv.close)
+        # No background thread may outlive its test into the next tmp host.
+        self.addCleanup(self._drain_discovery)
+
+    @staticmethod
+    def _drain_discovery() -> None:
+        from agents_relay.providers_api import wait_for_discovery
+
+        wait_for_discovery(timeout=5.0)
+
+    def _row(self, rows, name):
+        return next((r for r in rows if r.get("name") == name), None)
+
+    def _providers(self, query: str = ""):
+        status, data = self.srv.request("GET", f"/v1/providers{query}")
+        self.assertEqual(status, 200, data)
+        return data["providers"]
+
+
+class TestReadinessSemantics(_DiscoveryBase):
+    def test_keyless_local_ready_without_key(self):
+        rows = self._providers()
+        lms = self._row(rows, "lmstudio")
+        self.assertIsNotNone(lms, [r.get("name") for r in rows])
+        self.assertFalse(lms["key_required"])
+        self.assertFalse(lms["key_present"])
+        self.assertTrue(lms["key_configured"])
+        self.assertTrue(lms["auto_discover"])
+        ollama = self._row(rows, "ollama")
+        self.assertIsNotNone(ollama)
+        self.assertFalse(ollama["key_required"])
+        self.assertTrue(ollama["key_configured"])
+
+    def test_hosted_provider_requires_key(self):
+        rows = self._providers()
+        orow = self._row(rows, "openrouter")
+        self.assertIsNotNone(orow)
+        self.assertTrue(orow["key_required"])
+        self.assertFalse(orow["key_present"])
+        self.assertFalse(orow["key_configured"])
+        self.assertTrue(orow["auto_discover"])
+        self.assertEqual(orow["key_env"], "OPENROUTER_API_KEY")
+
+    def test_secret_write_flips_readiness(self):
+        with patch("runner.providers.fetch_openai_compat_models", return_value=["m1"]):
+            status, data = self.srv.request(
+                "POST",
+                "/v1/providers/secret",
+                {"key_env": "OPENROUTER_API_KEY", "value": "sk-test"},
+            )
+            self.assertEqual(status, 200, data)
+        rows = self._providers()
+        orow = self._row(rows, "openrouter")
+        self.assertTrue(orow["key_present"])
+        self.assertTrue(orow["key_configured"])
+
+    def test_lmstudio_secret_key_allowed(self):
+        with patch("runner.providers.fetch_openai_compat_models", return_value=[]):
+            for key_env in ("LMSTUDIO_API_KEY", "OLLAMA_API_KEY"):
+                status, data = self.srv.request(
+                    "POST",
+                    "/v1/providers/secret",
+                    {"key_env": key_env, "value": "x"},
+                )
+                self.assertEqual(status, 200, (key_env, data))
+
+    def test_explicit_empty_key_env_is_keyless(self):
+        status, data = self.srv.request(
+            "POST",
+            "/v1/providers",
+            {"name": "keyless.local", "url": "http://127.0.0.1:9/v1", "key_env": ""},
+        )
+        self.assertEqual(status, 200, data)
+        manifest = json.loads(
+            (Path(self.tmp.name) / "providers" / "keyless.local.json").read_text("utf-8")
+        )
+        # Explicit empty key_env must not become the LLM_API_KEY default.
+        self.assertNotIn("key_env", manifest)
+        rows = self._providers()
+        row = self._row(rows, "keyless.local")
+        self.assertFalse(row["key_required"])
+        self.assertFalse(row["key_present"])
+        self.assertTrue(row["key_configured"])
+
+    def test_fresh_provider_defaults_to_llm_key(self):
+        status, data = self.srv.request(
+            "POST",
+            "/v1/providers",
+            {"name": "plain.local", "url": "http://127.0.0.1:9/v1"},
+        )
+        self.assertEqual(status, 200, data)
+        manifest = json.loads(
+            (Path(self.tmp.name) / "providers" / "plain.local.json").read_text("utf-8")
+        )
+        self.assertEqual(manifest["key_env"], "LLM_API_KEY")
+
+
+class TestOverlayPreservation(_DiscoveryBase):
+    def test_shadow_preserves_advanced_fields(self):
+        status, data = self.srv.request(
+            "POST",
+            "/v1/providers",
+            {"name": "openrouter", "url": "https://custom.example.test/v1"},
+        )
+        self.assertEqual(status, 200, data)
+        manifest = json.loads(
+            (Path(self.tmp.name) / "providers" / "openrouter.json").read_text("utf-8")
+        )
+        self.assertEqual(manifest["url"], "https://custom.example.test/v1")
+        # Advanced package fields survive the overlay write.
+        self.assertEqual(manifest["url_env"], "OPENROUTER_BASE_URL")
+        self.assertEqual(manifest["model_env"], "OPENROUTER_MODEL")
+        self.assertEqual(manifest["key_env"], "OPENROUTER_API_KEY")
+        self.assertTrue(manifest["auto_discover"])
+        self.assertTrue(manifest["key_required"])
+        self.assertEqual(manifest["first_byte_sec"], 90)
+        self.assertEqual(manifest["idle_sec"], 20)
+        self.assertEqual(manifest["label"], "OpenRouter")
+        rows = self._providers()
+        self.assertEqual(self._row(rows, "openrouter")["source"], "file")
+
+    def test_overlay_form_fields_apply(self):
+        status, data = self.srv.request(
+            "POST",
+            "/v1/providers",
+            {"name": "openrouter", "auto_discover": False, "models": ["manual-a"]},
+        )
+        self.assertEqual(status, 200, data)
+        manifest = json.loads(
+            (Path(self.tmp.name) / "providers" / "openrouter.json").read_text("utf-8")
+        )
+        self.assertFalse(manifest["auto_discover"])
+        self.assertEqual(manifest["models"], ["manual-a"])
+        self.assertTrue(manifest["key_required"])  # untouched field preserved
+
+    def test_delete_restores_package_row(self):
+        self.srv.request(
+            "POST",
+            "/v1/providers",
+            {"name": "openrouter", "url": "https://custom.example.test/v1"},
+        )
+        status, _ = self.srv.request("DELETE", "/v1/providers/openrouter")
+        self.assertEqual(status, 200)
+        rows = self._providers()
+        row = self._row(rows, "openrouter")
+        self.assertEqual(row["source"], "env")
+        self.assertEqual(row["url"], "https://openrouter.ai/api/v1")
+
+
+class TestMergeAlgorithm(unittest.TestCase):
+    def test_merge_dedupe_order_and_default(self):
+        from agents_relay.providers_api import merge_models
+
+        self.assertEqual(
+            merge_models(["a", "b", "a"], ["b", "c"], "d"),
+            ["a", "b", "c", "d"],
+        )
+
+    def test_manual_survives_empty_discovery(self):
+        from agents_relay.providers_api import merge_models
+
+        self.assertEqual(merge_models([], ["x"], ""), ["x"])
+        self.assertEqual(merge_models(None, None, None), [])
+
+    def test_default_not_duplicated(self):
+        from agents_relay.providers_api import merge_models
+
+        self.assertEqual(merge_models(["m"], [], "m"), ["m"])
+
+
+class TestDiscoveryCache(_DiscoveryBase):
+    def _write_keyless(self, name="disc.local", url="http://127.0.0.1:9/v1"):
+        status, data = self.srv.request(
+            "POST",
+            "/v1/providers",
+            {
+                "name": name,
+                "url": url,
+                "key_env": "",
+                "auto_discover": True,
+            },
+        )
+        self.assertEqual(status, 200, data)
+
+    def _cache_file(self, name):
+        return Path(self.tmp.name) / "cache" / "provider_models" / f"{name}.json"
+
+    def test_refresh_writes_cache_and_rows_merge(self):
+        from agents_relay.providers_api import refresh_provider_models
+
+        self._write_keyless()
+        with patch(
+            "runner.providers.fetch_openai_compat_models",
+            return_value=["alpha", "beta"],
+        ) as fetch:
+            entry = refresh_provider_models("disc.local", force=True)
+        self.assertTrue(fetch.called)
+        self.assertEqual(entry["models"], ["alpha", "beta"])
+        self.assertTrue(self._cache_file("disc.local").is_file())
+        cache = json.loads(self._cache_file("disc.local").read_text("utf-8"))
+        self.assertNotIn("key", json.dumps(cache).lower())
+        rows = self._providers()
+        row = self._row(rows, "disc.local")
+        self.assertEqual(row["models"], ["alpha", "beta"])
+        self.assertIn("models_ts", row)
+        self.assertNotIn("models_error", row)
+
+    def test_error_preserves_last_good(self):
+        from agents_relay.providers_api import refresh_provider_models
+
+        self._write_keyless()
+        with patch(
+            "runner.providers.fetch_openai_compat_models", return_value=["good"]
+        ):
+            refresh_provider_models("disc.local", force=True)
+        with patch(
+            "runner.providers.fetch_openai_compat_models",
+            side_effect=RuntimeError("provider models request failed with HTTP 500"),
+        ):
+            entry = refresh_provider_models("disc.local", force=True)
+        self.assertEqual(entry["models"], ["good"])
+        self.assertIn("HTTP 500", entry["error"])
+        rows = self._providers()
+        row = self._row(rows, "disc.local")
+        self.assertEqual(row["models"], ["good"])
+        self.assertIn("HTTP 500", row["models_error"])
+
+    def test_manual_models_survive_discovery_failure(self):
+        self._write_keyless()
+        self.srv.request(
+            "POST",
+            "/v1/providers",
+            {"name": "disc.local", "models": ["manual-1"], "auto_discover": True},
+        )
+        with patch(
+            "runner.providers.fetch_openai_compat_models",
+            side_effect=RuntimeError("provider models request failed"),
+        ):
+            from agents_relay.providers_api import refresh_provider_models
+
+            refresh_provider_models("disc.local", force=True)
+        rows = self._providers()
+        row = self._row(rows, "disc.local")
+        self.assertEqual(row["models"], ["manual-1"])
+        self.assertIn("models_error", row)
+
+    def test_cache_invalidated_on_url_edit(self):
+        from agents_relay.providers_api import refresh_provider_models
+
+        self._write_keyless()
+        with patch(
+            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+        ):
+            refresh_provider_models("disc.local", force=True)
+        self.assertTrue(self._cache_file("disc.local").is_file())
+        self.srv.request(
+            "POST",
+            "/v1/providers",
+            {"name": "disc.local", "url": "http://127.0.0.1:10/v1"},
+        )
+        self.assertFalse(self._cache_file("disc.local").is_file())
+
+    def test_cache_invalidated_on_delete(self):
+        from agents_relay.providers_api import refresh_provider_models
+
+        self._write_keyless()
+        with patch(
+            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+        ):
+            refresh_provider_models("disc.local", force=True)
+        status, _ = self.srv.request("DELETE", "/v1/providers/disc.local")
+        self.assertEqual(status, 200)
+        self.assertFalse(self._cache_file("disc.local").is_file())
+
+    def test_error_backoff_and_stale_interval(self):
+        from agents_relay.providers_api import _cache_due
+
+        now = 1_000_000.0
+        self.assertTrue(_cache_due({}, now))
+        fresh = {"ts": now - 100, "models": ["a"]}
+        self.assertFalse(_cache_due(fresh, now))
+        stale = {"ts": now - 3700, "models": ["a"]}
+        self.assertTrue(_cache_due(stale, now))
+        recent_err = {"ts": now - 3700, "models": ["a"], "error": "x", "error_ts": now - 100}
+        self.assertFalse(_cache_due(recent_err, now))
+        old_err = {"ts": now - 3700, "models": ["a"], "error": "x", "error_ts": now - 1000}
+        self.assertTrue(_cache_due(old_err, now))
+
+    def test_schedule_respects_backoff(self):
+        from agents_relay.providers_api import (
+            refresh_provider_models,
+            schedule_discovery,
+            wait_for_discovery,
+        )
+
+        self._write_keyless()
+        with patch(
+            "runner.providers.fetch_openai_compat_models",
+            side_effect=RuntimeError("provider models request failed"),
+        ):
+            refresh_provider_models("disc.local", force=True)
+        # Error is fresh: a non-forced schedule must not hit the network again.
+        with patch(
+            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+        ) as fetch:
+            scheduled = schedule_discovery(names=["disc.local"])
+            wait_for_discovery(timeout=3.0)
+            self.assertEqual(scheduled, [])
+            self.assertFalse(fetch.called)
+        # Forced refresh ignores the backoff.
+        with patch(
+            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+        ) as fetch:
+            scheduled = schedule_discovery(names=["disc.local"], force=True)
+            wait_for_discovery(timeout=3.0)
+            self.assertEqual(scheduled, ["disc.local"])
+            self.assertTrue(fetch.called)
+
+    def test_secret_post_triggers_discovery(self):
+        with patch(
+            "runner.providers.fetch_openai_compat_models",
+            return_value=["or-model-1", "or-model-2"],
+        ) as fetch:
+            status, data = self.srv.request(
+                "POST",
+                "/v1/providers/secret",
+                {"key_env": "OPENROUTER_API_KEY", "value": "sk-test"},
+            )
+            self.assertEqual(status, 200, data)
+            from agents_relay.providers_api import wait_for_discovery
+
+            wait_for_discovery(timeout=5.0)
+            self.assertTrue(fetch.called)
+        rows = self._providers()
+        row = self._row(rows, "openrouter")
+        self.assertEqual(row["models"], ["or-model-1", "or-model-2"])
+        self.assertIn("models_ts", row)
+
+    def test_refresh_query_forces_discovery_and_merges(self):
+        # ?refresh=1 forces a bounded synchronous refresh: the response
+        # already carries the freshly discovered models.
+        with patch(
+            "runner.providers.fetch_openai_compat_models",
+            return_value=["fresh-model"],
+        ) as fetch:
+            rows = self._providers("?refresh=1")
+            self.assertTrue(fetch.called)
+        lms = self._row(rows, "lmstudio")
+        self.assertIsNotNone(lms)
+        self.assertEqual(lms["models"], ["fresh-model"])
+        self.assertIn("models_ts", lms)
+
+    def test_missing_key_not_fanned_out(self):
+        # openrouter requires a key none of the tests provide: plain GET must
+        # never fan out unauthenticated network for it.
+        with patch(
+            "runner.providers.fetch_openai_compat_models", return_value=[]
+        ) as fetch:
+            self._providers()
+            from agents_relay.providers_api import wait_for_discovery
+
+            wait_for_discovery(timeout=3.0)
+            for call in fetch.call_args_list:
+                manifest = call.args[0] if call.args else call[0][0]
+                self.assertNotEqual(manifest.get("name"), "openrouter")
+
+
+class TestProbeUpgrade(_DiscoveryBase):
+    def _write_keyless(self, name="probe.local", models=None, auto=True):
+        body = {
+            "name": name,
+            "url": "http://127.0.0.1:9/v1",
+            "key_env": "",
+            "auto_discover": auto,
+        }
+        if models:
+            body["models"] = models
+        status, data = self.srv.request("POST", "/v1/providers", body)
+        self.assertEqual(status, 200, data)
+
+    def test_probe_success_reports_count(self):
+        self._write_keyless()
+        with patch(
+            "runner.providers.fetch_openai_compat_models",
+            return_value=["p1", "p2", "p3"],
+        ):
+            status, data = self.srv.request("GET", "/v1/providers/probe.local/probe")
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["status"], "configured")
+        self.assertIn("3", data["detail"])
+        self.assertEqual(data["models"], ["p1", "p2", "p3"])
+
+    def test_probe_auth_failure(self):
+        self._write_keyless()
+        with patch(
+            "runner.providers.fetch_openai_compat_models",
+            side_effect=RuntimeError("provider models request failed with HTTP 401"),
+        ):
+            status, data = self.srv.request("GET", "/v1/providers/probe.local/probe")
+        self.assertEqual(data["status"], "auth")
+
+    def test_probe_404_with_manual_models_is_configured(self):
+        self._write_keyless(name="manual.local", models=["m-a"])
+        with patch(
+            "runner.providers.fetch_openai_compat_models",
+            side_effect=RuntimeError("provider models request failed with HTTP 404"),
+        ):
+            status, data = self.srv.request("GET", "/v1/providers/manual.local/probe")
+        self.assertEqual(data["status"], "configured")
+        self.assertIn("manual", data["detail"])
+        self.assertEqual(data["models"], ["m-a"])
+
+    def test_probe_404_without_manual_models_is_error(self):
+        self._write_keyless()
+        with patch(
+            "runner.providers.fetch_openai_compat_models",
+            side_effect=RuntimeError("provider models request failed with HTTP 501"),
+        ):
+            status, data = self.srv.request("GET", "/v1/providers/probe.local/probe")
+        self.assertEqual(data["status"], "error")
+        self.assertIn("manual models", data["detail"])
+
+    def test_probe_network_error(self):
+        self._write_keyless()
+        with patch(
+            "runner.providers.fetch_openai_compat_models",
+            side_effect=RuntimeError("provider models request failed"),
+        ):
+            status, data = self.srv.request("GET", "/v1/providers/probe.local/probe")
+        self.assertEqual(data["status"], "error")
+
+    def test_probe_auto_discover_off_reports_manual_count(self):
+        self._write_keyless(name="off.local", models=["x", "y"], auto=False)
+        with patch(
+            "runner.providers.fetch_openai_compat_models",
+            side_effect=AssertionError("must not fetch when auto_discover is off"),
+        ):
+            status, data = self.srv.request("GET", "/v1/providers/off.local/probe")
+        self.assertEqual(data["status"], "configured")
+        self.assertIn("2 manual", data["detail"])
+        self.assertEqual(data["models"], ["x", "y"])
+
+    def test_probe_keyless_local_never_missing_key(self):
+        # key_required false locals probe without a key instead of
+        # reporting missing-key.
+        with patch(
+            "runner.providers.fetch_openai_compat_models",
+            return_value=["lms-model"],
+        ):
+            status, data = self.srv.request("GET", "/v1/providers/lmstudio/probe")
+        self.assertEqual(data["status"], "configured")
+        self.assertNotEqual(data["status"], "missing-key")
+
+
+class TestMemberDiscoverySuppression(unittest.TestCase):
+    """ws_member guests may read cached rows but never trigger host key use
+    or network fanout (probe/refresh/discovery)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = {"AGENTS_HOST_DIR": self.tmp.name, **_CLEAR_KEY_ENV}
+        self.env = patch.dict(os.environ, env, clear=False)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.host = Host(dir=Path(self.tmp.name))
+        self.ws = self.host.create("qa", env=os.environ)
+        self.srv = _Server(_cfg(state_dir=str(Path(self.tmp.name) / "relay")))
+        self.addCleanup(self.srv.close)
+        from agents_relay import devices
+
+        self.member = devices.mint_device(
+            device_id="dev-member-w25",
+            label="member",
+            role="ws_member",
+            allowlist=["qa"],
+        )
+
+    def _member_headers(self):
+        return {
+            "Authorization": f"Bearer {self.member['device_token']}",
+            "X-Device-Id": self.member["device_id"],
+        }
+
+    def _member_request(self, method, path):
+        conn = HTTPConnection(self.srv.host, self.srv.port, timeout=10)
+        conn.request(method, path, headers=self._member_headers())
+        res = conn.getresponse()
+        raw = res.read() or b"{}"
+        try:
+            return res.status, json.loads(raw)
+        except json.JSONDecodeError:
+            return res.status, {"error": raw.decode("utf-8", "replace")}
+
+    def test_member_refresh_triggers_no_fetch(self):
+        with patch(
+            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+        ) as fetch:
+            status, data = self._member_request("GET", "/v1/providers?refresh=1")
+            self.assertEqual(status, 200, data)
+            from agents_relay.providers_api import wait_for_discovery
+
+            wait_for_discovery(timeout=3.0)
+            self.assertFalse(fetch.called)
+
+    def test_member_probe_denied(self):
+        with patch(
+            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+        ) as fetch:
+            status, _ = self._member_request("GET", "/v1/providers/lmstudio/probe")
+            self.assertEqual(status, 403)
+            self.assertFalse(fetch.called)
+
+    def test_member_rows_carry_no_discovery_internals(self):
+        # Even when the cache holds error metadata, guest rows stay limited
+        # to display-safe keys.
+        status, data = self._member_request("GET", "/v1/providers")
+        self.assertEqual(status, 200, data)
+        for row in data["providers"]:
+            self.assertNotIn("key_env", row)
+            self.assertNotIn("url", row)
+            self.assertNotIn("models_error", row)
+            self.assertNotIn("models_ts", row)
+            self.assertNotIn("key_present", row)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,8 @@ _ALLOWED_PROVIDER_SECRET_KEYS = frozenset({
     "MISTRAL_API_KEY",
     "GROQ_API_KEY",
     "XAI_API_KEY",
+    "LMSTUDIO_API_KEY",
+    "OLLAMA_API_KEY",
     "AGENTS_ACP_API_KEY",
 })
 
@@ -147,17 +150,19 @@ def source_of(row: dict[str, Any]) -> str:
     return "file" if path is not None and path.is_file() else "env"
 
 
-def _is_key_configured(row: dict[str, Any]) -> bool:
-    """Return True if this provider has credentials or requires none (never returns secret)."""
-    kind = str(row.get("kind") or "")
-    name = str(row.get("name") or "")
-    if kind in ("echo", "scripted"):
-        return True
-    if kind == "acp-agent" or name.startswith("acp."):
-        from .acp import acp_api_key
+def _key_required(row: dict[str, Any]) -> bool:
+    """Whether this provider needs a key: explicit ``key_required`` wins,
+    otherwise required exactly when a ``key_env`` is named."""
+    if "key_required" in row:
+        return bool(row.get("key_required"))
+    return bool(str(row.get("key_env") or "").strip())
 
-        return bool(acp_api_key(name))
-    key_env = str(row.get("key_env") or "LLM_API_KEY").strip() or "LLM_API_KEY"
+
+def _is_key_present(row: dict[str, Any]) -> bool:
+    """True when the named key env resolves in env or host vault (never returns secret)."""
+    key_env = str(row.get("key_env") or "").strip()
+    if not key_env:
+        return False
     if os.environ.get(key_env, "").strip():
         return True
     try:
@@ -166,6 +171,275 @@ def _is_key_configured(row: dict[str, Any]) -> bool:
         return bool(str(resolve_secret(key_env) or "").strip())
     except Exception:
         return False
+
+
+def _is_key_configured(row: dict[str, Any]) -> bool:
+    """Readiness: ``!key_required || key_present`` (never returns secret).
+
+    Keyless rows (no ``key_env`` or explicit ``key_required: false``) are
+    configured without credentials — the legacy LLM_API_KEY fallback was
+    wrong for keyless locals like LM Studio/Ollama."""
+    kind = str(row.get("kind") or "")
+    name = str(row.get("name") or "")
+    if kind in ("echo", "scripted"):
+        return True
+    if kind == "acp-agent" or name.startswith("acp."):
+        from .acp import acp_api_key
+
+        return bool(acp_api_key(name))
+    if not _key_required(row):
+        return True
+    return _is_key_present(row)
+
+
+# ---------------------------------------------------------------------------
+# Dynamic model discovery: ``<host>/cache/provider_models/<provider>.json``
+# mirroring the acp_models cache precedent. Cache entries never carry keys or
+# auth data; errors are status/shape detail only.
+
+MODELS_STALE_SEC = 3600.0
+MODELS_ERROR_BACKOFF_SEC = 900.0
+
+
+def provider_models_cache_path(name: str) -> Path | None:
+    try:
+        from agents_workspace import Host
+
+        return Host.from_env().cache / "provider_models" / f"{name}.json"
+    except Exception:
+        return None
+
+
+def _effective_base_url(row: dict[str, Any]) -> str:
+    """Mirror harness completion precedence: url env (or legacy fallback) wins."""
+    env_name = str(row.get("url_env") or "").strip() or "LLM_BASE_URL"
+    return (
+        os.environ.get(env_name, "").strip() or str(row.get("url") or "")
+    ).strip().rstrip("/")
+
+
+def read_models_cache(name: str, base_url: str) -> dict[str, Any]:
+    """Cache entry for ``name`` — ignored entirely when the base URL changed."""
+    path = provider_models_cache_path(name)
+    if path is None or not path.is_file():
+        return {}
+    raw = read_json(path) or {}
+    if str(raw.get("base_url") or "") != base_url:
+        return {}
+    return raw
+
+
+def merge_models(
+    discovered: list[Any] | None,
+    manual: list[Any] | None,
+    default_model: Any = "",
+) -> list[str]:
+    """``dedupe(discovered + manual extras + manifest.model if explicit and absent)`` —
+    manual entries survive discovery failure."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in list(discovered or []) + list(manual or []):
+        clean = str(item).strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    default = str(default_model or "").strip()
+    if default and default not in seen:
+        out.append(default)
+    return out
+
+
+def _cache_due(cache: dict[str, Any], now: float) -> bool:
+    """True when the cache is missing/stale — 1h after success, 15min backoff after error."""
+    if not cache:
+        return True
+    ts = float(cache.get("ts") or 0)
+    err_ts = float(cache.get("error_ts") or 0)
+    if err_ts > ts:
+        return now - err_ts >= MODELS_ERROR_BACKOFF_SEC
+    return now - ts >= MODELS_STALE_SEC
+
+
+def _safe_models_error(exc: BaseException) -> str:
+    """Status/shape detail only — the harness fetch never includes secrets,
+    and the cap keeps responses bounded even if a future error shape changes."""
+    return str(exc).strip()[:200] or "model discovery failed"
+
+
+def _write_models_cache(
+    name: str,
+    base_url: str,
+    models: list[str] | None = None,
+    error: str = "",
+) -> None:
+    path = provider_models_cache_path(name)
+    if path is None:
+        return
+    existing = read_json(path) or {}
+    if str(existing.get("base_url") or "") != base_url:
+        existing = {}
+    now = time.time()
+    if error:
+        # Preserve the last good list beside the error metadata.
+        entry = {
+            "version": 1,
+            "provider": name,
+            "base_url": base_url,
+            "ts": float(existing.get("ts") or 0),
+            "models": [str(m) for m in existing.get("models") or []],
+            "error": error[:200],
+            "error_ts": now,
+        }
+    else:
+        entry = {
+            "version": 1,
+            "provider": name,
+            "base_url": base_url,
+            "ts": now,
+            "models": [str(m) for m in models or []],
+        }
+    write_json_atomic(path, entry)
+
+
+def clear_models_cache(name: str) -> None:
+    path = provider_models_cache_path(name)
+    if path is not None and path.is_file():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _discovery_eligible(row: dict[str, Any]) -> bool:
+    """auto_discover openai-compat rows with a resolvable URL — and no pointless
+    unauthenticated fanout when a required key is missing entirely."""
+    kind = str(row.get("kind") or "")
+    name = str(row.get("name") or "")
+    if kind in ("echo", "scripted", "acp-agent") or name.startswith("acp."):
+        return False
+    if not row.get("auto_discover"):
+        return False
+    if not _effective_base_url(row):
+        return False
+    if _key_required(row) and not _is_key_present(row):
+        return False
+    return True
+
+
+def refresh_provider_models(name: str, force: bool = False) -> dict[str, Any]:
+    """Synchronously refresh one provider's discovery cache; returns the entry.
+
+    Honors the staleness/backoff gates unless ``force`` — callers in request
+    paths must pass force or schedule this on a background thread instead."""
+    row = _find(name)
+    if row is None:
+        return {}
+    base_url = _effective_base_url(row)
+    if not base_url:
+        return {}
+    cache = read_models_cache(name, base_url)
+    if not force and not _cache_due(cache, time.time()):
+        return cache
+    try:
+        from runner.providers import fetch_openai_compat_models
+
+        models = fetch_openai_compat_models(row, timeout=8)
+    except Exception as exc:  # noqa: BLE001 - error detail is cache metadata
+        _write_models_cache(name, base_url, error=_safe_models_error(exc))
+    else:
+        _write_models_cache(name, base_url, models=models)
+    relay_read_cache.invalidate("providers")
+    return read_models_cache(name, base_url)
+
+
+_DISCOVERY_LOCK = threading.Lock()
+_DISCOVERY_IN_FLIGHT: dict[str, threading.Thread] = {}
+
+
+def _discovery_worker(name: str, on_done: Any) -> None:
+    try:
+        refresh_provider_models(name, force=True)
+    except Exception:  # noqa: BLE001 - discovery never crashes the host
+        pass
+    finally:
+        with _DISCOVERY_LOCK:
+            _DISCOVERY_IN_FLIGHT.pop(name, None)
+    if on_done is not None:
+        try:
+            on_done(name)
+        except Exception:  # noqa: BLE001 - listener failure must not kill the worker
+            pass
+
+
+def schedule_discovery(
+    names: list[str] | None = None,
+    force: bool = False,
+    on_done: Any = None,
+) -> list[str]:
+    """Kick one daemon thread per due/eligible provider (in-flight guard).
+
+    Never blocks the caller — request paths use this instead of synchronous
+    network fanout. Returns the providers actually scheduled."""
+    try:
+        from runner.providers import list_providers
+
+        all_rows = list_providers()
+    except Exception:
+        return []
+    want = {str(n) for n in names} if names else None
+    scheduled: list[str] = []
+    now = time.time()
+    for row in all_rows:
+        name = str(row.get("name") or "")
+        if not name or (want is not None and name not in want):
+            continue
+        if not _discovery_eligible(row):
+            continue
+        if not force and not _cache_due(
+            read_models_cache(name, _effective_base_url(row)), now
+        ):
+            continue
+        with _DISCOVERY_LOCK:
+            if name in _DISCOVERY_IN_FLIGHT:
+                continue
+            thread = threading.Thread(
+                target=_discovery_worker, args=(name, on_done), daemon=True
+            )
+            _DISCOVERY_IN_FLIGHT[name] = thread
+        thread.start()
+        scheduled.append(name)
+    return scheduled
+
+
+def wait_for_discovery(timeout: float = 9.0) -> None:
+    """Bounded join of every in-flight discovery thread (for ``?refresh=1``)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with _DISCOVERY_LOCK:
+            threads = list(_DISCOVERY_IN_FLIGHT.values())
+        if not threads:
+            return
+        for thread in threads:
+            thread.join(timeout=0.2)
+
+
+def providers_using_key_env(key_env: str) -> list[str]:
+    """Provider names whose manifest resolves keys through ``key_env``."""
+    needle = str(key_env or "").strip()
+    if not needle:
+        return []
+    out: list[str] = []
+    try:
+        from runner.providers import list_providers
+
+        for row in list_providers():
+            if str(row.get("key_env") or "").strip() == needle:
+                name = str(row.get("name") or "")
+                if name:
+                    out.append(name)
+    except Exception:
+        pass
+    return out
 
 
 def provider_rows(
@@ -197,6 +471,22 @@ def provider_rows(
             row["url_env"] = raw["url_env"]
         if raw.get("kind") != "acp-agent" and isinstance(raw.get("models"), list):
             row["models"] = raw["models"]
+        if raw.get("kind") != "acp-agent":
+            row["key_present"] = _is_key_present(raw)
+            row["key_required"] = _key_required(raw)
+            if "auto_discover" in raw:
+                row["auto_discover"] = bool(raw.get("auto_discover"))
+            if raw.get("auto_discover") and raw.get("kind") not in ("echo", "scripted"):
+                base_url = _effective_base_url(raw)
+                cache = read_models_cache(str(raw.get("name") or ""), base_url) if base_url else {}
+                manual = raw.get("models") if isinstance(raw.get("models"), list) else []
+                row["models"] = merge_models(
+                    cache.get("models") or [], manual, raw.get("model")
+                )
+                if cache.get("ts"):
+                    row["models_ts"] = cache["ts"]
+                if cache.get("error"):
+                    row["models_error"] = str(cache["error"])[:200]
         rows.append(row)
     from .acp import acp_provider_rows
 
@@ -313,57 +603,111 @@ def set_provider_secret(key_env: str, value: str) -> dict[str, Any]:
     return {"key_env": name, "configured": True}
 
 
+# Advanced/unknown manifest keys an overlay write must never drop when
+# shadowing a package row (the overlay field-loss fix). Keys already handled
+# as explicit form fields (url, url_env, key_env, model, models, label,
+# command, kind) are applied separately.
+_PRESERVED_MANIFEST_KEYS = (
+    "model_env",
+    "auto_discover",
+    "key_required",
+    "first_byte_sec",
+    "idle_sec",
+    "temperature",
+    "max_tokens",
+    "tool_choice",
+    "vision",
+    "capabilities",
+    "reasoning",
+)
+
+
 def create_provider(body: dict[str, Any], config: Any = None) -> dict[str, Any]:
     """Write ``<host>/providers/<name>.json``.
 
     Shadowing env-sourced rows is the edit path: a file manifest outranks
     package/env rows at load precedence, and deleting the file restores
-    the env row."""
+    the env row. The overlay starts from the *effective* existing manifest
+    so advanced keys (url_env, model_env, auto_discover, key_required,
+    first_byte_sec, idle_sec, ...) survive an edit instead of being
+    silently dropped."""
     name = str(body.get("name") or "").strip()
     if not _NAME.match(name):
         raise ProviderError(400, f"invalid provider name: {name!r}")
-    kind = str(body.get("kind") or "openai_compat").strip() or "openai_compat"
-    manifest: dict[str, Any] = {
-        "name": name,
-        "kind": kind,
-        "when": "on_request",
-        "cadence": "on_request",
-        "verb": "chat.completions",
-        "rests_on": "Completion provider manifest written via POST /v1/providers",
-        "expected_exit": 0,
-    }
+    existing_eff = _find(name)
+    base = dict(existing_eff) if isinstance(existing_eff, dict) else {}
+    # ``source`` is a runtime annotation on env-dropped manifests, never a
+    # key a file overlay may inherit — the written file IS the file source.
+    base.pop("source", None)
+    fresh = not base
+    kind = (
+        str(body.get("kind") or "").strip()
+        or str(base.get("kind") or "").strip()
+        or "openai_compat"
+    )
+    before_url = _effective_base_url(base) if base else ""
+    if fresh:
+        base = {
+            "name": name,
+            "kind": kind,
+            "when": "on_request",
+            "cadence": "on_request",
+            "verb": "chat.completions",
+            "rests_on": "Completion provider manifest written via POST /v1/providers",
+            "expected_exit": 0,
+        }
+    manifest = base
+    manifest["name"] = name
+    manifest["kind"] = kind
     if kind == "acp-agent":
         if not name.startswith("acp."):
             raise ProviderError(400, "acp-agent providers must be named acp.<name>")
-        command = str(body.get("command") or "").strip()
+        command = str(body.get("command") or "").strip() or str(
+            manifest.get("command") or ""
+        ).strip()
         if not command:
             raise ProviderError(400, "command is required for acp-agent providers")
         manifest["command"] = command
-        manifest["rests_on"] = (
-            "Foreign ACP agent loop; agents-relay acp-run spawns it per turn"
-        )
+        if "rests_on" not in manifest or fresh:
+            manifest["rests_on"] = (
+                "Foreign ACP agent loop; agents-relay acp-run spawns it per turn"
+            )
     else:
-        url = str(body.get("url") or "").strip()
-        url_env = str(body.get("url_env") or "").strip()
-        if not url and not url_env:
+        for url_key in ("url", "url_env"):
+            if url_key in body:
+                clean_url = str(body.get(url_key) or "").strip()
+                if clean_url:
+                    manifest[url_key] = clean_url
+                else:
+                    manifest.pop(url_key, None)
+        if not str(manifest.get("url") or "").strip() and not str(
+            manifest.get("url_env") or ""
+        ).strip():
             raise ProviderError(400, "url or url_env is required")
-        if url:
-            manifest["url"] = url
-        if url_env:
-            manifest["url_env"] = url_env
-        manifest["key_env"] = str(body.get("key_env") or "LLM_API_KEY").strip()
+        if "key_env" in body:
+            # Explicit empty key_env = keyless provider; absent = keep
+            # existing, fresh rows default to the legacy LLM_API_KEY shim.
+            clean_key_env = str(body.get("key_env") or "").strip()
+            if clean_key_env:
+                manifest["key_env"] = clean_key_env
+            else:
+                manifest.pop("key_env", None)
+        elif fresh:
+            manifest["key_env"] = "LLM_API_KEY"
+    for key in _PRESERVED_MANIFEST_KEYS:
+        if key in body:
+            if body[key] is None:
+                manifest.pop(key, None)
+            else:
+                manifest[key] = body[key]
     path = _manifest_path(name)
     if path is None:
         raise ProviderError(500, "host providers dir unavailable")
-    existing = read_json(path) if path.is_file() else None
-    existing_dict = existing if isinstance(existing, dict) else {}
     label_raw = body.get("label")
     if isinstance(label_raw, str):
         clean_label = label_raw.strip()[:80]
         if clean_label:
             manifest["label"] = clean_label
-    elif isinstance(existing_dict.get("label"), str) and existing_dict["label"].strip():
-        manifest["label"] = existing_dict["label"].strip()[:80]
     model = str(body.get("model") or "").strip()
     if model:
         manifest["model"] = model
@@ -372,10 +716,8 @@ def create_provider(body: dict[str, Any], config: Any = None) -> dict[str, Any]:
         cleaned_models = [str(m).strip() for m in models if str(m).strip()]
         if cleaned_models:
             manifest["models"] = cleaned_models
-    elif models is None and isinstance(existing_dict.get("models"), list):
-        manifest["models"] = [str(m).strip() for m in existing_dict["models"] if str(m).strip()]
-    if isinstance(existing_dict.get("reasoning"), dict) and "reasoning" not in body:
-        manifest["reasoning"] = existing_dict["reasoning"]
+        else:
+            manifest.pop("models", None)
     path.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(path, manifest)
     from .acp import acp_models_cache_path
@@ -383,6 +725,8 @@ def create_provider(body: dict[str, Any], config: Any = None) -> dict[str, Any]:
     cache = acp_models_cache_path(name, config) if kind == "acp-agent" else None
     if cache is not None and cache.is_file():
         cache.unlink()
+    if _effective_base_url(manifest) != before_url:
+        clear_models_cache(name)
     row = dict(manifest)
     row["source"] = "file"
     row["configurable"] = True
@@ -405,6 +749,7 @@ def delete_provider(name: str, config: Any = None) -> None:
     cache = acp_models_cache_path(name, config)
     if cache.is_file():
         cache.unlink()
+    clear_models_cache(name)
     relay_read_cache.invalidate("providers")
     relay_read_cache.invalidate("provider-agent-exe")
 
@@ -464,25 +809,74 @@ def probe_provider(config: Any, name: str) -> dict[str, Any]:
         }
     if kind in ("echo", "scripted"):
         return {"status": "ok", "detail": f"{kind} provider"}
-    url = os.environ.get(str(row.get("url_env") or ""), "") or str(
-        row.get("url") or ""
-    )
+    url = _effective_base_url(row)
     if not url.strip():
         return {"status": "missing-url", "detail": "no url/url_env configured"}
     key_env = str(row.get("key_env") or "").strip()
-    if key_env:
-        try:
-            from agents_workspace import resolve_secret
-
-            has_key = bool(str(resolve_secret(key_env) or "").strip())
-        except Exception:
-            has_key = bool(os.environ.get(key_env, "").strip())
-        if not has_key:
+    if key_env and _key_required(row) and not _is_key_present(row):
+        return {
+            "status": "missing-key",
+            "detail": f"{key_env} not set in env or host vault",
+        }
+    manual = (
+        [str(m).strip() for m in row.get("models") or [] if str(m).strip()]
+        if isinstance(row.get("models"), list)
+        else []
+    )
+    merged_manual = merge_models([], manual, row.get("model"))
+    if not row.get("auto_discover"):
+        # Discovery off: never require /models — report the manual count.
+        detail = (
+            f"{len(merged_manual)} manual model(s)"
+            if merged_manual
+            else (key_env or "no key required")
+        )
+        out: dict[str, Any] = {"status": "configured", "detail": detail}
+        if merged_manual:
+            out["models"] = merged_manual
+        return out
+    # auto_discover: force a refresh of this provider through GET /models —
+    # never a paid completion probe.
+    entry = refresh_provider_models(name, force=True)
+    discovered = [str(m) for m in entry.get("models") or []]
+    merged = merge_models(discovered, manual, row.get("model"))
+    error = str(entry.get("error") or "").strip()
+    if not error:
+        return {
+            "status": "configured",
+            "detail": f"{len(discovered)} model(s) discovered",
+            "models": merged,
+            "count": len(discovered),
+        }
+    code_match = re.search(r"HTTP (\d+)", error)
+    code = int(code_match.group(1)) if code_match else 0
+    if code in (401, 403):
+        return {
+            "status": "auth",
+            "detail": f"{key_env or 'API key'} rejected by the endpoint (HTTP {code})",
+            "models": merged,
+        }
+    if code in (404, 501):
+        if merged_manual:
             return {
-                "status": "missing-key",
-                "detail": f"{key_env} not set in env or host vault",
+                "status": "configured",
+                "detail": (
+                    f"endpoint has no /models (HTTP {code}) — "
+                    f"{len(merged_manual)} manual model(s)"
+                ),
+                "models": merged,
             }
-    return {"status": "configured", "detail": key_env or "no key required"}
+        return {
+            "status": "error",
+            "detail": (
+                f"endpoint does not implement /models (HTTP {code}) — "
+                "add manual models or disable auto-discover"
+            ),
+            "models": [],
+        }
+    # Network failures and 5xx: error status, last-good models still surface.
+    out = {"status": "error", "detail": error, "models": merged}
+    return out
 
 
 # ---------------------------------------------------------------------------
