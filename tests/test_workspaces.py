@@ -1100,3 +1100,136 @@ class TestPersonaTrailingSlashRegression(unittest.TestCase):
             resp.read()
         finally:
             srv.close()
+
+
+class TestW22PatchFoldersIsolation(unittest.TestCase):
+    """klanker#175/#176: PATCH folders/isolation/execution.guest_mode."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.env = patch.dict(
+            os.environ,
+            {"AGENTS_WORKSPACES_DIR": self.dir.name},
+            clear=False,
+        )
+        self.env.start()
+        self.srv = _Server(_cfg())
+
+    def tearDown(self):
+        self.srv.close()
+        self.env.stop()
+        self.dir.cleanup()
+
+    def _patch(self, ws_id, body):
+        return self.srv.request("PATCH", f"/v1/workspaces/{ws_id}", body)
+
+    def _row(self, ws_id):
+        resp = self.srv.request("GET", "/v1/workspaces")
+        data = json.loads(resp.read().decode())
+        return next(r for r in data["workspaces"] if r["id"] == ws_id)
+
+    def test_patch_folders_roundtrip(self):
+        create_workspace(ws_id="demo")
+        folder = Path(self.dir.name) / "shared-docs"
+        folder.mkdir()
+        resp = self._patch("demo", {"folders": [str(folder)]})
+        self.assertEqual(resp.status, 200, resp.read())
+        row = self._row("demo")
+        self.assertEqual(row["folders"], [str(folder.resolve())])
+        # host-local persistence: host_paths.json, not workspace.json
+        from agents_workspace import Host
+
+        host = Host.from_env()
+        self.assertEqual(host.get_folders("demo"), [str(folder.resolve())])
+        ws_json = json.loads(
+            (Path(self.dir.name) / "demo" / "workspace.json").read_text(
+                encoding="utf-8"))
+        self.assertNotIn("folders", ws_json)
+
+    def test_patch_folders_root_rejected_400(self):
+        create_workspace(ws_id="demo")
+        root = str(Path(self.dir.name).anchor) or "/"
+        resp = self._patch("demo", {"folders": [root]})
+        resp.read()
+        self.assertEqual(resp.status, 400)
+
+    def test_patch_folders_not_a_list_400(self):
+        create_workspace(ws_id="demo")
+        resp = self._patch("demo", {"folders": "C:\\x"})
+        resp.read()
+        self.assertEqual(resp.status, 400)
+
+    def test_patch_folders_empty_entry_400(self):
+        create_workspace(ws_id="demo")
+        resp = self._patch("demo", {"folders": ["   "]})
+        resp.read()
+        self.assertEqual(resp.status, 400)
+
+    def test_patch_isolation_roundtrip(self):
+        create_workspace(ws_id="demo")
+        resp = self._patch("demo", {"isolation": "container"})
+        self.assertEqual(resp.status, 200, resp.read())
+        row = self._row("demo")
+        self.assertEqual(row["isolation"], "container")
+        self.assertEqual(row["effective_isolation"], "container")
+        resp = self._patch("demo", {"isolation": ""})
+        self.assertEqual(resp.status, 200, resp.read())
+        self.assertEqual(self._row("demo")["isolation"], "")
+
+    def test_patch_isolation_invalid_400(self):
+        create_workspace(ws_id="demo")
+        resp = self._patch("demo", {"isolation": "outerspace"})
+        resp.read()
+        self.assertEqual(resp.status, 400)
+
+    def test_get_rows_expose_isolation_fields(self):
+        create_workspace(ws_id="demo")
+        row = self._row("demo")
+        self.assertIn("isolation", row)
+        self.assertIn("effective_isolation", row)
+        self.assertIn("effective_workdir_lock", row)
+        self.assertIn("folders", row)
+        self.assertEqual(row["folders"], [])
+        self.assertFalse(row["effective_workdir_lock"])
+
+    def test_shared_policy_forces_effective_workdir_lock(self):
+        create_workspace(ws_id="demo")
+        from agents_workspace import Host
+
+        Host.from_env().update_workspace(
+            "demo", sync_policy="shared", sync_hosts=["hub-1"])
+        row = self._row("demo")
+        self.assertTrue(row["effective_workdir_lock"])
+
+    def test_patch_execution_guest_mode_roundtrip(self):
+        create_workspace(ws_id="demo")
+        resp = self._patch("demo", {
+            "execution": {"owner": "", "failover": "none", "lease_sec": 45,
+                          "guest_mode": "sync_only"}})
+        self.assertEqual(resp.status, 200, resp.read())
+        from agents_workspace import Host
+
+        ws = Host.from_env().workspace("demo")
+        self.assertEqual(ws.execution.get("guest_mode"), "sync_only")
+
+    def test_patch_execution_guest_mode_invalid_400(self):
+        create_workspace(ws_id="demo")
+        resp = self._patch("demo", {
+            "execution": {"owner": "", "failover": "none", "lease_sec": 45,
+                          "guest_mode": "yolo"}})
+        resp.read()
+        self.assertEqual(resp.status, 400)
+
+    def test_patch_local_strict_with_strict_approval_together(self):
+        create_workspace(ws_id="demo")
+        resp = self._patch("demo", {
+            "execution": {"owner": "", "failover": "none", "lease_sec": 45,
+                          "guest_mode": "local_strict"},
+            "approval_mode": "strict"})
+        self.assertEqual(resp.status, 200, resp.read())
+        from agents_workspace import Host, read_workspace_config
+
+        ws = Host.from_env().workspace("demo")
+        self.assertEqual(ws.execution.get("guest_mode"), "local_strict")
+        cfg = read_workspace_config(ws)
+        self.assertEqual((cfg.get("approval") or {}).get("mode"), "strict")
