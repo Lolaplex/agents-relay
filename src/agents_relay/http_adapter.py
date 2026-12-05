@@ -4084,7 +4084,20 @@ class TurnHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self.send_error(500, f"host info unavailable: {exc}")
                 return
-            self._write_json({"ok": True, "host_id": hid, "host_label": hlbl}, 200)
+            docker_ok = False
+            shared_iso = "local"
+            try:
+                from agents_workspace import runtime as _ws_runtime
+
+                docker_ok = bool(_ws_runtime.docker_ready())
+                shared_iso = str(_ws_runtime.default_shared_isolation())
+            except Exception:
+                pass
+            self._write_json({
+                "ok": True, "host_id": hid, "host_label": hlbl,
+                "docker_ready": docker_ok,
+                "default_shared_isolation": shared_iso,
+            }, 200)
             return
         probe_parts = path.split("/")
         if (len(probe_parts) == 5 and probe_parts[1] == "v1"

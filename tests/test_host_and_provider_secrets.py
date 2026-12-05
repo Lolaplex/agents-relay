@@ -175,3 +175,57 @@ class TestHostLabelAndProviderSecrets(unittest.TestCase):
         row2 = next(r for r in ls2["providers"] if r["name"] == "custom.local")
         self.assertTrue(row2["key_configured"])
         self.assertNotIn("custom-tok-123", json.dumps(ls2))
+
+
+class TestHostDockerReady(unittest.TestCase):
+    def setUp(self) -> None:
+        self.td = tempfile.TemporaryDirectory()
+        self.host_dir = Path(self.td.name)
+        Host(self.host_dir).create("default", "default")
+        self.env = patch.dict(os.environ, {"AGENTS_HOST_DIR": str(self.host_dir)})
+        self.env.start()
+        self.srv = _Srv(_cfg())
+
+    def tearDown(self) -> None:
+        self.srv.close()
+        self.env.stop()
+        self.td.cleanup()
+
+    def test_host_payload_has_docker_ready_and_isolation(self) -> None:
+        admin = {"Authorization": "Bearer expected"}
+        st, res = self.srv.req("GET", "/v1/host", headers=admin)
+        self.assertEqual(st, 200)
+        self.assertIn("docker_ready", res)
+        self.assertIsInstance(res["docker_ready"], bool)
+        self.assertIn("default_shared_isolation", res)
+        self.assertIn(res["default_shared_isolation"], ("local", "container"))
+
+    def test_host_docker_ready_true(self) -> None:
+        admin = {"Authorization": "Bearer expected"}
+        with patch("agents_workspace.runtime.docker_ready", return_value=True):
+            st, res = self.srv.req("GET", "/v1/host", headers=admin)
+        self.assertEqual(st, 200)
+        self.assertTrue(res["docker_ready"])
+
+    def test_host_docker_ready_false(self) -> None:
+        admin = {"Authorization": "Bearer expected"}
+        with patch("agents_workspace.runtime.docker_ready", return_value=False):
+            st, res = self.srv.req("GET", "/v1/host", headers=admin)
+        self.assertEqual(st, 200)
+        self.assertFalse(res["docker_ready"])
+
+    def test_host_default_shared_isolation_container(self) -> None:
+        admin = {"Authorization": "Bearer expected"}
+        with patch("agents_workspace.runtime.default_shared_isolation",
+                   return_value="container"):
+            st, res = self.srv.req("GET", "/v1/host", headers=admin)
+        self.assertEqual(st, 200)
+        self.assertEqual(res["default_shared_isolation"], "container")
+
+    def test_host_safe_fallback_when_probe_raises(self) -> None:
+        admin = {"Authorization": "Bearer expected"}
+        with patch("agents_workspace.runtime.docker_ready", side_effect=RuntimeError("boom")):
+            st, res = self.srv.req("GET", "/v1/host", headers=admin)
+        self.assertEqual(st, 200)
+        self.assertFalse(res["docker_ready"])
+        self.assertEqual(res["default_shared_isolation"], "local")
