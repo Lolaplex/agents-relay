@@ -110,5 +110,44 @@ class TestDiscordThreadParentAllowlist(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 send_text(target, "hello", cfg)
 
+
+class TestDiscordInviteUrl(unittest.TestCase):
+    @staticmethod
+    def _token_for(app_id: str) -> str:
+        import base64
+
+        head = base64.urlsafe_b64encode(app_id.encode()).rstrip(b"=").decode()
+        return f"{head}.abc.def"
+
+    def test_client_id_decoded_from_bot_token(self):
+        from agents_relay.chat_dispatch import discord_client_id
+
+        cfg = _cfg()
+        object.__setattr__(cfg, "discord_bot_token", self._token_for("123456789012345678"))
+        self.assertEqual(discord_client_id(cfg), "123456789012345678")
+
+    def test_invite_url_uses_default_permissions_and_scopes(self):
+        from agents_relay.chat_dispatch import (
+            DISCORD_INVITE_PERMISSIONS, discord_invite_url)
+
+        cfg = _cfg()
+        object.__setattr__(cfg, "discord_bot_token", self._token_for("123456789012345678"))
+        url = discord_invite_url(cfg)
+        self.assertTrue(url.startswith("https://discord.com/oauth2/authorize?"))
+        self.assertIn("client_id=123456789012345678", url)
+        self.assertIn(f"permissions={DISCORD_INVITE_PERMISSIONS}", url)
+        self.assertIn("scope=bot+applications.commands", url)
+
+    def test_invite_url_overrides_and_missing_id(self):
+        from agents_relay.chat_dispatch import discord_invite_url
+
+        cfg = _cfg()
+        url = discord_invite_url(cfg, client_id="999", permissions=2048)
+        self.assertIn("client_id=999", url)
+        self.assertIn("permissions=2048", url)
+        object.__setattr__(cfg, "discord_bot_token", "")
+        with self.assertRaises(ValueError):
+            discord_invite_url(cfg)
+
 if __name__ == "__main__":
     unittest.main()

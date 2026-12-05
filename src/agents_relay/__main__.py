@@ -19,7 +19,13 @@ from .approvals import (
     run_http_approve,
     run_local_approve,
 )
-from .chat_dispatch import parse_target, react, send_text
+from .chat_dispatch import (
+    DISCORD_INVITE_PERMISSIONS,
+    discord_invite_url,
+    parse_target,
+    react,
+    send_text,
+)
 from .client import GatewayClient
 from .config import RelayConfig
 from .discord_adapter import inbound_payload as discord_inbound_payload
@@ -219,6 +225,25 @@ def _cmd_chat_react(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _cmd_chat_invite_url(args: argparse.Namespace) -> int:
+    config = RelayConfig.from_env()
+    try:
+        url = discord_invite_url(
+            config,
+            client_id=str(getattr(args, "client_id", "") or ""),
+            permissions=int(getattr(args, "permissions", 0) or DISCORD_INVITE_PERMISSIONS),
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({
+        "ok": True,
+        "url": url,
+        "permissions": int(getattr(args, "permissions", 0) or DISCORD_INVITE_PERMISSIONS),
+    }, ensure_ascii=False))
+    return 0
+
+
 def _cmd_approve(args: argparse.Namespace) -> int:
     config = RelayConfig.from_env()
     decide_id = str(getattr(args, "decide", "") or "").strip()
@@ -326,8 +351,8 @@ def _help_json() -> dict:
             "serve": {"description": "Start HTTP /v1/turn, /v1/stream, /v1/inject, /v1/alert, /v1/webhook/*, /v1/a2a/* plus optional Telegram polling and Discord gateway"},
             "chat": {
                 "description": "Unified outbound chat surface over canonical ChatTarget keys",
-                "subcommands": ["send", "react"],
-                "flags": ["--target", "--text", "--message-id", "--emoji"],
+                "subcommands": ["send", "react", "invite-url"],
+                "flags": ["--target", "--text", "--message-id", "--emoji", "--client-id", "--permissions"],
             },
             "send": {
                 "description": "Send one Telegram message to an allowlisted chat id",
@@ -405,6 +430,9 @@ def build_parser() -> argparse.ArgumentParser:
     chat_react_p.add_argument("--target", required=True, help="platform:space:channel[:thread]")
     chat_react_p.add_argument("--message-id", required=True, help="Platform message id")
     chat_react_p.add_argument("--emoji", required=True, help="Unicode emoji or :shortcode:")
+    chat_invite_p = chat_sub.add_parser("invite-url", help="Print the Discord OAuth2 bot invite URL")
+    chat_invite_p.add_argument("--client-id", default="", help="Override app client id (default: decoded from DISCORD_BOT_TOKEN)")
+    chat_invite_p.add_argument("--permissions", type=int, default=0, help="Override permission integer")
     approve_p = sub.add_parser("approve", help="Block until an approval file is decided")
     approve_p.add_argument("--user", dest="user", default="", help="Target chat id")
     approve_p.add_argument("--chat-id", dest="chat_id", default="", help="Alias for --user")
@@ -586,6 +614,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_chat_send(args)
         if args.chat_cmd == "react":
             return _cmd_chat_react(args)
+        if args.chat_cmd == "invite-url":
+            return _cmd_chat_invite_url(args)
         return 2
     if args.command == "approve":
         return _cmd_approve(args)
