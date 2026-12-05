@@ -411,24 +411,35 @@ class ChannelHub:
                         not str(payload.get("id") or "").strip():
                     malformed += 1
                     continue
-                # ws_member devices are workspace guests — mirroring
-                # approval asks/decisions is host/client operator
-                # surface. A guest injecting approval-req frames could
-                # phish operators with fake asks (agents-relay#46).
+                # ws_member devices are workspace guests: they may NEVER
+                # inject approval-res decisions, and may only mirror an
+                # approval-req for a workspace in their allowlist under
+                # their own device_id (never cross-ws or spoofed-device
+                # phishing — agents-relay#46).
                 try:
                     from .devices import load_devices
 
-                    sender_role = str(
-                        (load_devices().get(device_id) or {})
-                        .get("role") or "")
+                    dev_meta = load_devices().get(device_id) or {}
+                    sender_role = str(dev_meta.get("role") or "")
                 except Exception:  # noqa: BLE001 - registry read fails closed
+                    dev_meta = {}
                     sender_role = ""
                 if sender_role == "ws_member":
-                    log.warning(
-                        "ws_member %s attempted %s frame injection — dropped",
-                        device_id, kind)
-                    malformed += 1
-                    continue
+                    ws_id = str(payload.get("ws") or "").strip()
+                    allowlist = set(dev_meta.get("allowlist") or ())
+                    claimed_dev = str(payload.get("device") or "").strip()
+                    out_of_scope = (
+                        kind != "approval-req"
+                        or not ws_id
+                        or ws_id not in allowlist
+                        or (claimed_dev and claimed_dev != device_id)
+                    )
+                    if out_of_scope:
+                        log.warning(
+                            "ws_member %s attempted out-of-scope %s frame — dropped",
+                            device_id, kind)
+                        malformed += 1
+                        continue
                 if kind == "approval-res":
                     # Forgery guard (agents-relay#44): only a client
                     # device the approval's workspace actually allows may
