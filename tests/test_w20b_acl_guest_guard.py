@@ -420,11 +420,11 @@ class TestRpcHttpWorkspaceAcl(_Base):
 
 
 class TestChannelApprovalFrames(_Base):
-    """Fix 6: ws_member approval-req/res frames dropped on the hub."""
+    """Fix 6: ws_member approval-res + out-of-scope/spoofed approval-req dropped."""
 
-    def _frame(self, kind="approval-req"):
+    def _frame(self, kind="approval-req", ws="w1", device="dev-x"):
         return {"kind": kind, "payload": {
-            "id": "aptest123", "ws": "w1", "device": "dev-x",
+            "id": "aptest123", "ws": ws, "device": device,
             "status": "approved" if kind == "approval-res" else ""}}
 
     def test_ws_member_approval_frames_dropped(self):
@@ -435,10 +435,21 @@ class TestChannelApprovalFrames(_Base):
         hub = channel.hub()
         hub.set_approval_handler(
             lambda did, kind, payload: seen.append((did, kind)))
-        for kind in ("approval-req", "approval-res"):
-            out = hub.handle_upstream(member["device_id"], [self._frame(kind)])
-            self.assertEqual(out["malformed"], 1, kind)
+        # approval-res always dropped; spoofed device or foreign ws approval-req dropped
+        for frame in (
+            self._frame("approval-res", ws="w1", device=member["device_id"]),
+            self._frame("approval-req", ws="w1", device="dev-other"),
+            self._frame("approval-req", ws="w2", device=member["device_id"]),
+        ):
+            out = hub.handle_upstream(member["device_id"], [frame])
+            self.assertEqual(out["malformed"], 1, frame)
         self.assertEqual(seen, [])
+        # in-scope own-device approval-req for allowlisted ws is permitted
+        ok_out = hub.handle_upstream(
+            member["device_id"],
+            [self._frame("approval-req", ws="w1", device=member["device_id"])])
+        self.assertEqual(ok_out["malformed"], 0)
+        self.assertEqual(len(seen), 1)
 
     def test_host_device_approval_req_still_routes(self):
         host_dev = devices.mint_device(
