@@ -318,13 +318,17 @@ def _is_acp_agent_provider(provider: str) -> bool:
 
 
 def _is_runner_loop_cmd(argv: list[str]) -> bool:
-    """True for the harness loop entrypoint, not acp-run/custom wrappers."""
+    """True for the harness loop entrypoint, not acp-run/custom wrappers.
+
+    ``klanker.turn`` qualifies: it forwards argv verbatim to ``runner.loop``
+    after injecting its prompt/approval shims.
+    """
     items = [str(part) for part in argv]
     for idx, item in enumerate(items[:-1]):
-        if item == "-m" and items[idx + 1] == "runner.loop":
+        if item == "-m" and items[idx + 1] in {"runner.loop", "klanker.turn"}:
             return True
     return any(
-        item.replace("\\", "/").endswith("runner/loop.py")
+        item.replace("\\", "/").endswith(("runner/loop.py", "klanker/turn.py"))
         for item in items
     )
 
