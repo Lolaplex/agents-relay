@@ -148,6 +148,26 @@ class TestConversationAndJobs(unittest.TestCase):
         self.assertEqual(extra["AGENTS_CHAT_TARGET"], "discord:777:123:456")
         self.assertEqual(extra["AGENTS_CONVERSATION"], "discord:777:123:456")
 
+    def test_klanker_turn_shim_carries_room_contract(self):
+        # klanker serve rewrites LOOP_CMD to `-m klanker.turn`, an argv shim
+        # over runner.loop — it must still receive the room contract flags.
+        params = TurnParams(
+            channel="discord",
+            user="42",
+            message="hello",
+            conversation="discord:777:123:456",
+            chat_target="discord:777:123:456",
+            actor={"kind": "user", "provider": "discord", "subject": "42", "username": "alice"},
+            platform_message_id="555",
+            room_mode=True,
+        )
+        cfg = _cfg(loop_cmd=("python", "-m", "klanker.turn"))
+        argv = build_loop_argv(params, cfg)
+        self.assertIn("--conversation", argv)
+        self.assertIn("--actor-json", argv)
+        self.assertIn("--platform-message-id", argv)
+        self.assertIn("--room-mode", argv)
+
 
 class TestAdapterRoomMapping(unittest.TestCase):
     def test_discord_room_message_passes_actor_conversation_and_message_id(self):
