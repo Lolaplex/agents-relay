@@ -330,7 +330,11 @@ def refresh_provider_models(name: str, force: bool = False) -> dict[str, Any]:
     """Synchronously refresh one provider's discovery cache; returns the entry.
 
     Honors the staleness/backoff gates unless ``force`` — callers in request
-    paths must pass force or schedule this on a background thread instead."""
+    paths must pass force or schedule this on a background thread instead.
+    Deliberately does NOT invalidate the providers read cache: passive
+    background discovery must not break hot-read coalescing — explicit
+    triggers (probe endpoint, ``?refresh=1``, secret-post completion)
+    invalidate at their own layer."""
     row = _find(name)
     if row is None:
         return {}
@@ -348,7 +352,6 @@ def refresh_provider_models(name: str, force: bool = False) -> dict[str, Any]:
         _write_models_cache(name, base_url, error=_safe_models_error(exc))
     else:
         _write_models_cache(name, base_url, models=models)
-    relay_read_cache.invalidate("providers")
     return read_models_cache(name, base_url)
 
 

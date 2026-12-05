@@ -4095,7 +4095,10 @@ class TurnHandler(BaseHTTPRequestHandler):
                     else:
                         # Plain GET stays network-free: stale/missing caches
                         # refresh on background threads, rows serve immediately.
-                        schedule_discovery(on_done=_discovery_done)
+                        # Passive completion deliberately neither invalidates
+                        # the read cache (hot-read coalescing) nor emits —
+                        # fresh rows surface at natural TTL expiry.
+                        schedule_discovery()
                 include_hidden = str(query_params.get("include_hidden") or "").strip().lower() in ("1", "true", "yes")
                 key = cache_key(
                     "providers",
