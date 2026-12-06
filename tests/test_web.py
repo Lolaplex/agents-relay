@@ -233,7 +233,7 @@ class TestChatStream(unittest.TestCase):
         self.assertEqual(resp.status, 401)
 
     def test_stream_emits_status_delta_trailer(self):
-        def fake_stream(params, config, *, cancel=None, on_pid=None):
+        def fake_stream(params, config, *, cancel=None, on_pid=None, run_id=None):
             self.assertEqual(params.channel, "web")
             self.assertEqual(params.user, "web")
             yield StreamEvent(type="status", text="[*] Running shell")
@@ -270,7 +270,7 @@ class TestChatStream(unittest.TestCase):
             login = srv.request("POST", "/v1/auth/login", {"token": "tok"})
             value = (login.getheader("Set-Cookie") or "").split(f"{COOKIE_NAME}=", 1)[1].split(";", 1)[0]
 
-            def fake_stream(params, config, *, cancel=None, on_pid=None):
+            def fake_stream(params, config, *, cancel=None, on_pid=None, run_id=None):
                 yield StreamEvent(type="trailer", session="s", returncode=0)
 
             with patch("agents_relay.web.iter_loop_stream_live", fake_stream):
@@ -295,7 +295,7 @@ class TestChatStream(unittest.TestCase):
         self.assertEqual(resp.status, 200)
 
     def test_stop_cancels_running_stream(self):
-        def fake_stream(params, config, *, cancel=None, on_pid=None):
+        def fake_stream(params, config, *, cancel=None, on_pid=None, run_id=None):
             for _ in range(200):
                 if cancel is not None and cancel.is_set():
                     yield StreamEvent(type="error", text="stopped")
@@ -339,7 +339,7 @@ class TestChatStream(unittest.TestCase):
     def test_attach_replays_buffer_then_live(self):
         gate = threading.Event()
 
-        def fake_stream(params, config, *, cancel=None, on_pid=None):
+        def fake_stream(params, config, *, cancel=None, on_pid=None, run_id=None):
             yield StreamEvent(type="delta", text="part1 ")
             gate.wait(timeout=5)
             yield StreamEvent(type="delta", text="part2")
@@ -395,7 +395,7 @@ class TestChatStream(unittest.TestCase):
     def test_attach_finds_run_by_session(self):
         gate = threading.Event()
 
-        def fake_stream(params, config, *, cancel=None, on_pid=None):
+        def fake_stream(params, config, *, cancel=None, on_pid=None, run_id=None):
             gate.wait(timeout=5)
             yield StreamEvent(type="trailer", session="ses_find", user_id="u", alias="", returncode=0)
 
@@ -602,7 +602,7 @@ class TestTcpDropAndAuthStatus(unittest.TestCase):
             captured["cancel"] = entry["cancel"]
             return entry
 
-        def fake_stream(params, config, cancel=None):
+        def fake_stream(params, config, cancel=None, run_id=None):
             yield StreamEvent(type="delta", text="hi")
 
         class FakeWFile:

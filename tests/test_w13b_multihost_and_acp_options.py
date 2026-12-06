@@ -500,7 +500,7 @@ def test_turn_and_chat_stream_accept_forward_and_validate_acp_options(tmp_path: 
 
         seen: dict = {}
 
-        def fake_stream(params, config, *, cancel=None, on_pid=None):
+        def fake_stream(params, config, *, cancel=None, on_pid=None, run_id=None):
             seen.update(
                 acp_mode=params.acp_mode,
                 thought_level=params.thought_level,

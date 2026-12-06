@@ -115,6 +115,62 @@ def _find_run(run: str = "", session: str = "", workspace: str = "", persona: st
     return "", None
 
 
+def _approval_stream_target(
+    record: dict[str, Any],
+) -> tuple[str, dict[str, Any] | None, str, dict[str, Any]]:
+    req = record.get("request")
+    if not isinstance(req, dict):
+        req = {}
+    run_id = str(record.get("run_id") or "").strip()
+    eff_session = str(record.get("session") or req.get("session") or "").strip()
+    workspace = str(record.get("workspace") or req.get("workspace") or "").strip()
+    if run_id:
+        rid, entry = _find_run(run=run_id)
+    elif eff_session:
+        rid, entry = _find_run(session=eff_session, workspace=workspace)
+    else:
+        rid, entry = "", None
+    if entry is None:
+        return "", None, eff_session, req
+    meta = entry.setdefault("meta", {})
+    if eff_session and not str(meta.get("session") or "").strip():
+        meta["session"] = eff_session
+    return rid, entry, eff_session, req
+
+
+def notify_approval_wait(record: dict[str, Any]) -> bool:
+    """Publish an approval wait frame onto the matching live turn stream."""
+    rid, entry, eff_session, req = _approval_stream_target(record)
+    if entry is None:
+        return False
+    ident = str(record.get("id") or req.get("id") or "")
+    _publish(entry, {
+        "type": "approval_wait",
+        "run": rid,
+        "session": eff_session,
+        "approval_id": ident,
+        "tool": str(req.get("tool") or ""),
+        "summary": str(req.get("summary") or ""),
+    })
+    return True
+
+
+def notify_approval_resolved(record: dict[str, Any]) -> bool:
+    """Publish an approval resolution frame onto the matching live turn stream."""
+    rid, entry, eff_session, req = _approval_stream_target(record)
+    if entry is None:
+        return False
+    ident = str(record.get("id") or req.get("id") or "")
+    _publish(entry, {
+        "type": "approval_resolved",
+        "run": rid,
+        "session": eff_session,
+        "approval_id": ident,
+        "status": str(record.get("status") or ""),
+    })
+    return True
+
+
 def _write_steer_pipe(entry: dict[str, Any], text: str) -> None:
     """Best-effort stdin steer for runtimes that expose a writable pipe.
 
@@ -832,6 +888,13 @@ def _event_payload(entry: dict[str, Any], event: Any) -> dict[str, Any] | None:
             "est_cost_usd": d.get("est_cost_usd"),
             "model": str(d.get("model") or ""),
         }
+    if event.type in ("approval_wait", "approval_resolved"):
+        d = getattr(event, "data", None) or {}
+        payload = dict(d) if isinstance(d, dict) else {}
+        payload["type"] = event.type
+        if event.text and "text" not in payload:
+            payload["text"] = event.text
+        return payload
     if event.type == "delta":
         return {"type": "delta", "text": event.text}
     if event.type == "error":
@@ -875,7 +938,7 @@ def _drive_run(run: str, entry: dict[str, Any], params: Any, config: Any) -> Non
         _publish(entry, {"type": "start", "run": run})
         for note in entry.pop("pending_notes", []) or []:
             _publish(entry, note)
-        for event in iter_loop_stream_live(params, config, cancel=entry["cancel"]):
+        for event in iter_loop_stream_live(params, config, cancel=entry["cancel"], run_id=run):
             payload = _event_payload(entry, event)
             if payload is not None:
                 if payload.get("type") == "delta":

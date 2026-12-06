@@ -439,7 +439,7 @@ class TestWebSessionSteer(_W6Base):
         gate = threading.Event()
         result: dict = {}
 
-        def fake_stream(params, config, *, cancel=None, on_pid=None):
+        def fake_stream(params, config, *, cancel=None, on_pid=None, run_id=None):
             gate.wait(timeout=5)
             yield StreamEvent(
                 type="trailer", session=session, user_id="u",
