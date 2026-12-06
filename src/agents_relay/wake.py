@@ -336,13 +336,14 @@ def replay_all(
     run_turn: Callable[..., Any],
     timeout_sec: int = 900,
     on_change: Callable[[str, dict[str, Any]], None] | None = None,
+    env: dict[str, str] | None = None,
 ) -> dict[str, int]:
-    """Boot-time replay across every workspace; ``{ws_id: wakes}``."""
-    from .workspaces import list_workspaces
-
+    """Boot-time replay across every existing workspace; ``{ws_id: wakes}``."""
     out: dict[str, int] = {}
     try:
-        workspaces = list_workspaces()
+        from agents_workspace import Host
+
+        workspaces = Host.from_env(env).list_workspaces(env=env)
     except Exception:
         log.exception("handoff replay: workspace list failed")
         return out
