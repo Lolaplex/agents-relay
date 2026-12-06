@@ -463,7 +463,10 @@ class TestAcpSetupHttpGate(unittest.TestCase):
         self.assertEqual(status, 404)
 
     def test_npm_missing_install_400_over_http(self):
-        with patch.object(acp_setup.shutil, "which", lambda t: None):
+        with (
+            patch.object(acp_setup.shutil, "which", lambda t: None),
+            patch.object(acp_setup, "_node_bootstrap_arch", lambda: None),
+        ):
             status, data = self.srv.request("POST", "/v1/providers/agents/claude/install", {})
             self.assertEqual(status, 400)
             self.assertIn("npm", json.dumps(data))
