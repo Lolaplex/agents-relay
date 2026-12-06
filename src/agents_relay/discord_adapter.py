@@ -1222,12 +1222,14 @@ def dispatch_message(
         )
         return
     if ambient:
-        # Ambient chatter: recorded for room context even when no turn runs;
-        # only spawn a quiet turn while no job is active for the conversation.
-        if any(not j.done.is_set() for j in reg.list_chat(pref_key)):
-            _record_ambient_message(message, actor, conversation, pref_key)
-            return
+        # Ambient chatter is always recorded for room context. require_mention
+        # keeps the bot silent unless addressed; otherwise spawn one quiet
+        # turn at a time per conversation.
         _record_ambient_message(message, actor, conversation, pref_key)
+        if config.discord_require_mention:
+            return
+        if any(not j.done.is_set() for j in reg.list_chat(pref_key)):
+            return
         preview = content or "(attachment)"
         work_message = dict(message)
         work_message["content"] = content
