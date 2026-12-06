@@ -142,6 +142,7 @@ class RelayConfig:
     discord_require_mention: bool = False
     discord_approver: str = ""
     discord_ambient: bool = False
+    vapid_subject: str = ""
 
     @classmethod
     def from_env(cls) -> "RelayConfig":
@@ -196,6 +197,7 @@ class RelayConfig:
             discord_require_mention=_flag(os.environ.get("DISCORD_REQUIRE_MENTION", "")),
             discord_approver=_clean(os.environ.get("DISCORD_APPROVER", "")),
             discord_ambient=_flag(os.environ.get("DISCORD_AMBIENT", "")),
+            vapid_subject=_clean(os.environ.get("RELAY_VAPID_SUBJECT", "")) or "mailto:notifications@klanker.local",
         )
 
 

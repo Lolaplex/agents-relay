@@ -462,7 +462,10 @@ class TestStrictRoomAuthorization(unittest.TestCase):
                 while time.time() < deadline and not discord_sent:
                     time.sleep(0.01)
                 self.assertTrue(discord_sent)
-                self.assertFalse(tg_send.called)
+                # Unified notification fan-out still reaches the other enabled
+                # chat platform; only the interactive prompt's origin platform
+                # is suppressed as a duplicate.
+                self.assertTrue(tg_send.called)
                 rec = read_approval(cfg, "ap-bound")
                 self.assertEqual(rec["chat_target"], target)
                 self.assertEqual(rec["conversation"], target)

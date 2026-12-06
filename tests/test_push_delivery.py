@@ -132,7 +132,7 @@ def test_vapid_authorization_claims_and_es256_signature():
     assert header == {"typ": "JWT", "alg": "ES256"}
     assert claims["aud"] == "https://push.example.net"
     assert 0 < claims["exp"] - now <= 12 * 60 * 60
-    assert claims["sub"] == "mailto:relay@localhost"
+    assert claims["sub"] == "mailto:notifications@klanker.local"
 
     signature = _b64url_decode(signature_b64)
     assert len(signature) == 64

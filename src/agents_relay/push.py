@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import secrets
 import struct
 import time
@@ -206,6 +207,20 @@ def _write_subscriptions(rows: list[dict[str, Any]], root: Path | None = None) -
     write_json_atomic(target, rows, mode=0o600)
 
 
+def remove_subscription(config, endpoint: str, ws_ref: str = "") -> bool:
+    """Remove one stored push endpoint. Returns True when a row was removed."""
+    del ws_ref  # endpoints are globally unique; ws_ref is accepted for API symmetry
+    wanted = str(endpoint or "").strip()
+    if not wanted:
+        return False
+    rows = load_subscriptions(config=config)
+    kept = [row for row in rows if str(row.get("endpoint") or "") != wanted]
+    if len(kept) == len(rows):
+        return False
+    _write_subscriptions(kept)
+    return True
+
+
 def handle_push_subscribe(handler, config, body: dict, query: dict[str, Any]) -> None:
     """``POST /v1/push/subscribe`` — upsert a browser push subscription."""
     sub = body.get("subscription")
@@ -368,7 +383,15 @@ def _endpoint_origin(endpoint: str) -> str:
     return f"{scheme}://{host}"
 
 
-def _vapid_authorization(endpoint: str, pair: dict[str, str], now: int | None = None) -> str:
+def vapid_subject(config=None) -> str:
+    """Configured VAPID contact subject with the klanker-local fallback."""
+    raw = str(getattr(config, "vapid_subject", "") or "").strip()
+    if raw:
+        return raw
+    return str(os.environ.get("RELAY_VAPID_SUBJECT", "") or "").strip() or "mailto:notifications@klanker.local"
+
+
+def _vapid_authorization(endpoint: str, pair: dict[str, str], now: int | None = None, subject: str = "") -> str:
     """Build the RFC 8292 ``Authorization: vapid t=<JWT>, k=<pub>`` value."""
     hashes, _serialization, ec, decode_dss_signature, _AESGCM, _HKDF = _crypto_primitives()
     now = int(time.time()) if now is None else int(now)
@@ -376,7 +399,7 @@ def _vapid_authorization(endpoint: str, pair: dict[str, str], now: int | None = 
     claims = {
         "aud": _endpoint_origin(endpoint),
         "exp": now + 12 * 60 * 60,
-        "sub": "mailto:relay@localhost",
+        "sub": subject or vapid_subject(),
     }
     header_b64 = _b64url(json.dumps(header, separators=(",", ":")).encode("utf-8"))
     claims_b64 = _b64url(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
@@ -389,7 +412,7 @@ def _vapid_authorization(endpoint: str, pair: dict[str, str], now: int | None = 
     return f"vapid t={token}, k={pair['public']}"
 
 
-def _send_native(subscription: dict[str, Any], data: str, pair: dict[str, str]) -> int:
+def _send_native(subscription: dict[str, Any], data: str, pair: dict[str, str], ttl: int = 86400, subject: str = "") -> int:
     keys = subscription.get("keys") or {}
     body = _encrypt_aes128gcm(
         data.encode("utf-8"),
@@ -401,10 +424,10 @@ def _send_native(subscription: dict[str, Any], data: str, pair: dict[str, str]) 
         endpoint,
         data=body,
         headers={
-            "Authorization": _vapid_authorization(endpoint, pair),
+            "Authorization": _vapid_authorization(endpoint, pair, subject=subject),
             "Content-Encoding": "aes128gcm",
             "Content-Type": "application/octet-stream",
-            "TTL": "0",
+            "TTL": str(max(60, int(ttl))),
         },
         method="POST",
     )
@@ -448,7 +471,7 @@ def _exception_status(exc: Exception) -> int:
         return 0
 
 
-def send_push_all(config, payload: dict[str, Any], ws_ref: str = "") -> int:
+def send_push_all(config, payload: dict[str, Any], ws_ref: str = "", ttl: int = 86400) -> int:
     """Push ``payload`` to every stored subscription. Returns delivered count."""
     webpush = _import_pywebpush()
     backend = "pywebpush" if webpush is not None else (
@@ -462,6 +485,8 @@ def send_push_all(config, payload: dict[str, Any], ws_ref: str = "") -> int:
 
         resolve_workspace_id(ws_ref)
     pair = vapid_keypair(config)
+    subject = vapid_subject(config)
+    ttl = max(60, int(ttl or 86400))
     all_rows = load_subscriptions(config=config, ws_ref=ws_ref)
     targets = [
         sub
@@ -481,11 +506,12 @@ def send_push_all(config, payload: dict[str, Any], ws_ref: str = "") -> int:
                     },
                     data=data,
                     vapid_private_key=_pywebpush_private_key(pair["private"]),
-                    vapid_claims={"sub": "mailto:relay@localhost"},
+                    vapid_claims={"sub": subject},
+                    ttl=ttl,
                 )
                 sent += 1
                 continue
-            status = _send_native(sub, data, pair)
+            status = _send_native(sub, data, pair, ttl=ttl, subject=subject)
             if status in (404, 410):
                 dead.append(str(sub.get("endpoint")))
             elif 200 <= status < 300:
