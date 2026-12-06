@@ -258,6 +258,34 @@ def _body_ws(body: dict) -> str:
     return str((body or {}).get("workspace") or "").strip()
 
 
+def _telegram_delivery_summary(record: dict) -> tuple[bool, list[int], list[str]]:
+    """Backward-compatible `/v1/alert` delivery fields from one notification."""
+    delivery = (record.get("deliveries") or {}).get("telegram")
+    if not isinstance(delivery, dict):
+        return False, [], []
+    skipped = [str(item) for item in delivery.get("skipped") or []]
+    rows = [delivery]
+    rows.extend(item for item in delivery.get("additional") or [] if isinstance(item, dict))
+    delivered: list[int] = []
+    for row in rows:
+        if row.get("status") != "sent":
+            continue
+        target = str(row.get("target") or "")
+        chat_id = 0
+        try:
+            from .chat_dispatch import parse_target
+
+            chat_id = int(parse_target(target).channel_id)
+        except Exception:  # noqa: BLE001 - legacy target fallback below
+            try:
+                chat_id = int(target.rsplit(":", 1)[-1])
+            except (TypeError, ValueError):
+                chat_id = 0
+        if chat_id and chat_id not in delivered:
+            delivered.append(chat_id)
+    return bool(delivered), delivered, skipped
+
+
 # ws_member may proxy ONLY these surfaces to a channel device in the
 # same allowlisted workspace (agents-relay#44).
 _MEMBER_PROXY_PATHS = frozenset({
@@ -431,6 +459,8 @@ def _ws_member_gate(ctx: dict, method: str, path: str,
     if path.startswith("/v1/remotes"):
         return "remote proxy is denied to workspace guests"
     if path.startswith("/v1/approvals"):
+        return ""
+    if path.startswith("/v1/notifications"):
         return ""
     if path == "/v1/events":
         ws = str((query or {}).get("workspace") or "")
@@ -1525,6 +1555,193 @@ class TurnHandler(BaseHTTPRequestHandler):
                 raise
             return runner(**kwargs)
 
+    def _notification_query_scope(self, query_params: dict, workspace_route: str = "") -> tuple[str, bool]:
+        ws_ref = str(workspace_route or (query_params or {}).get("workspace") or "").strip()
+        if ws_ref and not valid_id(ws_ref):
+            self.send_error(400, f"invalid workspace id: {ws_ref!r}")
+            return "", False
+        if ws_ref and not _ws_allowed(self._auth_ctx(), ws_ref):
+            self.send_error(403, "workspace not in allowlist")
+            return "", False
+        return ws_ref, True
+
+    def _notification_allowed_workspaces(self) -> set[str] | None:
+        ctx = self._auth_ctx()
+        if ctx.get("role") == "ws_member":
+            return {str(ws) for ws in (ctx.get("allowlist") or ())}
+        return None
+
+    def _handle_notifications_get(self, query_params: dict, workspace_route: str = "") -> None:
+        ws_ref, ok = self._notification_query_scope(query_params, workspace_route)
+        if not ok:
+            return
+        try:
+            limit = int(str(query_params.get("limit") or "50"))
+        except ValueError:
+            limit = 50
+        from .notifications import list_notifications
+
+        out = list_notifications(
+            self._cfg(),
+            workspace=ws_ref if ws_ref else None,
+            allowed_workspaces=self._notification_allowed_workspaces(),
+            unread_only=str(query_params.get("unread") or "").strip().lower() in ("1", "true", "yes"),
+            notif_type=str(query_params.get("type") or "").strip(),
+            include_dismissed=str(query_params.get("include_dismissed") or "").strip().lower() in ("1", "true", "yes"),
+            limit=limit,
+        )
+        self._write_json({"ok": True, **out}, 200)
+
+    def _handle_notification_create(self, workspace_route: str = "") -> None:
+        body = self._read_json()
+        if body is None:
+            return
+        body_ws = str(body.get("workspace") or "").strip()
+        ws_ref = workspace_route or body_ws
+        if workspace_route and body_ws and body_ws != workspace_route:
+            self.send_error(400, "workspace mismatch")
+            return
+        if ws_ref and not valid_id(ws_ref):
+            self.send_error(400, f"invalid workspace id: {ws_ref!r}")
+            return
+        if not _ws_allowed(self._auth_ctx(), ws_ref):
+            self.send_error(403, "workspace not in allowlist")
+            return
+        title = str(body.get("title") or "").strip()
+        if not title:
+            self.send_error(400, "title is required")
+            return
+        raw_skip = body.get("skip_channels") or ()
+        skip_channels = {str(item) for item in raw_skip} if isinstance(raw_skip, (list, tuple, set)) else ()
+        from .notifications import emit_notification
+
+        rec = emit_notification(
+            self._cfg(),
+            type=str(body.get("type") or "system"),
+            title=title,
+            body=str(body.get("body") or ""),
+            severity=str(body.get("severity") or ""),
+            url=str(body.get("url") or ""),
+            workspace=ws_ref,
+            persona=str(body.get("persona") or ""),
+            session=str(body.get("session") or ""),
+            source=str(body.get("source") or "http"),
+            ref_id=str(body.get("ref_id") or body.get("ref") or ""),
+            dedupe_key=str(body.get("dedupe_key") or ""),
+            target=str(body.get("target") or ""),
+            deliver_spec=str(body.get("deliver_spec") or body.get("deliver") or body.get("deliver_to") or ""),
+            skip_channels=skip_channels,
+            emit_external=bool(body.get("emit_external", True)),
+        )
+        self._write_json({"ok": True, "notification": rec, "id": rec.get("id")}, 201)
+
+    def _notification_for_caller(self, notif_id: str, workspace_route: str = "") -> dict | None:
+        from .notifications import get_notification
+
+        rec = get_notification(notif_id, self._cfg())
+        if rec is None:
+            self.send_error(404, "unknown notification")
+            return None
+        rec_ws = str(rec.get("workspace") or "")
+        if workspace_route and rec_ws != workspace_route:
+            self.send_error(404, "unknown notification")
+            return None
+        if not _ws_allowed(self._auth_ctx(), rec_ws):
+            self.send_error(403, "workspace not in allowlist")
+            return None
+        return rec
+
+    def _handle_notification_get_one(self, notif_id: str, workspace_route: str = "") -> None:
+        rec = self._notification_for_caller(notif_id, workspace_route)
+        if rec is not None:
+            self._write_json({"ok": True, "notification": rec}, 200)
+
+    def _handle_notification_read(self, notif_id: str, workspace_route: str = "") -> None:
+        rec = self._notification_for_caller(notif_id, workspace_route)
+        if rec is None:
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        read_value = body.get("read", True)
+        if not isinstance(read_value, bool):
+            self.send_error(400, "read must be true or false")
+            return
+        from .notifications import mark_read
+
+        updated = mark_read(notif_id, self._cfg(), read=read_value)
+        self._write_json({"ok": True, "notification": updated}, 200)
+
+    def _handle_notification_dismiss(self, notif_id: str, workspace_route: str = "") -> None:
+        rec = self._notification_for_caller(notif_id, workspace_route)
+        if rec is None:
+            return
+        from .notifications import dismiss_notification
+
+        updated = dismiss_notification(notif_id, self._cfg())
+        self._write_json({"ok": True, "notification": updated}, 200)
+
+    def _handle_notifications_read_all(self, query_params: dict, workspace_route: str = "") -> None:
+        ws_ref, ok = self._notification_query_scope(query_params, workspace_route)
+        if not ok:
+            return
+        from .notifications import mark_all_read
+
+        count = mark_all_read(
+            self._cfg(),
+            workspace=ws_ref if ws_ref else None,
+            allowed_workspaces=self._notification_allowed_workspaces(),
+        )
+        self._write_json({"ok": True, "count": count, "marked": count}, 200)
+
+    def _handle_notification_prefs_get(self) -> None:
+        ctx = self._auth_ctx()
+        if ctx.get("kind") == "device" and ctx.get("role") != "client":
+            self.send_error(403, "notification prefs are operator-only")
+            return
+        from .notifications import get_prefs
+
+        self._write_json({"ok": True, "prefs": get_prefs(self._cfg())}, 200)
+
+    def _handle_notification_prefs_put(self) -> None:
+        ctx = self._auth_ctx()
+        if ctx.get("kind") == "device" and ctx.get("role") != "client":
+            self.send_error(403, "notification prefs are operator-only")
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        raw = body.get("prefs") if isinstance(body.get("prefs"), dict) else body
+        from .notifications import save_prefs
+
+        try:
+            prefs = save_prefs(raw, self._cfg())
+        except ValueError as exc:
+            self.send_error(400, str(exc))
+            return
+        self._write_json({"ok": True, "prefs": prefs}, 200)
+
+    def _handle_push_unsubscribe(self, query_params: dict) -> None:
+        raw_len = (self.headers.get("Content-Length") or "0").strip()
+        body: dict = {}
+        if raw_len and raw_len != "0":
+            parsed = self._read_json()
+            if parsed is None:
+                return
+            body = parsed
+        endpoint = str(body.get("endpoint") or (query_params or {}).get("endpoint") or "").strip()
+        if not endpoint.startswith(("https://", "http://")):
+            self.send_error(400, "valid endpoint is required")
+            return
+        ws_ref = str(body.get("workspace") or body.get("ws") or (query_params or {}).get("workspace") or "").strip()
+        if ws_ref and not _ws_allowed(self._auth_ctx(), ws_ref):
+            self.send_error(403, "workspace not in allowlist")
+            return
+        from .push import remove_subscription
+
+        removed = remove_subscription(self._cfg(), endpoint, ws_ref=ws_ref)
+        self._write_json({"ok": True, "removed": removed}, 200)
+
     def _handle_inject(self, query_params: dict[str, str] | None = None) -> None:
         body = self._read_json()
         if body is None:
@@ -2236,6 +2453,64 @@ class TurnHandler(BaseHTTPRequestHandler):
             return
 
         parts = path.split("/")
+        # POST notification API.
+        if path == "/v1/notifications":
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            self._handle_notification_create()
+            return
+        if path == "/v1/notifications/read-all":
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            self._handle_notifications_read_all(query_params)
+            return
+        if (len(parts) == 5 and parts[1] == "v1"
+                and parts[2] == "notifications"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            if parts[4] == "read":
+                self._handle_notification_read(parts[3])
+            elif parts[4] == "dismiss":
+                self._handle_notification_dismiss(parts[3])
+            else:
+                self.send_error(404)
+            return
+        if path == "/v1/push/unsubscribe":
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            self._handle_push_unsubscribe(query_params)
+            return
+        if (len(parts) == 5 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "notifications"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            self._handle_notification_create(parts[3])
+            return
+        if (len(parts) == 6 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "notifications"
+                and parts[5] == "read-all"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            self._handle_notifications_read_all(query_params, parts[3])
+            return
+        if (len(parts) == 7 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "notifications"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            if parts[6] == "read":
+                self._handle_notification_read(parts[5], parts[3])
+            elif parts[6] == "dismiss":
+                self._handle_notification_dismiss(parts[5], parts[3])
+            else:
+                self.send_error(404)
+            return
         # POST /v1/workspaces/archived/<archive_id>/restore — operator-only.
         if (len(parts) == 6 and parts[1] == "v1"
                 and parts[2] == "workspaces" and parts[3] == "archived"
@@ -2533,24 +2808,44 @@ class TurnHandler(BaseHTTPRequestHandler):
             if not text:
                 self.send_error(400, "text is required")
                 return
-            from .telegram_adapter import send_to_user
+            from .telegram_adapter import chat_allowed
 
+            if not cfg.telegram_bot_token:
+                self.send_error(400, "TELEGRAM_BOT_TOKEN is not set")
+                return
+            if not chat_allowed(chat_id, cfg):
+                self.send_error(403, "chat_id not in TELEGRAM_ALLOWED_CHAT_IDS")
+                return
+            target = (
+                f"telegram:{chat_id}:{chat_id}" if chat_id < 0
+                else f"telegram:dm:{chat_id}"
+            )
             try:
-                send_to_user(
-                    token=cfg.telegram_bot_token,
-                    chat_id=chat_id,
-                    text=text,
-                    allowed=cfg.telegram_allowed_chat_ids,
-                    allow_anyone=cfg.allow_anyone,
+                from .notifications import emit_notification
+
+                rec = emit_notification(
+                    cfg,
+                    type="alert",
+                    title=" ".join(text.splitlines())[:180],
+                    body=text,
+                    url=str(body.get("url") or ""),
+                    workspace=str(body.get("workspace") or ""),
+                    source="send",
+                    target=target,
                 )
-            except PermissionError as exc:
-                self.send_error(403, str(exc))
-                return
-            except ValueError as exc:
-                self.send_error(400, str(exc))
-                return
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - send keeps its legacy error contract
                 self.send_error(502, f"send failed: {exc}")
+                return
+            delivery = (rec.get("deliveries") or {}).get("telegram") or {}
+            if delivery.get("status") != "sent":
+                err = str(delivery.get("error") or delivery.get("status") or "send failed")
+                lowered = err.lower()
+                if "not allowlisted" in lowered:
+                    self.send_error(403, err)
+                elif "not set" in lowered or "required" in lowered:
+                    self.send_error(400, err)
+                else:
+                    self.send_error(502, f"send failed: {err}")
                 return
             self._write_json({"ok": True, "chat_id": chat_id}, 200)
             return
@@ -3082,25 +3377,27 @@ class TurnHandler(BaseHTTPRequestHandler):
             delivered: list[int] = []
             skipped: list[str] = []
             cfg = self._cfg()
-            if notify and cfg.telegram_bot_token and cfg.telegram_allowed_chat_ids:
-                from .telegram_adapter import deliver_html, resolve_delivery
-                from .telegram_format import extract_traces, format_telegram_html
-
+            if notify:
                 spec = str(body.get("deliver") or body.get("deliver_to") or "").strip()
-                if spec:
-                    targets, skipped = resolve_delivery(spec, cfg)
-                else:
-                    targets = [int(cfg.telegram_allowed_chat_ids[0])]
-                if targets:
-                    _, err_traces = extract_traces(result.stderr or "")
-                    html = format_telegram_html(result.reply, err_traces)
-                for chat in targets:
-                    try:
-                        deliver_html(cfg.telegram_bot_token, chat, html)
-                        delivered.append(chat)
-                    except Exception as exc:
-                        log.warning("failed to broadcast notification to telegram %s: %s", chat, exc)
-                notified = bool(delivered)
+                try:
+                    from .notifications import emit_notification
+
+                    first_line = " ".join(str(text or "").splitlines())[:180].strip()
+                    rec = emit_notification(
+                        cfg,
+                        type="alert",
+                        title=first_line or ("Alert" if is_alert else "Notification"),
+                        body=str(result.reply or text or ""),
+                        url=str(body.get("url") or ""),
+                        workspace=ws_ref,
+                        session=str(result.session or ""),
+                        source="alert" if is_alert else "turn",
+                        ref_id=str(result.session or ""),
+                        deliver_spec=spec,
+                    )
+                    notified, delivered, skipped = _telegram_delivery_summary(rec)
+                except Exception as exc:  # noqa: BLE001 - alerts must keep their response contract
+                    log.warning("notification emit failed for alert turn: %s", exc)
 
             from .attachments import apply_notes
 
@@ -4693,6 +4990,41 @@ class TurnHandler(BaseHTTPRequestHandler):
             handle_proxy(self, rid, "/" + parts[4] if len(parts) > 4 else "/")
             return
         parts = path.split("/")
+        # GET notification API — host-global routes are filtered down to
+        # allowlisted workspaces for ws_member guests inside the helpers.
+        if path == "/v1/notifications/prefs":
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            self._handle_notification_prefs_get()
+            return
+        if path == "/v1/notifications":
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            self._handle_notifications_get(query_params)
+            return
+        if (len(parts) == 4 and parts[1] == "v1"
+                and parts[2] == "notifications"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            self._handle_notification_get_one(parts[3])
+            return
+        if (len(parts) == 5 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "notifications"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            self._handle_notifications_get(query_params, parts[3])
+            return
+        if (len(parts) == 6 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "notifications"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            self._handle_notification_get_one(parts[5], parts[3])
+            return
         # GET /v1/workspaces/<ws>/sessions/<sid>/export
         if (len(parts) == 7 and parts[1] == "v1"
                 and parts[2] == "workspaces" and parts[4] == "sessions"
@@ -5150,8 +5482,17 @@ class TurnHandler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_PUT(self) -> None:
-        path, _query_params = _parse_query(self.path)
+        path, query_params = _parse_query(self.path)
         if self._warming_gate(path):
+            return
+        parts = path.split("/")
+        if self._gate_ws_member("PUT", path, query_params):
+            return
+        if path == "/v1/notifications/prefs":
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            self._handle_notification_prefs_put()
             return
         self.send_error(501, "Unsupported method ('PUT')")
 
@@ -5166,6 +5507,12 @@ class TurnHandler(BaseHTTPRequestHandler):
         if self._gate_ws_member("DELETE", path, query_params):
             return
         parts = path.split("/")
+        if path == "/v1/push/subscribe":
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            self._handle_push_unsubscribe(query_params)
+            return
         if path == "/v1/approvals/allowlist":
             if not _check_secret(self, self.relay_secret, query_params):
                 self.send_error(401, "unauthorized")

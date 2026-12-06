@@ -64,6 +64,22 @@ def handle_webhook(
         return {"ok": False, "error": "unauthorized"}
     text = _format_alert(source, body)
     out: dict[str, Any] = {"ok": True, "source": source, "alert": text}
+    try:
+        from .notifications import emit_notification
+
+        emit_notification(
+            cfg,
+            type="failure" if source == "schedule" else "webhook",
+            title=text,
+            body=json.dumps(body, ensure_ascii=False, default=str)[:2000],
+            url=str(body.get("url") or body.get("html_url") or ""),
+            workspace=str(body.get("workspace") or ""),
+            source=f"webhook:{source}",
+            ref_id=str(body.get("id") or body.get("run_id") or body.get("task") or ""),
+        )
+    except Exception:
+        # Alert fan-out must never change the webhook response contract.
+        pass
     if notify_turn:
         result = run_loop_turn(
             channel=f"webhook:{source}",

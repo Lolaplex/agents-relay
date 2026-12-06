@@ -10,6 +10,8 @@ import os
 import signal
 import sys
 import threading
+import urllib.error
+import urllib.request
 from dataclasses import replace
 from typing import Any
 
@@ -369,6 +371,97 @@ def _cmd_approve(args: argparse.Namespace) -> int:
     return code
 
 
+def _notify_payload(args: argparse.Namespace) -> dict[str, str]:
+    return {
+        "type": str(args.type or "system"),
+        "title": str(args.title or ""),
+        "body": str(args.body or ""),
+        "severity": str(args.severity or ""),
+        "url": str(args.url or ""),
+        "workspace": str(args.workspace or os.environ.get("AGENTS_WORKSPACE") or ""),
+        "persona": str(args.persona or ""),
+        "session": str(args.session or ""),
+        "source": str(args.source or "cli"),
+        "ref_id": str(args.ref_id or ""),
+        "dedupe_key": str(args.dedupe_key or ""),
+        "target": str(args.target or ""),
+    }
+
+
+def _discover_relay_url() -> str:
+    env_url = str(os.environ.get("AGENTS_RELAY_URL") or "").strip().rstrip("/")
+    if env_url:
+        return env_url
+    try:
+        from agents_workspace import Host
+
+        row = json.loads((Host.from_env().run / "serve.json").read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    url = str(row.get("url") or row.get("relay_url") or "").strip().rstrip("/")
+    if url:
+        return url
+    try:
+        port = int(row.get("port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    host = str(row.get("host") or "127.0.0.1").strip() or "127.0.0.1"
+    return f"http://{host}:{port}" if port else ""
+
+
+def _post_notification(url: str, payload: dict[str, str], token: str) -> dict | None:
+    if not url or not token:
+        return None
+    req = urllib.request.Request(
+        url.rstrip("/") + "/v1/notifications",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-Relay-Secret": token,
+            "Authorization": f"Bearer {token}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            if not (200 <= int(resp.status) < 300):
+                return None
+            data = json.loads(resp.read().decode("utf-8") or "{}")
+    except (OSError, ValueError, urllib.error.URLError):
+        return None
+    rec = data.get("notification")
+    return dict(rec) if isinstance(rec, dict) else None
+
+
+def _cmd_notify(args: argparse.Namespace) -> int:
+    payload = _notify_payload(args)
+    if not payload["title"].strip():
+        print("Error: --title is required", file=sys.stderr)
+        return 2
+    record = None
+    transport = "local"
+    if not args.local_only:
+        token = str(os.environ.get("RELAY_SECRET") or os.environ.get("GATEWAY_SECRET") or os.environ.get("RELAY_WEB_TOKEN") or "").strip()
+        record = _post_notification(_discover_relay_url(), payload, token)
+        if record is not None:
+            transport = "http"
+    if record is None:
+        from .notifications import emit_notification
+
+        kwargs = dict(payload)
+        kwargs.pop("type")
+        record = emit_notification(
+            RelayConfig.from_env(),
+            type=payload["type"],
+            **kwargs,
+        )
+    if args.json:
+        print(json.dumps(record, ensure_ascii=False))
+    else:
+        print(f"notification {record.get('id')} stored ({transport})")
+    return 0
+
+
 def _help_json() -> dict:
     return {
         "name": "agents-relay",
@@ -379,6 +472,11 @@ def _help_json() -> dict:
                 "description": "Unified outbound chat surface over canonical ChatTarget keys",
                 "subcommands": ["send", "react", "invite-url"],
                 "flags": ["--target", "--text", "--message-id", "--emoji", "--client-id", "--permissions"],
+            },
+            "notify": {
+                "description": "Emit one canonical notification through the live relay when reachable, with offline local fallback",
+                "flags": ["--title", "--body", "--type", "--severity", "--workspace", "--persona", "--session", "--url", "--source", "--ref-id", "--dedupe-key", "--target", "--local-only", "--json"],
+                "side_effects": "mutating",
             },
             "send": {
                 "description": "Send one Telegram message to an allowlisted chat id",
@@ -433,6 +531,21 @@ def build_parser() -> argparse.ArgumentParser:
     serve_p = sub.add_parser("serve", help="Run relay")
     serve_p.add_argument("--no-telegram", action="store_true", help="Disable Telegram polling")
     serve_p.add_argument("--no-discord", action="store_true", help="Disable Discord gateway")
+    notify_p = sub.add_parser("notify", help="Emit one canonical notification")
+    notify_p.add_argument("--title", required=True)
+    notify_p.add_argument("--body", default="")
+    notify_p.add_argument("--type", default="system")
+    notify_p.add_argument("--severity", default="")
+    notify_p.add_argument("--workspace", default="")
+    notify_p.add_argument("--persona", default="")
+    notify_p.add_argument("--session", default="")
+    notify_p.add_argument("--url", default="")
+    notify_p.add_argument("--source", default="cli")
+    notify_p.add_argument("--ref-id", dest="ref_id", default="")
+    notify_p.add_argument("--dedupe-key", dest="dedupe_key", default="")
+    notify_p.add_argument("--target", default="")
+    notify_p.add_argument("--local-only", action="store_true")
+    notify_p.add_argument("--json", action="store_true")
     send_p = sub.add_parser("send", help="Send one Telegram message to an allowlisted chat id")
     _add_chat_text_flags(send_p)
     inject_p = sub.add_parser(
@@ -629,6 +742,8 @@ def main(argv: list[str] | None = None) -> int:
         return _client_main(args)
     if args.command == "channel":
         return _channel_main(args)
+    if args.command == "notify":
+        return _cmd_notify(args)
     if args.command == "send":
         return _cmd_send(args)
     if args.command == "inject":

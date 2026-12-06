@@ -369,9 +369,46 @@ def create_pending(
     updated = _mutate(config, ident, _apply)
     if updated and updated.get("status") == _PENDING:
         _notify_web_approval(updated)
-        from .push import notify_approval_pending
+        try:
+            from .notifications import emit_notification
 
-        notify_approval_pending(config, {**stored_req, "id": ident}, ws_ref=eff_ws)
+            skip_channels: set[str] = set()
+            if from_mirror:
+                skip_channels.update(("telegram", "discord"))
+            target_platform = str(chat_target or "").split(":", 1)[0].strip().lower()
+            if target_platform in ("telegram", "discord"):
+                skip_channels.add(target_platform)
+            elif int(chat_id or 0):
+                numeric = int(chat_id)
+                in_telegram = numeric in tuple(config.telegram_allowed_chat_ids or ())
+                in_discord = numeric in tuple(config.discord_allowed_channel_ids or ())
+                if in_telegram and not in_discord:
+                    skip_channels.add("telegram")
+                elif in_discord and not in_telegram:
+                    skip_channels.add("discord")
+                elif config.telegram_bot_token and not config.discord_bot_token:
+                    skip_channels.add("telegram")
+                elif config.discord_bot_token and not config.telegram_bot_token:
+                    skip_channels.add("discord")
+                else:
+                    skip_channels.update(("telegram", "discord"))
+            summary = str(stored_req.get("summary") or stored_req.get("command") or "")
+            emit_notification(
+                config,
+                type="approval",
+                severity="urgent",
+                title=f"Approval needed: {stored_req.get('tool') or 'tool'}",
+                body=summary,
+                workspace=eff_ws,
+                session=eff_session,
+                source=f"approval:{ident}",
+                ref_id=ident,
+                dedupe_key=f"approval:{ident}",
+                url=f"/?workspace={eff_ws}&approval={ident}" if eff_ws else "/",
+                skip_channels=skip_channels,
+            )
+        except Exception as exc:  # noqa: BLE001 - notification fan-out never blocks the ask
+            log.warning("approval notification emit failed for %s: %s", ident, exc)
         if not from_mirror and on_pending_fn is not None:
             try:
                 on_pending_fn(updated)
@@ -427,6 +464,12 @@ def record_decision(
         return None
     if updated:
         _notify_web_approval(updated, resolved=True)
+        try:
+            from .notifications import resolve_by_ref
+
+            resolve_by_ref(config, ident, notif_type="approval")
+        except Exception as exc:  # noqa: BLE001 - resolution metadata never blocks decisions
+            log.warning("approval notification resolve failed for %s: %s", ident, exc)
     if not from_mirror and on_decided_fn is not None:
         try:
             on_decided_fn(updated)
