@@ -439,6 +439,21 @@ def _ws_member_gate(ctx: dict, method: str, path: str,
     return "denied to workspace guests"
 
 
+def _turn_artifact_rows(ws_ref: str, session: str) -> list:
+    """Public artifact metadata for a turn completion payload — empty on
+    any resolution failure so streaming never breaks (klanker#218)."""
+    if not ws_ref or not session:
+        return []
+    try:
+        from .artifacts import list_workspace_artifacts
+        from .workspaces import get_workspace
+
+        return list_workspace_artifacts(
+            get_workspace(ws_ref), session=str(session))
+    except Exception:  # noqa: BLE001 - artifact lookup is best-effort
+        return []
+
+
 def _guest_execution_denied(ws_id: str) -> str:
     """Rejection reason when a guest turn would execute unsandboxed in
     ``ws_id``; "" when the workspace is container-sandboxed or the owner
@@ -3274,6 +3289,33 @@ class TurnHandler(BaseHTTPRequestHandler):
             events = union_events(ws, sid, events)
         except Exception as exc:
             log.warning("synced session events unavailable: %s", exc)
+        # Artifact refs (klanker#218, wave 25-05): rows whose session matches
+        # ride on the message event for their run so the Web UI never guesses;
+        # the full session set is also exposed top-level. Public metadata only
+        # — never absolute host paths.
+        try:
+            from .artifacts import list_workspace_artifacts
+
+            session_arts = list_workspace_artifacts(ws, session=sid)
+        except Exception:  # noqa: BLE001 - artifact lookup is best-effort
+            session_arts = []
+        if session_arts:
+            by_run: dict[str, list] = {}
+            runless: list = []
+            for row in session_arts:
+                run = str(row.get("run") or "")
+                (by_run.setdefault(run, []) if run else runless).append(row)
+            for event in events:
+                if not isinstance(event, dict) or event.get("type") != "message":
+                    continue
+                md = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+                run = str(md.get("run") or md.get("run_id") or "")
+                matched = list(by_run.get(run) or []) if run else []
+                if run and runless:
+                    matched += [r for r in runless if r not in matched]
+                if matched:
+                    event["artifacts"] = matched
+            payload["artifacts"] = session_arts
         payload["events"] = events
         self._write_json(payload, 200)
 
@@ -3976,9 +4018,17 @@ class TurnHandler(BaseHTTPRequestHandler):
                             "returncode": event.returncode,
                         }
                     )
-                    error = str((getattr(event, "data", None) or {}).get("error") or "")
+                    d_ev = getattr(event, "data", None) or {}
+                    error = str(d_ev.get("error") or "")
                     if error:
                         payload["error"] = error
+                    from .artifacts import sanitize_artifact_refs
+
+                    rows = sanitize_artifact_refs(
+                        params.workspace, d_ev.get("artifacts")
+                    ) or _turn_artifact_rows(params.workspace, event.session)
+                    if rows:
+                        payload["artifacts"] = rows
                 self.wfile.write(_sse_event(payload))
                 self.wfile.flush()
         except BrokenPipeError:
@@ -4584,6 +4634,82 @@ class TurnHandler(BaseHTTPRequestHandler):
 
             self._write_json(
                 {"ok": True, "workspace": ws.id, **team_inbox(ws)}, 200)
+            return
+        # GET /v1/workspaces/<ws>/artifacts[/<id>[/meta]] — workspace-scoped
+        # artifact serving (klanker#218, wave 25-05). Same auth boundary as
+        # every other /v1/workspaces/<ws>/* read: bearer secret, web cookie
+        # or device token; ws_member allowlist enforced by _gate_ws_member.
+        if (len(parts) in (5, 6, 7) and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "artifacts"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            ws_ref = parts[3]
+            if not valid_id(ws_ref):
+                self.send_error(400, f"invalid workspace id: {ws_ref!r}")
+                return
+            from .artifacts import (
+                artifact_public_meta,
+                list_workspace_artifacts,
+                resolve_workspace_artifact,
+                safe_serving_headers,
+            )
+            from .workspaces import get_workspace
+
+            try:
+                ws = get_workspace(ws_ref)
+            except KeyError:
+                self.send_error(404, "unknown workspace")
+                return
+            if len(parts) == 5:
+                rows = list_workspace_artifacts(
+                    ws,
+                    session=str(query_params.get("session") or "").strip(),
+                    run=str(query_params.get("run") or "").strip(),
+                )
+                self._write_json({"ok": True, "artifacts": rows}, 200)
+                return
+            artifact_id = parts[5]
+            if len(parts) == 7:
+                if parts[6] != "meta":
+                    self.send_error(404, "unknown artifact route")
+                    return
+                meta = artifact_public_meta(ws, artifact_id)
+                if meta is None:
+                    self.send_error(404, "unknown artifact")
+                    return
+                self._write_json({"ok": True, "artifact": meta}, 200)
+                return
+            resolved = resolve_workspace_artifact(ws, artifact_id)
+            if resolved is None:
+                self.send_error(404, "unknown artifact")
+                return
+            row, file_path = resolved
+            meta = artifact_public_meta(ws, artifact_id) or {"id": artifact_id}
+            download = str(query_params.get("download") or "").strip() in (
+                "1", "true", "yes")
+            content_type, headers = safe_serving_headers(meta, download=download)
+            try:
+                size = file_path.stat().st_size
+                fh = open(file_path, "rb")
+            except OSError:
+                self.send_error(404, "unknown artifact")
+                return
+            with fh:
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(size))
+                for hkey, hval in headers.items():
+                    self.send_header(hkey, hval)
+                self.end_headers()
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
             return
         # GET /v1/workspaces/<ws>/store/items
         if (len(parts) == 6 and parts[1] == "v1"

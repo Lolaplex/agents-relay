@@ -19,7 +19,10 @@ from .config import RelayConfig
 
 LOOP_TRAILER_MARKER = "---agents-loop-trailer---"
 SIDEBAND_PREFIX = "__KLANKER_EVT__ "
-STRUCTURED_EVENT_TYPES = frozenset({"thought", "tool_start", "tool_end", "usage", "tier"})
+STRUCTURED_EVENT_TYPES = frozenset({
+    "thought", "tool_start", "tool_end", "usage", "tier",
+    "artifact", "artifacts",
+})
 TURN_MODES = frozenset({"auto", "fast", "agent", "deep"})
 REASONING_LEVELS = frozenset({"auto", "off", "low", "medium", "high"})
 ACP_OPTION_KEYS = ("acp_mode", "thought_level", "speed")
@@ -941,6 +944,8 @@ def _finish_stream(
         trailer_data["error"] = error
     if isinstance(meta.get("reactions"), list):
         trailer_data["reactions"] = [row for row in meta["reactions"] if isinstance(row, dict)]
+    if isinstance(meta.get("artifacts"), list):
+        trailer_data["artifacts"] = [row for row in meta["artifacts"] if isinstance(row, dict)]
     yield StreamEvent(
         type="trailer",
         session=str(meta.get("session") or ""),
