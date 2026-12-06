@@ -1,0 +1,654 @@
+"""Curated ACP agent install + auth flows (stdlib only).
+
+Hard allowlist only — HTTP callers never supply shell commands, URLs, or
+install sources. Install jobs run the curated command lines in background
+daemon threads and verify success by resolving the agent binary afterwards
+(some installers exit non-zero headless even on success). Auth sessions
+spawn the agent's own login flow, surface the sign-in URL/device code, and
+accept pasted confirmation codes for manual-token flows — code material is
+written to the child process and never logged or stored.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from typing import Any
+
+from .providers_api import ProviderError, create_provider
+from .read_cache import relay_read_cache
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]")
+_URL_RE = re.compile(r"https://[^\s\"'<>\x1b\x00-\x1f]+")
+_DEVICE_CODE_RE = re.compile(r"\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f]")
+
+_INSTALL_TIMEOUT_SEC = 180.0
+_AUTH_URL_WAIT_SEC = 6.0
+_AUTH_SUBMIT_WAIT_SEC = 15.0
+_AUTH_SESSION_TTL_SEC = 300.0
+_TAIL_MAX = 2048
+
+
+def _windows() -> bool:
+    return os.name == "nt"
+
+
+def _install_argv_devin() -> tuple[list[str], list[str]]:
+    """(argv, required host tools). POSIX installer pipes curl into bash and
+    ends in an interactive `devin setup` that exits non-zero headless — the
+    binary check afterwards is the real oracle."""
+    if _windows():
+        return (
+            ["powershell", "-NoProfile", "-Command",
+             "irm https://cli.devin.ai/install.ps1 | iex"],
+            ["powershell"],
+        )
+    return (
+        ["sh", "-c", "curl -fsSL https://cli.devin.ai/install.sh | bash || true"],
+        ["curl", "bash", "sh"],
+    )
+
+
+def _install_argv_npm(package: str) -> tuple[list[str], list[str]]:
+    if _windows():
+        return (["npm", "install", "-g", package], ["npm"])
+    return (
+        ["npm", "install", "-g", "--prefix", os.path.expanduser("~/.local"), package],
+        ["npm"],
+    )
+
+
+CURATED_ACP_SPECS: dict[str, dict[str, Any]] = {
+    "devin": {
+        "id": "devin",
+        "provider_name": "acp.devin",
+        "label": "Devin CLI",
+        "binary": "devin",
+        "alt_binaries": (),
+        "command": "devin acp",
+        "description": "Local Devin CLI over ACP (uses your devin auth login)",
+        "api_key_env": "WINDSURF_API_KEY",
+        "install": _install_argv_devin,
+        # devin auths through its own CLI login: manual token flow on
+        # headless POSIX hosts, browser redirect flow on Windows.
+        "auth_binary": "devin",
+        "auth_argv_posix": ["auth", "login", "--force-manual-token-flow"],
+        "auth_argv_windows": ["auth", "login"],
+        "auth_kind_posix": "manual_code",
+        "auth_kind_windows": "browser",
+    },
+    "claude": {
+        "id": "claude",
+        "provider_name": "acp.claude",
+        "label": "Claude Code",
+        "binary": "claude-agent-acp",
+        "alt_binaries": ("claude-code-acp",),
+        "command": "claude-agent-acp",
+        "description": "Claude Code through the ACP adapter",
+        "api_key_env": "ANTHROPIC_API_KEY",
+        "install": lambda: _install_argv_npm("@agentclientprotocol/claude-agent-acp"),
+        # auth rides the claude CLI when present; otherwise the host vault
+        # ANTHROPIC_API_KEY is the only path.
+        "auth_binary": "claude",
+        "auth_argv_posix": ["auth", "login"],
+        "auth_argv_windows": ["auth", "login"],
+        "auth_kind_posix": "browser",
+        "auth_kind_windows": "browser",
+        "auth_fallback_kind": "api_key",
+    },
+    "codex": {
+        "id": "codex",
+        "provider_name": "acp.codex",
+        "label": "Codex CLI",
+        "binary": "codex-acp",
+        "alt_binaries": ("codex",),
+        "command": "codex-acp",
+        "description": "Codex through the ACP adapter",
+        "api_key_env": "OPENAI_API_KEY",
+        "install": lambda: _install_argv_npm("@agentclientprotocol/codex-acp"),
+        "auth_binary": "codex",
+        "auth_argv_posix": ["login", "--device-auth"],
+        "auth_argv_windows": ["login", "--device-auth"],
+        "auth_kind_posix": "browser",
+        "auth_kind_windows": "browser",
+        "auth_fallback_kind": "api_key",
+    },
+}
+
+_NPM_BLOCKED = "Node.js / npm is required on this host to install {binary}"
+
+
+def agent_spec(agent_id: str) -> dict[str, Any]:
+    spec = CURATED_ACP_SPECS.get(str(agent_id or "").strip())
+    if spec is None:
+        raise ProviderError(400, f"unknown curated ACP agent: {agent_id!r}")
+    return spec
+
+
+def _resolve_exe(binary: str, *, refresh: bool = False) -> str | None:
+    from .acp import resolve_agent_exe
+
+    return resolve_agent_exe(binary)
+
+
+def resolve_spec_exe(spec: dict[str, Any], *, refresh: bool = False) -> str | None:
+    hit = _resolve_exe(str(spec["binary"]), refresh=refresh)
+    if hit:
+        return hit
+    for alt in spec.get("alt_binaries") or ():
+        hit = _resolve_exe(str(alt), refresh=refresh)
+        if hit:
+            return hit
+    return None
+
+
+def install_blocked_reason(spec: dict[str, Any]) -> str:
+    """Empty when install can run; concise human reason otherwise."""
+    if spec["id"] in ("claude", "codex") and not shutil.which("npm"):
+        return _NPM_BLOCKED.format(binary=spec["binary"])
+    if spec["id"] == "devin":
+        argv, tools = spec["install"]()
+        missing = [t for t in tools if not shutil.which(t)]
+        if missing:
+            return f"install requires {', '.join(missing)} on PATH"
+    return ""
+
+
+def can_install(spec: dict[str, Any]) -> bool:
+    return not install_blocked_reason(spec)
+
+
+def auth_kind_for(spec: dict[str, Any]) -> str:
+    """Effective auth kind on this host: CLI login flow when the auth binary
+    exists, else the api_key fallback for agents that declare one."""
+    auth_exe = _resolve_exe(str(spec.get("auth_binary") or spec["binary"]))
+    if auth_exe:
+        return str(spec["auth_kind_windows"] if _windows() else spec["auth_kind_posix"])
+    if spec.get("auth_fallback_kind"):
+        return str(spec["auth_fallback_kind"])
+    return str(spec["auth_kind_windows"] if _windows() else spec["auth_kind_posix"])
+
+
+def check_auth_status(agent_id: str) -> bool | None:
+    """Best-effort auth probe: True/False when verifiable, None when unknown."""
+    spec = agent_spec(agent_id)
+    if spec["id"] == "devin":
+        exe = resolve_spec_exe(spec)
+        if not exe:
+            return False
+        try:
+            proc = _run_cmd([exe, "auth", "status"], 3)
+        except Exception:
+            return None
+        out = f"{proc.stdout or ''}\n{proc.stderr or ''}".lower()
+        if proc.returncode == 0 and "not logged in" not in out:
+            return True
+        return False
+    # claude/codex: a configured host key is the only non-network signal.
+    env_key = str(spec.get("api_key_env") or "")
+    if env_key:
+        if os.environ.get(env_key, "").strip():
+            return True
+        try:
+            from agents_workspace import resolve_secret
+
+            if str(resolve_secret(env_key, scope="host") or "").strip():
+                return True
+        except Exception:
+            pass
+    return None
+
+
+# --- install jobs -----------------------------------------------------------
+
+_INSTALL_LOCK = threading.Lock()
+_INSTALL_JOBS: dict[str, list[dict[str, Any]]] = {}
+
+
+def _tail(text: str, limit: int = _TAIL_MAX) -> str:
+    clean = _CONTROL_RE.sub("", _ANSI_RE.sub("", text or ""))
+    return clean[-limit:]
+
+
+def _invalidate_caches() -> None:
+    relay_read_cache.invalidate("providers")
+    relay_read_cache.invalidate("provider-agent-exe")
+
+
+def _ensure_provider_manifest(spec: dict[str, Any], config: Any = None) -> None:
+    try:
+        from runner.providers import list_providers
+
+        configured = {str(r.get("name") or "") for r in list_providers() if r.get("name")}
+    except Exception:
+        configured = set()
+    if str(spec["provider_name"]) in configured:
+        return
+    try:
+        create_provider({
+            "name": spec["provider_name"],
+            "kind": "acp-agent",
+            "label": spec["label"],
+            "command": spec["command"],
+        }, config=config)
+    except Exception:
+        pass
+
+
+def _run_cmd(argv: list[str], timeout: float) -> Any:
+    """Seam for tests — the one place install commands execute."""
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+
+
+def _run_install(agent_id: str, job: dict[str, Any], config: Any, on_done: Any) -> None:
+    spec = agent_spec(agent_id)
+    argv, _tools = spec["install"]()
+    try:
+        proc = _run_cmd(argv, _INSTALL_TIMEOUT_SEC)
+        job["output_tail"] = _tail(f"{proc.stdout or ''}\n{proc.stderr or ''}")
+        job["returncode"] = proc.returncode
+    except Exception as exc:
+        job["status"] = "error"
+        job["error"] = f"install command failed: {exc}"
+        job["finished_at"] = time.time()
+        return
+    resolved = resolve_spec_exe(spec, refresh=True)
+    if not resolved:
+        job["status"] = "error"
+        job["error"] = f"{spec['binary']} still not on PATH after install"
+        job["finished_at"] = time.time()
+        return
+    job["resolved_path"] = resolved
+    _ensure_provider_manifest(spec, config=config)
+    _invalidate_caches()
+    job["status"] = "done"
+    job["verified"] = True
+    job["finished_at"] = time.time()
+    if on_done is not None:
+        try:
+            on_done(agent_id, dict(job))
+        except Exception:
+            pass
+
+
+def start_install(agent_id: str, config: Any = None, on_done: Any = None) -> dict[str, Any]:
+    spec = agent_spec(agent_id)
+    blocked = install_blocked_reason(spec)
+    if blocked:
+        raise ProviderError(400, blocked)
+    with _INSTALL_LOCK:
+        for job in reversed(_INSTALL_JOBS.get(agent_id, [])):
+            if job.get("status") == "running":
+                return dict(job)
+        job = {
+            "id": uuid.uuid4().hex[:12],
+            "agent": agent_id,
+            "status": "running",
+            "started_at": time.time(),
+            "finished_at": None,
+            "output_tail": "",
+            "error": "",
+            "verified": False,
+            "resolved_path": "",
+        }
+        _INSTALL_JOBS.setdefault(agent_id, []).append(job)
+    thread = threading.Thread(
+        target=_run_install, args=(agent_id, job, config, on_done),
+        name=f"acp-install-{agent_id}", daemon=True,
+    )
+    thread.start()
+    return dict(job)
+
+
+def get_install_status(agent_id: str, job_id: str = "") -> dict[str, Any] | None:
+    agent_spec(agent_id)
+    with _INSTALL_LOCK:
+        jobs = list(_INSTALL_JOBS.get(agent_id, []))
+    if not jobs:
+        return None
+    if job_id:
+        for job in reversed(jobs):
+            if job.get("id") == job_id:
+                return dict(job)
+        return None
+    return dict(jobs[-1])
+
+
+# --- auth sessions ----------------------------------------------------------
+
+_AUTH_LOCK = threading.Lock()
+_AUTH_SESSIONS: dict[str, dict[str, Any]] = {}
+_REAPER_STARTED = False
+
+
+def _strip(text: str) -> str:
+    return _CONTROL_RE.sub("", _ANSI_RE.sub("", text or ""))
+
+
+def _spawn_auth(argv: list[str], use_pty: bool) -> tuple[subprocess.Popen, Any]:
+    """Spawn the auth child. PTY on POSIX manual-token flows (the CLI insists
+    on a terminal); plain pipes otherwise. Returns (proc, writer) where
+    writer accepts bytes for code submission."""
+    if use_pty:
+        import pty  # POSIX-only by construction
+
+        master, slave = pty.openpty()
+        try:
+            proc = subprocess.Popen(
+                argv, stdin=slave, stdout=slave, stderr=slave,
+                close_fds=True, start_new_session=True,
+            )
+        except Exception:
+            os.close(master)
+            os.close(slave)
+            raise
+        os.close(slave)
+
+        def write_pty(data: bytes) -> None:
+            os.write(master, data)
+
+        def read_pty() -> bytes:
+            try:
+                return os.read(master, 1024)
+            except OSError:
+                return b""
+
+        def close_pty() -> None:
+            try:
+                os.close(master)
+            except OSError:
+                pass
+
+        proc._acp_io = {"write": write_pty, "read": read_pty, "close": close_pty}  # type: ignore[attr-defined]
+        return proc, proc._acp_io  # type: ignore[attr-defined]
+
+    proc = subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+
+    def write_pipe(data: bytes) -> None:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.write(data)
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
+
+    def read_pipe() -> bytes:
+        if proc.stdout is None:
+            return b""
+        try:
+            return proc.stdout.read1(1024) if hasattr(proc.stdout, "read1") else proc.stdout.read(1)
+        except (OSError, ValueError):
+            return b""
+
+    def close_pipe() -> None:
+        for stream in (proc.stdin, proc.stdout):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+
+    io = {"write": write_pipe, "read": read_pipe, "close": close_pipe}
+    return proc, io
+
+
+def _auth_session_public(session: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "session_id": session["session_id"],
+        "agent": session["agent"],
+        "status": session["status"],
+        "url": session.get("url") or "",
+        "user_code": session.get("user_code") or "",
+        "needs_code": bool(session.get("needs_code")),
+        "error": session.get("error") or "",
+        "authenticated": bool(session.get("authenticated")),
+    }
+
+
+def _finish_auth(session: dict[str, Any], rc: int | None, on_done: Any) -> None:
+    if session["status"] in ("done", "error"):
+        return
+    if rc == 0:
+        session["status"] = "done"
+        session["authenticated"] = True
+        _invalidate_caches()
+        if on_done is not None:
+            try:
+                on_done(session["agent"], _auth_session_public(session))
+            except Exception:
+                pass
+    elif session["status"] != "cancelled":
+        session["status"] = "error"
+        session["error"] = session.get("error") or f"auth process exited with code {rc}"
+    session["finished_at"] = time.time()
+
+
+def _auth_reader(session: dict[str, Any], proc: subprocess.Popen, io: Any, on_done: Any) -> None:
+    try:
+        while True:
+            chunk = io["read"]()
+            if chunk:
+                text = _strip(chunk.decode("utf-8", "replace"))
+                session["buffer"] = (session.get("buffer") or "") + text
+                session["buffer"] = session["buffer"][-8192:]
+                if not session.get("url"):
+                    match = _URL_RE.search(session["buffer"])
+                    if match:
+                        session["url"] = match.group(0).rstrip(".)>,")
+                if not session.get("user_code"):
+                    match = _DEVICE_CODE_RE.search(session["buffer"])
+                    if match:
+                        session["user_code"] = match.group(1)
+            rc = proc.poll()
+            if rc is not None and not chunk:
+                _finish_auth(session, rc, on_done)
+                return
+            if not chunk and rc is None:
+                time.sleep(0.05)
+    finally:
+        # The master PTY fd / pipe streams belong to the child lifecycle —
+        # close them the moment the auth process finishes, never at shutdown.
+        try:
+            io["close"]()
+        except Exception:
+            pass
+
+
+def start_auth(agent_id: str, config: Any = None, on_done: Any = None) -> dict[str, Any]:
+    spec = agent_spec(agent_id)
+    if not resolve_spec_exe(spec):
+        raise ProviderError(400, f"{spec['binary']} is not installed on this host")
+    kind = auth_kind_for(spec)
+    if kind == "api_key":
+        raise ProviderError(400, f"{spec['label']} supports API key auth only on this host")
+    auth_exe = _resolve_exe(str(spec.get("auth_binary") or spec["binary"]))
+    if not auth_exe:
+        raise ProviderError(400, f"{spec.get('auth_binary') or spec['binary']} CLI is not installed on this host")
+    sub_args = spec["auth_argv_windows"] if _windows() else spec["auth_argv_posix"]
+    argv = [auth_exe] + [str(a) for a in sub_args]
+    use_pty = kind == "manual_code" and not _windows()
+    cancel_auth(agent_id, "")  # one open auth flow per agent
+    session_id = uuid.uuid4().hex[:12]
+    session: dict[str, Any] = {
+        "session_id": session_id,
+        "agent": agent_id,
+        "status": "starting",
+        "url": "",
+        "user_code": "",
+        "needs_code": kind == "manual_code",
+        "error": "",
+        "authenticated": False,
+        "created_at": time.time(),
+        "finished_at": None,
+        "buffer": "",
+    }
+    try:
+        proc, io = _spawn_auth(argv, use_pty)
+    except Exception as exc:
+        raise ProviderError(400, f"auth spawn failed: {exc}")
+    session["proc"] = proc
+    session["io"] = io
+    with _AUTH_LOCK:
+        _AUTH_SESSIONS[session_id] = session
+    reader = threading.Thread(
+        target=_auth_reader, args=(session, proc, io, on_done),
+        name=f"acp-auth-{agent_id}", daemon=True,
+    )
+    reader.start()
+    session["on_done"] = on_done
+    # Give the child a moment to print its sign-in URL or fail fast.
+    deadline = time.time() + _AUTH_URL_WAIT_SEC
+    while time.time() < deadline:
+        if session.get("url") or session["status"] in ("done", "error"):
+            break
+        if proc.poll() is not None and session["status"] not in ("done", "error"):
+            break
+        time.sleep(0.05)
+    if session["status"] == "starting":
+        session["status"] = "awaiting_code" if kind == "manual_code" else "awaiting_browser"
+    return _auth_session_public(session)
+
+
+def _find_session(agent_id: str, session_id: str) -> dict[str, Any] | None:
+    with _AUTH_LOCK:
+        if session_id:
+            session = _AUTH_SESSIONS.get(session_id)
+            if session is not None and session["agent"] == agent_id:
+                return session
+            return None
+        latest = None
+        for session in _AUTH_SESSIONS.values():
+            if session["agent"] != agent_id:
+                continue
+            if latest is None or session["created_at"] > latest["created_at"]:
+                latest = session
+        return latest
+
+
+def submit_auth_code(agent_id: str, session_id: str, code: str) -> dict[str, Any]:
+    agent_spec(agent_id)
+    session = _find_session(agent_id, session_id)
+    if session is None:
+        raise ProviderError(404, "auth session not found")
+    proc = session.get("proc")
+    io = session.get("io")
+    if proc is None or io is None:
+        raise ProviderError(400, "auth session is no longer live")
+    clean = str(code or "").strip()
+    if not clean:
+        raise ProviderError(400, "code is required")
+    # The code goes straight into the child terminal — never logged, never
+    # stored on the session dict.
+    newline = b"\r" if session.get("needs_code") and os.name != "nt" else b"\n"
+    try:
+        io["write"](clean.encode("utf-8") + newline)
+    except OSError as exc:
+        raise ProviderError(400, f"auth process no longer accepts input: {exc}")
+    session["status"] = "verifying"
+    deadline = time.time() + _AUTH_SUBMIT_WAIT_SEC
+    while time.time() < deadline:
+        if session["status"] in ("done", "error"):
+            break
+        rc = proc.poll()
+        if rc is not None and session["status"] == "verifying":
+            _finish_auth(session, rc, session.get("on_done"))
+            break
+        time.sleep(0.05)
+    return _auth_session_public(session)
+
+
+def get_auth_status(agent_id: str, session_id: str) -> dict[str, Any]:
+    agent_spec(agent_id)
+    session = _find_session(agent_id, session_id)
+    if session is None:
+        raise ProviderError(404, "auth session not found")
+    if session["status"] in ("awaiting_code", "awaiting_browser", "starting", "verifying"):
+        proc = session.get("proc")
+        if proc is not None and proc.poll() is not None:
+            _finish_auth(session, proc.returncode, session.get("on_done"))
+    return _auth_session_public(session)
+
+
+def cancel_auth(agent_id: str, session_id: str) -> dict[str, Any]:
+    cancelled = 0
+    with _AUTH_LOCK:
+        sessions = [
+            s for s in _AUTH_SESSIONS.values()
+            if s["agent"] == agent_id and (not session_id or s["session_id"] == session_id)
+        ]
+    for session in sessions:
+        if session["status"] in ("done", "error", "cancelled"):
+            continue
+        session["status"] = "cancelled"
+        session["finished_at"] = time.time()
+        proc = session.get("proc")
+        io = session.get("io")
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        if io is not None:
+            try:
+                io["close"]()
+            except Exception:
+                pass
+        cancelled += 1
+    return {"ok": True, "cancelled": cancelled}
+
+
+def _reap_auth_sessions() -> None:
+    while True:
+        time.sleep(30)
+        now = time.time()
+        with _AUTH_LOCK:
+            stale = [
+                s for s in _AUTH_SESSIONS.values()
+                if s.get("finished_at") is None and now - s["created_at"] > _AUTH_SESSION_TTL_SEC
+            ]
+        for session in stale:
+            cancel_auth(session["agent"], session["session_id"])
+        with _AUTH_LOCK:
+            for sid, session in list(_AUTH_SESSIONS.items()):
+                finished = session.get("finished_at")
+                if finished is not None and now - finished > _AUTH_SESSION_TTL_SEC:
+                    _AUTH_SESSIONS.pop(sid, None)
+
+
+def _ensure_reaper() -> None:
+    global _REAPER_STARTED
+    if _REAPER_STARTED:
+        return
+    _REAPER_STARTED = True
+    threading.Thread(target=_reap_auth_sessions, name="acp-auth-reaper", daemon=True).start()
+
+
+def shutdown_acp_setup() -> None:
+    """Terminate live auth children and close their fds — never leak a PTY."""
+    with _AUTH_LOCK:
+        sessions = list(_AUTH_SESSIONS.values())
+        _AUTH_SESSIONS.clear()
+    for session in sessions:
+        proc = session.get("proc")
+        io = session.get("io")
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        if io is not None:
+            try:
+                io["close"]()
+            except Exception:
+                pass
+
+
+_ensure_reaper()
