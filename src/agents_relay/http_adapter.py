@@ -1023,6 +1023,26 @@ def _discovery_done(provider: str) -> None:
     _emit_relay_event("provider.changed", {"action": "discovered", "provider": provider})
 
 
+def _acp_setup_done(cfg: Any, agent_id: str, _result: dict) -> None:
+    """ACP install/auth completion: fresh rows + SSE + a background probe so
+    agent models populate in the picker immediately after setup."""
+    provider = f"acp.{agent_id}"
+    _invalidate_provider_reads()
+    _emit_relay_event("provider.changed", {"action": "agent_setup", "provider": provider})
+
+    def _probe() -> None:
+        try:
+            from .providers_api import probe_provider
+
+            probe_provider(cfg, provider)
+        except Exception:
+            pass
+        _invalidate_provider_reads()
+        _emit_relay_event("provider.changed", {"action": "discovered", "provider": provider})
+
+    threading.Thread(target=_probe, name=f"acp-probe-{agent_id}", daemon=True).start()
+
+
 def _emit_inbox_wake_change(action: str, payload: dict[str, Any]) -> None:
     data = dict(payload or {})
     data.setdefault("action", action)
@@ -2523,6 +2543,62 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(500, f"model switch failed: {exc}")
                 return
             self._write_json({"ok": True, **out}, 200)
+            return
+
+        if path.startswith("/v1/providers/agents/"):
+            # Curated ACP install/auth flows spawn host processes — strictly
+            # operator-only, device tokens never reach them (agents-relay#41).
+            if not _check_secret(self, self.relay_secret, query_params,
+                                 allow_device=False):
+                self.send_error(401, "unauthorized")
+                return
+            parts = path.strip("/").split("/")
+            agent_id = parts[3] if len(parts) >= 4 else ""
+            action = "/".join(parts[4:]) if len(parts) > 4 else ""
+            from .acp_setup import (
+                cancel_auth,
+                start_auth,
+                start_install,
+                submit_auth_code,
+            )
+            from .providers_api import ProviderError
+
+            cfg = self._cfg()
+            on_done = lambda aid, res: _acp_setup_done(cfg, aid, res)  # noqa: E731
+            try:
+                if action == "install":
+                    job = start_install(agent_id, config=cfg, on_done=on_done)
+                    self._write_json({"ok": True, "job": job}, 202)
+                    return
+                if action == "auth/start":
+                    session = start_auth(agent_id, config=cfg, on_done=on_done)
+                    self._write_json({"ok": True, "session": session}, 200)
+                    return
+                if action == "auth/submit":
+                    body = self._read_json()
+                    if body is None:
+                        return
+                    session = submit_auth_code(
+                        agent_id,
+                        str(body.get("session_id") or ""),
+                        str(body.get("code") or ""),
+                    )
+                    self._write_json({"ok": True, "session": session}, 200)
+                    return
+                if action == "auth/cancel":
+                    body = self._read_json()
+                    if body is None:
+                        return
+                    out = cancel_auth(agent_id, str(body.get("session_id") or ""))
+                    self._write_json(out, 200)
+                    return
+            except ProviderError as exc:
+                self.send_error(exc.status, exc.message)
+                return
+            except Exception as exc:
+                self.send_error(500, f"agent setup failed: {exc}")
+                return
+            self.send_error(404, "unknown agent setup action")
             return
 
         if path == "/v1/providers":
@@ -4059,6 +4135,45 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             self._handle_approvals_get(query_params)
             return
+        if path.startswith("/v1/providers/agents/"):
+            # Install/auth job state is operator-only like the flows themselves.
+            if not _check_secret(self, self.relay_secret, query_params,
+                                 allow_device=False):
+                self.send_error(401, "unauthorized")
+                return
+            parts = path.strip("/").split("/")
+            agent_id = parts[3] if len(parts) >= 4 else ""
+            action = "/".join(parts[4:]) if len(parts) > 4 else ""
+            from .acp_setup import get_auth_status, get_install_status
+            from .providers_api import ProviderError
+
+            try:
+                if action == "install":
+                    job = get_install_status(
+                        agent_id,
+                        str(query_params.get("job_id") or ""),
+                    )
+                    if job is None:
+                        self.send_error(404, "no install job for this agent")
+                        return
+                    self._write_json({"ok": True, "job": job}, 200)
+                    return
+                if action == "auth/status":
+                    session = get_auth_status(
+                        agent_id,
+                        str(query_params.get("session_id") or ""),
+                    )
+                    self._write_json({"ok": True, "session": session}, 200)
+                    return
+            except ProviderError as exc:
+                self.send_error(exc.status, exc.message)
+                return
+            except Exception as exc:
+                self.send_error(500, f"agent setup status failed: {exc}")
+                return
+            self.send_error(404, "unknown agent setup action")
+            return
+
         if path == "/v1/providers/agents":
             if not _check_secret(self, self.relay_secret, query_params):
                 self.send_error(401, "unauthorized")
@@ -5054,6 +5169,14 @@ class _RelayHTTPServer(ThreadingHTTPServer):
             from .providers_api import wait_for_discovery
 
             wait_for_discovery(timeout=5.0)
+        except Exception:
+            pass
+        # ACP install/auth children own PTY fds — terminate them with the
+        # server so no shell or master fd ever leaks past shutdown.
+        try:
+            from .acp_setup import shutdown_acp_setup
+
+            shutdown_acp_setup()
         except Exception:
             pass
         super().shutdown()

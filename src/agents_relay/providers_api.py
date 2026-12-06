@@ -49,6 +49,7 @@ _ALLOWED_PROVIDER_SECRET_KEYS = frozenset({
     "LMSTUDIO_API_KEY",
     "OLLAMA_API_KEY",
     "AGENTS_ACP_API_KEY",
+    "WINDSURF_API_KEY",
 })
 
 
@@ -511,34 +512,6 @@ def provider_rows(
     return out
 
 
-_ACP_AGENT_CANDIDATES = (
-    {
-        "id": "devin",
-        "provider_name": "acp.devin",
-        "label": "Devin CLI",
-        "command": "devin acp",
-        "binary": "devin",
-        "description": "Local Devin CLI over ACP (uses your devin auth login)",
-    },
-    {
-        "id": "claude",
-        "provider_name": "acp.claude",
-        "label": "Claude Code (ACP)",
-        "command": "claude-code-acp",
-        "binary": "claude-code-acp",
-        "description": "Claude Code ACP adapter",
-    },
-    {
-        "id": "codex",
-        "provider_name": "acp.codex",
-        "label": "Codex CLI (ACP)",
-        "command": "codex acp",
-        "binary": "codex",
-        "description": "OpenAI Codex CLI over ACP",
-    },
-)
-
-
 _AGENT_DETECT_TTL_SEC = 30.0
 
 
@@ -556,6 +529,13 @@ def _resolve_agent_exe_cached(binary: str, *, refresh: bool = False) -> str | No
 
 def acp_agent_candidates(*, refresh: bool = False) -> list[dict[str, Any]]:
     """Curated ACP CLI detection rows; read-only and secret-free."""
+    from .acp_setup import (
+        CURATED_ACP_SPECS,
+        auth_kind_for,
+        check_auth_status,
+        install_blocked_reason,
+    )
+
     try:
         from runner.providers import list_providers
 
@@ -567,12 +547,30 @@ def acp_agent_candidates(*, refresh: bool = False) -> list[dict[str, Any]]:
     except Exception:
         configured = set()
     rows: list[dict[str, Any]] = []
-    for spec in _ACP_AGENT_CANDIDATES:
-        row = dict(spec)
+    for spec in CURATED_ACP_SPECS.values():
+        row = {
+            "id": spec["id"],
+            "provider_name": spec["provider_name"],
+            "label": spec["label"],
+            "command": spec["command"],
+            "binary": spec["binary"],
+            "description": spec["description"],
+        }
         resolved = _resolve_agent_exe_cached(str(spec["binary"]), refresh=refresh)
+        if not resolved:
+            for alt in spec.get("alt_binaries") or ():
+                resolved = _resolve_agent_exe_cached(str(alt), refresh=refresh)
+                if resolved:
+                    break
         row["installed"] = bool(resolved)
         row["resolved_path"] = resolved
         row["configured"] = str(spec["provider_name"]) in configured
+        blocked = install_blocked_reason(spec)
+        row["can_install"] = not blocked
+        row["install_blocked_reason"] = blocked
+        row["auth_kind"] = auth_kind_for(spec, resolved=resolved or "")
+        row["api_key_env"] = spec["api_key_env"]
+        row["authenticated"] = check_auth_status(spec["id"], resolved=resolved) if resolved else None
         rows.append(row)
     return rows
 

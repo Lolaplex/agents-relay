@@ -374,6 +374,11 @@ class TestAgentsEndpoint:
                     "resolved_path",
                     "configured",
                     "description",
+                    "authenticated",
+                    "auth_kind",
+                    "api_key_env",
+                    "can_install",
+                    "install_blocked_reason",
                 }
 
             _write_provider(tmp_path, "acp.devin", "acp-agent", command="devin acp")
