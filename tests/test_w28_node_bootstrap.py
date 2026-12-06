@@ -333,9 +333,12 @@ class TestResolveFallback(unittest.TestCase):
         from agents_relay.acp import _fallback_cli_dirs
         if os.name == "nt":
             self.skipTest("posix-only fallback")
-        dirs = _fallback_cli_dirs()
-        expected = os.path.join(os.path.expanduser("~"), ".local", "bin")
-        self.assertIn(expected, dirs)
+        with tempfile.TemporaryDirectory() as tmp:
+            expected = os.path.join(tmp, ".local", "bin")
+            os.makedirs(expected, exist_ok=True)
+            with patch.dict(os.environ, {"HOME": tmp}):
+                dirs = _fallback_cli_dirs()
+            self.assertIn(expected, dirs)
 
 
 if __name__ == "__main__":
