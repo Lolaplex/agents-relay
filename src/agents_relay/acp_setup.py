@@ -131,9 +131,9 @@ def agent_spec(agent_id: str) -> dict[str, Any]:
 
 
 def _resolve_exe(binary: str, *, refresh: bool = False) -> str | None:
-    from .acp import resolve_agent_exe
+    from .providers_api import _resolve_agent_exe_cached
 
-    return resolve_agent_exe(binary)
+    return _resolve_agent_exe_cached(binary, refresh=refresh)
 
 
 def resolve_spec_exe(spec: dict[str, Any], *, refresh: bool = False) -> str | None:
@@ -163,22 +163,27 @@ def can_install(spec: dict[str, Any]) -> bool:
     return not install_blocked_reason(spec)
 
 
-def auth_kind_for(spec: dict[str, Any]) -> str:
+def auth_kind_for(spec: dict[str, Any], *, resolved: str | None = None) -> str:
     """Effective auth kind on this host: CLI login flow when the auth binary
-    exists, else the api_key fallback for agents that declare one."""
-    auth_exe = _resolve_exe(str(spec.get("auth_binary") or spec["binary"]))
-    if auth_exe:
-        return str(spec["auth_kind_windows"] if _windows() else spec["auth_kind_posix"])
+    exists, else the api_key fallback for agents that declare one. Agents that
+    are not installed at all skip the auth-binary probe — the kind only
+    matters post-install, and the install flow invalidates the exe cache."""
+    if resolved is None:
+        resolved = resolve_spec_exe(spec) or ""
+    if resolved:
+        auth_exe = _resolve_exe(str(spec.get("auth_binary") or spec["binary"]))
+        if auth_exe:
+            return str(spec["auth_kind_windows"] if _windows() else spec["auth_kind_posix"])
     if spec.get("auth_fallback_kind"):
         return str(spec["auth_fallback_kind"])
     return str(spec["auth_kind_windows"] if _windows() else spec["auth_kind_posix"])
 
 
-def check_auth_status(agent_id: str) -> bool | None:
+def check_auth_status(agent_id: str, *, resolved: str | None = None) -> bool | None:
     """Best-effort auth probe: True/False when verifiable, None when unknown."""
     spec = agent_spec(agent_id)
     if spec["id"] == "devin":
-        exe = resolve_spec_exe(spec)
+        exe = resolved or resolve_spec_exe(spec)
         if not exe:
             return False
         try:

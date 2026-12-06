@@ -568,9 +568,9 @@ def acp_agent_candidates(*, refresh: bool = False) -> list[dict[str, Any]]:
         blocked = install_blocked_reason(spec)
         row["can_install"] = not blocked
         row["install_blocked_reason"] = blocked
-        row["auth_kind"] = auth_kind_for(spec)
+        row["auth_kind"] = auth_kind_for(spec, resolved=resolved or "")
         row["api_key_env"] = spec["api_key_env"]
-        row["authenticated"] = check_auth_status(spec["id"]) if resolved else None
+        row["authenticated"] = check_auth_status(spec["id"], resolved=resolved) if resolved else None
         rows.append(row)
     return rows
 
