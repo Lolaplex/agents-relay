@@ -3,14 +3,83 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
+import tempfile
+import threading
+import time
 import unittest
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.client import HTTPConnection
+from pathlib import Path
 from unittest.mock import patch
 
 from agents_relay.config import RelayConfig
 from agents_relay.http_adapter import serve_http
 from agents_relay.loop_client import LOOP_TRAILER_MARKER, parse_loop_stdout, run_loop_turn
+from agents_relay.turn import StreamEvent, iter_loop_stream, turn_params_from_body
+from agents_relay.webhooks import handle_webhook
+
+_ISOLATED_TMP = tempfile.TemporaryDirectory()
+
+
+def setUpModule():
+    tmp = _ISOLATED_TMP.name
+    os.environ["AGENTS_HOST_DIR"] = os.path.join(tmp, "host")
+    os.environ["AGENTS_TRACES_DIR"] = os.path.join(tmp, "traces")
+
+
+def tearDownModule():
+    for key in ("AGENTS_HOST_DIR", "AGENTS_TRACES_DIR"):
+        os.environ.pop(key, None)
+    _ISOLATED_TMP.cleanup()
+
+
+def _test_config(**overrides) -> RelayConfig:
+    base = dict(
+        loop_cmd=(sys.executable, "-c", "print('skip')"),
+        loop_provider="echo",
+        relay_secret="expected",
+        telegram_bot_token="",
+        telegram_allowed_chat_ids=(),
+        relay_host="127.0.0.1",
+        relay_port=0,
+        telegram_poll_timeout=1,
+        webhook_secret="whsec",
+        board_url="",
+        board_project="",
+        board_key_slug="",
+    )
+    base.update(overrides)
+    return RelayConfig(**base)
+
+
+class TestLoopCmdSplit(unittest.TestCase):
+    def test_plain_command_splits(self):
+        with patch.dict("os.environ", {"LOOP_CMD": "python -m runner.loop"}, clear=False):
+            self.assertEqual(
+                RelayConfig.from_env().loop_cmd, ("python", "-m", "runner.loop")
+            )
+
+    def test_quoted_program_path_survives(self):
+        raw = "'C:/Program Files/Python/python.exe' -m klanker.turn --system 'C:/a b/s.txt'"
+        with patch.dict("os.environ", {"LOOP_CMD": raw}, clear=False):
+            self.assertEqual(
+                RelayConfig.from_env().loop_cmd,
+                (
+                    "C:/Program Files/Python/python.exe",
+                    "-m",
+                    "klanker.turn",
+                    "--system",
+                    "C:/a b/s.txt",
+                ),
+            )
+
+    def test_empty_command_falls_back(self):
+        with patch.dict("os.environ", {"LOOP_CMD": "   "}, clear=False):
+            self.assertEqual(
+                RelayConfig.from_env().loop_cmd, ("python", "-m", "runner.loop")
+            )
 
 
 class TestTrailerParse(unittest.TestCase):
@@ -21,8 +90,24 @@ class TestTrailerParse(unittest.TestCase):
         parsed = parse_loop_stdout(stdout)
         self.assertEqual(parsed["reply"], "hello")
         self.assertEqual(parsed["session"], "ses_x")
-        self.assertEqual(parsed["user_id"], "u_y")
-        self.assertEqual(parsed["alias"], "telegram:1")
+
+
+class TestTurnParams(unittest.TestCase):
+    def test_turn_params_from_body(self):
+        params = turn_params_from_body(
+            {
+                "channel": "overlay",
+                "user": "fabian",
+                "text": "hi",
+                "provider": "echo",
+                "persona": "default",
+                "project": "demo",
+            }
+        )
+        self.assertEqual(params.channel, "overlay")
+        self.assertEqual(params.provider, "echo")
+        self.assertEqual(params.persona, "default")
+        self.assertEqual(params.project, "demo")
 
 
 class TestLoopSubprocess(unittest.TestCase):
@@ -36,24 +121,22 @@ class TestLoopSubprocess(unittest.TestCase):
             stdout: str = fake_stdout
             stderr: str = ""
 
-        cfg = RelayConfig(
-            loop_cmd=("python", "-c", "print('skip')"),
-            loop_provider="echo",
-            relay_secret="sekrit",
-            telegram_bot_token="",
-            telegram_allowed_chat_ids=(),
-            relay_host="127.0.0.1",
-            relay_port=0,
-            telegram_poll_timeout=1,
-        )
+        cfg = _test_config(relay_secret="sekrit")
         with patch("agents_relay.loop_client.subprocess.run", return_value=FakeProc()):
-            result = run_loop_turn(channel="http", user="u", message="ping", config=cfg)
+            result = run_loop_turn(
+                channel="http",
+                user="u",
+                message="ping",
+                config=cfg,
+                provider="scripted.tool",
+                persona="default",
+            )
         self.assertEqual(result.reply, "pong")
         self.assertEqual(result.session, "s1")
 
     def test_timeout_reply_hides_command(self):
         cfg = RelayConfig(
-            loop_cmd=("python", "-c", "import time; time.sleep(30)"),
+            loop_cmd=(sys.executable, "-c", "import time; time.sleep(30)"),
             loop_provider="echo",
             relay_secret="",
             telegram_bot_token="",
@@ -77,34 +160,33 @@ class TestLoopSubprocess(unittest.TestCase):
 
 
 class TestHttpTurn(unittest.TestCase):
-    def test_v1_turn_auth(self):
-        cfg = RelayConfig(
-            loop_cmd=("python", "-m", "runner.loop"),
-            loop_provider="echo",
-            relay_secret="expected",
-            telegram_bot_token="",
-            telegram_allowed_chat_ids=(),
-            relay_host="127.0.0.1",
-            relay_port=0,
-            telegram_poll_timeout=1,
-        )
+    def test_v1_turn_auth_and_provider(self):
+        cfg = _test_config()
+        turn_calls = []
 
         def fake_turn(**kwargs):
             from agents_relay.loop_client import LoopTurnResult
 
-            return LoopTurnResult(reply="ok", session="", user_id="", alias="", returncode=0, stderr="")
+            turn_calls.append(kwargs)
+            return LoopTurnResult(reply="ok", session="ses_1", user_id="u_1", alias="", returncode=0, stderr="")
 
         server = serve_http(cfg, on_turn=fake_turn)
-        server.server_port  # type: ignore[attr-defined]
         host, port = server.server_address  # type: ignore[misc]
         server_thread = __import__("threading").Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
         try:
+            body = json.dumps(
+                {
+                    "channel": "http",
+                    "user": "t",
+                    "text": "hi",
+                    "provider": "echo",
+                    "persona": "default",
+                }
+            )
             conn = HTTPConnection(host, port, timeout=5)
-            body = json.dumps({"channel": "http", "user": "t", "text": "hi"})
             conn.request("POST", "/v1/turn", body=body, headers={"Content-Type": "application/json"})
-            resp = conn.getresponse()
-            self.assertEqual(resp.status, 401)
+            self.assertEqual(conn.getresponse().status, 401)
 
             conn = HTTPConnection(host, port, timeout=5)
             conn.request(
@@ -118,6 +200,8 @@ class TestHttpTurn(unittest.TestCase):
             data = json.loads(resp.read().decode())
             self.assertEqual(data["reply"], "ok")
             self.assertFalse(data["notified"])
+            self.assertEqual(turn_calls[0].get("provider"), "echo")
+            self.assertEqual(turn_calls[0].get("persona"), "default")
 
             # Test /v1/alert with notification mocking
             with patch("agents_relay.telegram_adapter.send_message") as mock_send:
@@ -156,7 +240,7 @@ class TestHttpTurn(unittest.TestCase):
             server.shutdown()
             server_thread.join(timeout=2)
 
-    def test_process_update_edits_message(self):
+    def test_process_update_replaces_thinking_with_reply(self):
         from agents_relay.telegram_adapter import process_update
         from agents_relay.loop_client import LoopTurnResult
 
@@ -178,7 +262,8 @@ class TestHttpTurn(unittest.TestCase):
             }
         }
         with patch("agents_relay.telegram_adapter.send_message", return_value={"result": {"message_id": 99}}) as mock_send:
-            with patch("agents_relay.telegram_adapter.edit_message") as mock_edit:
+            with patch("agents_relay.telegram_adapter.edit_message"), \
+                    patch("agents_relay.telegram_adapter.delete_message") as mock_delete:
                 def fake_turn(*args, **kwargs):
                     if "on_status" in kwargs and kwargs["on_status"]:
                         kwargs["on_status"]("running mcp.terminal...")
@@ -192,13 +277,37 @@ class TestHttpTurn(unittest.TestCase):
                     )
 
                 process_update(fake_update, config=cfg, on_turn=fake_turn)
-                mock_send.assert_called_once()
-                self.assertGreaterEqual(mock_edit.call_count, 1)
-                self.assertIn("Echo: test message", mock_edit.call_args[0][3])
+                mock_delete.assert_called_once_with("fake_bot_token", 12345, 99)
+                self.assertIn("Echo: test message", mock_send.call_args[0][2])
 
 
 
 class TestTelegramFormat(unittest.TestCase):
+    def test_digest_refs_never_reach_telegram(self):
+        from agents_relay.telegram_format import (
+            format_telegram_html,
+            split_telegram_html,
+            visible_reply,
+        )
+
+        reply = visible_reply('analysis…\n<ref digest="deadbeef0123" chars="9000"/>')
+        self.assertNotIn("digest", reply)
+        self.assertIn("analysis", reply)
+        reply = visible_reply(
+            'only <stdio evicted="1" truncated="1" digest="cafe" chars="5000"/> here'
+        )
+        self.assertNotIn("digest", reply)
+        long_html = format_telegram_html(
+            "para one.\n\n" + "x" * 9000 + '\n<ref digest="d1" chars="8000"/>'
+        )
+        parts = split_telegram_html(long_html)
+        self.assertGreater(len(parts), 1)
+        for part in parts:
+            from agents_relay.telegram_format import utf16_len
+
+            self.assertLessEqual(utf16_len(part), 4096)
+            self.assertNotIn("digest", part)
+
     def test_format_with_traces_and_links(self):
         from agents_relay.telegram_format import format_telegram_html
 
@@ -383,6 +492,18 @@ class TestTelegramFormat(unittest.TestCase):
             self.assertEqual(status_html(""), "<i>Einen Moment …</i>")
         self.assertNotIn("[*]", status_html(running))
 
+    def test_humanize_status_drops_machine_noise(self):
+        from agents_relay.telegram_format import humanize_status
+
+        self.assertEqual(
+            humanize_status("/usr/local/lib/python3.12/site-packages/klanker/turn.py:44: "
+                            "UserWarning: domain env overrides are test/debug only"),
+            "",
+        )
+        self.assertEqual(humanize_status('  File "/x/runner/loop.py", line 10, in run'), "")
+        self.assertEqual(humanize_status("Traceback (most recent call last):"), "")
+        self.assertEqual(humanize_status("ValueError: unknown workspace"), "")
+
     def test_empty_final_never_whitespace(self):
         from agents_relay.telegram_format import format_telegram_html
 
@@ -547,7 +668,8 @@ class TestTelegramAdapterResilience(unittest.TestCase):
             return LoopTurnResult(reply="Answer", session="s", user_id="u", alias="a", returncode=0, stderr="")
 
         with patch("agents_relay.telegram_adapter.send_message", return_value={"result": {"message_id": 99}}):
-            with patch("agents_relay.telegram_adapter.edit_message"):
+            with patch("agents_relay.telegram_adapter.edit_message"), \
+                    patch("agents_relay.telegram_adapter.delete_message"):
                 process_update(fake_update, config=cfg, on_turn=fake_turn)
 
         self.assertEqual(received_msg, ["Photo caption question"])
@@ -596,7 +718,7 @@ class TestInject(unittest.TestCase):
         self.assertEqual(inj_kw["chat_id"], 12345)
         self.assertEqual(inj_kw["text"], "hello from inject")
 
-    def test_inject_edits_thinking_then_final(self):
+    def test_inject_deletes_thinking_then_final(self):
         from agents_relay.loop_client import LoopTurnResult
         from agents_relay.telegram_adapter import inject_text
 
@@ -620,7 +742,8 @@ class TestInject(unittest.TestCase):
             "agents_relay.telegram_adapter.send_message",
             return_value={"result": {"message_id": 77}},
         ) as mock_send:
-            with patch("agents_relay.telegram_adapter.edit_message") as mock_edit:
+            with patch("agents_relay.telegram_adapter.edit_message"), \
+                    patch("agents_relay.telegram_adapter.delete_message") as mock_delete:
                 result = inject_text(
                     chat_id=12345, text="was steht diese woche an?", config=cfg, on_turn=fake_turn
                 )
@@ -628,9 +751,8 @@ class TestInject(unittest.TestCase):
         self.assertEqual(result.reply, "Calendar empty.")
         self.assertEqual(seen[0]["channel"], "telegram")
         self.assertEqual(seen[0]["user"], "12345")
-        mock_send.assert_called_once()
-        self.assertGreaterEqual(mock_edit.call_count, 1)
-        self.assertIn("Calendar empty.", mock_edit.call_args[0][3])
+        mock_delete.assert_called_once_with("fake_bot_token", 12345, 77)
+        self.assertIn("Calendar empty.", mock_send.call_args[0][2])
 
     def test_inject_denylist(self):
         from agents_relay.telegram_adapter import inject_text
@@ -668,7 +790,8 @@ class TestInject(unittest.TestCase):
                 "agents_relay.telegram_adapter.send_message",
                 return_value={"result": {"message_id": 1}},
             ):
-                with patch("agents_relay.telegram_adapter.edit_message"):
+                with patch("agents_relay.telegram_adapter.edit_message"), \
+                        patch("agents_relay.telegram_adapter.delete_message"):
                     conn = HTTPConnection(host, port, timeout=5)
                     body = json.dumps({"user": 12345, "text": "hi"})
                     conn.request("POST", "/v1/inject", body=body, headers={"Content-Type": "application/json"})
@@ -765,7 +888,8 @@ class TestInject(unittest.TestCase):
                 "agents_relay.telegram_adapter.send_message",
                 return_value={"result": {"message_id": 1}},
             ):
-                with patch("agents_relay.telegram_adapter.edit_message"):
+                with patch("agents_relay.telegram_adapter.edit_message"), \
+                        patch("agents_relay.telegram_adapter.delete_message"):
                     # 1. Query secret + omitted chat_id (falls back to primary allowlisted chat) + structured webhook JSON
                     conn = HTTPConnection(host, port, timeout=5)
                     webhook_body = json.dumps({
@@ -776,9 +900,12 @@ class TestInject(unittest.TestCase):
                     })
                     conn.request(
                         "POST",
-                        "/v1/inject?secret=expected&prefix=Ops+Alert",
+                        "/v1/inject?prefix=Ops+Alert",
                         body=webhook_body,
-                        headers={"Content-Type": "application/json"},
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": "Bearer expected",
+                        },
                     )
                     resp = conn.getresponse()
                     self.assertEqual(resp.status, 200)
@@ -816,10 +943,678 @@ class TestInject(unittest.TestCase):
             thread.join(timeout=2)
 
 
+class TestWebhook(unittest.TestCase):
+    def test_webhook_auth(self):
+        import hashlib, hmac
+        cfg = _test_config()
+        bad = handle_webhook("ci", {"status": "failed"}, raw_body=b"{}", secret_header="nope", config=cfg, notify_turn=False)
+        self.assertFalse(bad["ok"])
+        missing_hdr = handle_webhook("ci", {"status": "failed"}, raw_body=b"{}", secret_header="", config=cfg, notify_turn=False)
+        self.assertFalse(missing_hdr["ok"])
+        good = handle_webhook(
+            "ci",
+            {"repo": "agents-harness", "status": "failed"},
+            raw_body=b"{}",
+            secret_header="whsec",
+            config=cfg,
+            notify_turn=False,
+        )
+        self.assertTrue(good["ok"])
+        self.assertIn("CI alert", good["alert"])
+        sig = hmac.new(b"whsec", b"{}", hashlib.sha256).hexdigest()
+        signed = handle_webhook(
+            "ci", {"status": "failed"}, raw_body=b"{}", secret_header=f"sha256={sig}", config=cfg, notify_turn=False
+        )
+        self.assertTrue(signed["ok"])
+
+    def test_webhook_fails_closed_when_secret_unset(self):
+        for empty in ("", "   "):
+            cfg = _test_config(webhook_secret=empty)
+            res = handle_webhook("ci", {"status": "failed"}, raw_body=b"{}", secret_header="", config=cfg, notify_turn=False)
+            self.assertEqual(res, {"ok": False, "error": "unauthorized"})
+            res2 = handle_webhook("ci", {"status": "failed"}, raw_body=b"{}", secret_header="anything", config=cfg, notify_turn=False)
+            self.assertEqual(res2, {"ok": False, "error": "unauthorized"})
+
+
+class TestStream(unittest.TestCase):
+    def test_iter_loop_stream(self):
+        trailer = json.dumps({"session": "s1", "user_id": "u1", "alias": "a1"})
+        fake_stdout = f"hel{LOOP_TRAILER_MARKER}\n{trailer}\n"
+
+        class FakeStdout:
+            def __init__(self, data: str):
+                self._data = data
+                self._i = 0
+
+            def read(self, n: int = 1) -> str:
+                if self._i >= len(self._data):
+                    return ""
+                chunk = self._data[self._i : self._i + n]
+                self._i += n
+                return chunk
+
+        class FakeProc:
+            returncode = 0
+            stdout = FakeStdout(fake_stdout)
+            stderr = None
+
+            def poll(self):
+                return 0 if self.stdout._i >= len(fake_stdout) else None
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        from agents_relay.turn import TurnParams
+
+        params = TurnParams(channel="http", user="u", message="hi")
+        with patch("agents_relay.turn.subprocess.Popen", return_value=FakeProc()):
+            events = list(iter_loop_stream(params, config=_test_config()))
+        self.assertTrue(any(e.type == "delta" for e in events))
+        self.assertEqual(events[-1].type, "trailer")
+        self.assertEqual(events[-1].session, "s1")
+
+
+class TestDashboardApi(unittest.TestCase):
+    """Board agents-relay#12: /v1/traces, /v1/approvals, RELAY_CORS_ORIGINS."""
+
+    def _serve(self, cfg: RelayConfig) -> tuple[str, int]:
+        server = serve_http(cfg)
+        host, port = server.server_address  # type: ignore[misc]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(thread.join, 2)
+        return host, port
+
+    def _req(self, host: str, port: int, method: str, path: str,
+             body: dict | None = None, headers: dict | None = None,
+             secret: bool = True):
+        conn = HTTPConnection(host, port, timeout=10)
+        h = dict(headers or {})
+        if body is not None:
+            h.setdefault("Content-Type", "application/json")
+        if secret:
+            h.setdefault("X-Relay-Secret", "expected")
+        conn.request(
+            method, path,
+            body=json.dumps(body) if body is not None else None,
+            headers=h,
+        )
+        return conn.getresponse()
+
+    def _workspace(self, ws_id: str = "demo"):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        host_dir = Path(tmp.name) / "host"
+        self._host_dir = host_dir
+        env = patch.dict(
+            os.environ,
+            {
+                "AGENTS_HOST_DIR": str(host_dir),
+                "AGENTS_WORKSPACES_DIR": str(host_dir / "workspaces"),
+            },
+            clear=False,
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        from agents_workspace import Workspace
+
+        return Workspace.create(ws_id)
+
+    def test_traces_tail_and_session_listing(self):
+        ws = self._workspace()
+        events = [
+            {"ts": "2026-01-01T00:00:01Z", "session": "ses_a", "type": "message"},
+            {"ts": "2026-01-01T00:00:02Z", "session": "ses_b", "type": "message"},
+            {"ts": "2026-01-01T00:00:03Z", "session": "ses_a", "type": "tool_call",
+             "tool": "shell"},
+        ]
+        ws.traces.mkdir(parents=True, exist_ok=True)
+        (ws.traces / "2026-01-01.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in events) + "not-json\n",
+            encoding="utf-8")
+        host, port = self._serve(_test_config())
+
+        resp = self._req(
+            host, port, "GET",
+            "/v1/traces?workspace=demo&persona=default&session=ses_a&limit=10")
+        self.assertEqual(resp.status, 200)
+        data = json.loads(resp.read().decode())
+        self.assertEqual(len(data["lines"]), 2)
+        self.assertTrue(
+            all(json.loads(line)["session"] == "ses_a" for line in data["lines"]))
+        self.assertEqual(data["note"], "")
+
+        resp = self._req(
+            host, port, "GET", "/v1/traces?workspace=demo&session=ses_a&limit=1")
+        data = json.loads(resp.read().decode())
+        self.assertEqual(len(data["lines"]), 1)
+        self.assertEqual(json.loads(data["lines"][0])["type"], "tool_call")
+
+        # no session -> list that persona's on-disk session ids
+        sdir = ws.personas / "default" / "sessions"
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "ses_a.json").write_text("{}", encoding="utf-8")
+        resp = self._req(
+            host, port, "GET", "/v1/traces?workspace=demo&persona=default")
+        self.assertEqual(resp.status, 200)
+        data = json.loads(resp.read().decode())
+        self.assertEqual(data["sessions"], ["ses_a"])
+        self.assertEqual(data["lines"], [])
+
+    def test_traces_rejects_traversal(self):
+        self._workspace()
+        host, port = self._serve(_test_config())
+        for path in (
+            "/v1/traces?workspace=..%2Fevil",
+            "/v1/traces?workspace=demo&persona=..%2Fevil",
+            "/v1/traces?workspace=demo&session=..%2Fevil",
+        ):
+            resp = self._req(host, port, "GET", path)
+            self.assertEqual(resp.status, 400, path)
+            resp.read()
+
+    def test_dashboard_routes_require_secret(self):
+        host, port = self._serve(_test_config())
+        for method, path in (
+            ("GET", "/v1/traces"),
+            ("GET", "/v1/approvals"),
+            ("POST", "/v1/approvals/ap1"),
+        ):
+            resp = self._req(host, port, method, path, secret=False)
+            self.assertEqual(resp.status, 401, path)
+            resp.read()
+
+    def test_approvals_list_and_resolve(self):
+        ws = self._workspace()
+        cfg = _test_config()
+        from agents_relay.approvals import create_pending
+        from agents_relay.state import read_json
+
+        ws_cfg = replace(cfg, state_dir=str(ws.relay_state))
+        create_pending(ws_cfg, 0, {"id": "ap1", "tool": "shell",
+                                   "summary": "run tests"}, workspace="demo")
+        create_pending(ws_cfg, 0, {"id": "ap2", "tool": "write",
+                                   "summary": "edit file"}, workspace="demo")
+        host, port = self._serve(cfg)
+
+        resp = self._req(host, port, "GET", "/v1/approvals?workspace=demo")
+        self.assertEqual(resp.status, 200)
+        data = json.loads(resp.read().decode())
+        self.assertEqual([a["id"] for a in data["approvals"]], ["ap1", "ap2"])
+        self.assertEqual(data["approvals"][0]["tool"], "shell")
+        self.assertEqual(data["approvals"][0]["summary"], "run tests")
+        self.assertFalse((ws.relay_state / "approvals" / "ap1.json").exists())
+
+        resp = self._req(
+            host, port, "POST", "/v1/approvals/ap1?workspace=demo",
+            {"allow": "yes"})
+        self.assertEqual(resp.status, 400)
+        resp.read()
+
+        resp = self._req(
+            host, port, "POST", "/v1/approvals/ap1?workspace=demo",
+            {"allow": True})
+        self.assertEqual(resp.status, 200)
+        data = json.loads(resp.read().decode())
+        self.assertEqual(data["status"], "approved")
+        rec = read_json(self._host_dir / "run" / "approvals" / "ap1.json")
+        self.assertEqual(rec["status"], "approved")
+
+        resp = self._req(host, port, "GET", "/v1/approvals?workspace=demo")
+        data = json.loads(resp.read().decode())
+        self.assertEqual([a["id"] for a in data["approvals"]], ["ap2"])
+
+        # already decided -> 404; deny path writes the same decision file
+        resp = self._req(
+            host, port, "POST", "/v1/approvals/ap1?workspace=demo",
+            {"allow": False})
+        self.assertEqual(resp.status, 404)
+        resp.read()
+        resp = self._req(
+            host, port, "POST", "/v1/approvals/ap2?workspace=demo",
+            {"allow": False})
+        self.assertEqual(resp.status, 200)
+        resp.read()
+        rec = read_json(self._host_dir / "run" / "approvals" / "ap2.json")
+        self.assertEqual(rec["status"], "denied")
+
+    def test_http_turn_approval_request_wait_and_token_lifecycle(self):
+        from agents_relay.approvals import (
+            hash_approval_token,
+            mint_approval_token,
+            revoke_approval_token,
+            run_http_approve,
+        )
+        from agents_relay.state import read_json
+        from agents_workspace import Host
+
+        ws = self._workspace("demo")
+        Host.from_env().create("other")
+        cfg = _test_config(
+            telegram_bot_token="bot-tok",
+            telegram_allowed_chat_ids=(12345,),
+            approver="12345",
+        )
+        host, port = self._serve(cfg)
+        token, thash = mint_approval_token("demo")
+        other_token, _ = mint_approval_token("other")
+        self.assertTrue((self._host_dir / "run" / "approvals" / "tokens" / f"{thash}.json").is_file())
+
+        # Missing or invalid token -> 401
+        r = self._req(host, port, "POST", "/v1/approvals/request",
+                      {"id": "req-unauth", "tool": "shell", "summary": "ls"}, secret=False)
+        self.assertEqual(r.status, 401)
+        r.read()
+        r = self._req(host, port, "POST", "/v1/approvals/request",
+                      {"id": "req-bad", "tool": "shell", "summary": "ls"},
+                      headers={"Authorization": "Bearer wrong-token"}, secret=False)
+        self.assertEqual(r.status, 401)
+        r.read()
+
+        # Cross-workspace request -> 403
+        r = self._req(host, port, "POST", "/v1/approvals/request",
+                      {"id": "req-xws", "workspace": "other", "tool": "shell", "summary": "ls"},
+                      headers={"Authorization": f"Bearer {token}"}, secret=False)
+        self.assertEqual(r.status, 403)
+        r.read()
+
+        # Full round-trip with Telegram dispatch + operator WebUI decision
+        req_payload = {
+            "id": "req-http-1",
+            "session": "ses_1",
+            "user": "12345",
+            "workspace": "demo",
+            "tool": "mcp.terminal.run",
+            "args": {"cmd": "ls"},
+            "summary": "run ls",
+            "timeout": 5,
+        }
+        with patch("agents_relay.telegram_adapter.send_message", return_value={"ok": True}) as tg_sent:
+            holder: dict[str, object] = {}
+
+            def _waiter() -> None:
+                code, note = run_http_approve(
+                    f"http://{host}:{port}", token, req_payload, 5.0,
+                    workspace="demo", poll_slice=0.5,
+                )
+                holder["code"] = code
+                holder["note"] = note
+
+            th = threading.Thread(target=_waiter, daemon=True)
+            th.start()
+
+            ap_file = self._host_dir / "run" / "approvals" / "req-http-1.json"
+            deadline = time.time() + 3
+            while time.time() < deadline and not ap_file.is_file():
+                time.sleep(0.02)
+            self.assertTrue(ap_file.is_file())
+            self.assertFalse((ws.relay_state / "approvals" / "req-http-1.json").exists())
+            rec = read_json(ap_file)
+            self.assertEqual(rec["workspace"], "demo")
+            self.assertEqual(rec["token_hash"], hash_approval_token(token))
+            deadline = time.time() + 3
+            while time.time() < deadline and not tg_sent.called:
+                time.sleep(0.02)
+            tg_sent.assert_called()
+
+            r_dup = self._req(
+                host, port, "POST", "/v1/approvals/request", req_payload,
+                headers={"Authorization": f"Bearer {token}"}, secret=False,
+            )
+            self.assertEqual(r_dup.status, 200)
+            dup = json.loads(r_dup.read().decode())
+            self.assertEqual(dup["status"], "pending")
+
+            # Different turn's token cannot wait on this approval id -> 403
+            r_other = self._req(
+                host, port, "GET", "/v1/approvals/req-http-1/wait?timeout=1",
+                headers={"Authorization": f"Bearer {other_token}"}, secret=False,
+            )
+            self.assertEqual(r_other.status, 403)
+            r_other.read()
+
+            # Wrong workspace on operator POST -> 403
+            r_wrong_ws = self._req(
+                host, port, "POST", "/v1/approvals/req-http-1?workspace=other",
+                {"allow": True},
+            )
+            self.assertEqual(r_wrong_ws.status, 403)
+            r_wrong_ws.read()
+
+            # Operator resolves on right workspace -> wait thread unblocks
+            r_ok = self._req(
+                host, port, "POST", "/v1/approvals/req-http-1?workspace=demo",
+                {"allow": True},
+            )
+            self.assertEqual(r_ok.status, 200)
+            r_ok.read()
+            th.join(timeout=3)
+            self.assertEqual(holder.get("code"), 0)
+            self.assertEqual(holder.get("note"), "approved")
+
+        # Timeout finalization + token revocation
+        code_to, note_to = run_http_approve(
+            f"http://{host}:{port}", token,
+            {"id": "req-http-timeout", "tool": "shell", "summary": "slow", "user": "local"},
+            0.25, workspace="demo", poll_slice=0.25,
+        )
+        self.assertEqual((code_to, note_to), (2, "timeout"))
+        self.assertEqual(
+            read_json(self._host_dir / "run" / "approvals" / "req-http-timeout.json")["status"],
+            "timeout",
+        )
+
+        revoke_approval_token(token)
+        self.assertFalse((self._host_dir / "run" / "approvals" / "tokens" / f"{thash}.json").exists())
+        r_revoked = self._req(
+            host, port, "POST", "/v1/approvals/request",
+            {"id": "req-after-revoke", "workspace": "demo", "tool": "shell", "summary": "x"},
+            headers={"Authorization": f"Bearer {token}"}, secret=False,
+        )
+        self.assertEqual(r_revoked.status, 401)
+        r_revoked.read()
+
+    def test_turn_approval_env_lifecycle_and_telegram_isolation(self):
+        from agents_relay.approvals import hash_approval_token, verify_approval_token
+        from agents_relay.turn import _container_rewrite, turn_approval_env
+
+        self._workspace("demo")
+        cfg = replace(_test_config(relay_port=8787), relay_url="http://127.0.0.1:8787")
+        seen_tok = ""
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "top-secret-tg"}, clear=False):
+            os.environ.pop("AGENTS_RELAY_URL", None)
+            os.environ.pop("AGENTS_APPROVAL_TOKEN", None)
+            with turn_approval_env("demo", config=cfg) as extra:
+                seen_tok = extra["AGENTS_APPROVAL_TOKEN"]
+                self.assertEqual(extra["AGENTS_RELAY_URL"], "http://127.0.0.1:8787")
+                self.assertTrue(len(seen_tok) >= 32)
+                self.assertIsNotNone(verify_approval_token(seen_tok, workspace="demo"))
+                tok_file = self._host_dir / "run" / "approvals" / "tokens" / f"{hash_approval_token(seen_tok)}.json"
+                self.assertTrue(tok_file.is_file())
+                _, child_env, _ = _container_rewrite(["echo"], "demo", "", extra_env=extra)
+                assert child_env is not None
+                self.assertNotIn("TELEGRAM_BOT_TOKEN", child_env)
+                self.assertEqual(child_env["AGENTS_APPROVAL_TOKEN"], seen_tok)
+                self.assertEqual(child_env["AGENTS_RELAY_URL"], "http://127.0.0.1:8787")
+            self.assertIsNone(verify_approval_token(seen_tok, workspace="demo"))
+            self.assertFalse((self._host_dir / "run" / "approvals" / "tokens" / f"{hash_approval_token(seen_tok)}.json").exists())
+
+    def test_cors_off_by_default(self):
+        self._workspace()
+        host, port = self._serve(_test_config())
+        origin = {"Origin": "https://dash.example.com"}
+        resp = self._req(
+            host, port, "GET", "/v1/traces?workspace=demo&session=ses_a",
+            headers=origin)
+        self.assertEqual(resp.status, 200)
+        self.assertIsNone(resp.getheader("Access-Control-Allow-Origin"))
+        resp.read()
+        resp = self._req(
+            host, port, "OPTIONS", "/v1/turn", headers=origin, secret=False)
+        self.assertEqual(resp.status, 404)
+        self.assertIsNone(resp.getheader("Access-Control-Allow-Origin"))
+        resp.read()
+
+    def test_cors_allowlist_and_preflight(self):
+        self._workspace()
+        host, port = self._serve(
+            _test_config(cors_origins=("https://dash.example.com",)))
+        origin = {"Origin": "https://dash.example.com"}
+        resp = self._req(
+            host, port, "GET", "/v1/traces?workspace=demo&session=ses_a",
+            headers=origin)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("Access-Control-Allow-Origin"),
+                         "https://dash.example.com")
+        resp.read()
+
+        # /health echoes the allowlist — dashboards poll it cross-origin
+        resp = self._req(
+            host, port, "GET", "/health", headers=origin, secret=False)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("Access-Control-Allow-Origin"),
+                         "https://dash.example.com")
+        resp.read()
+
+        # other non-/v1 routes stay clean even for an allowed origin
+        resp = self._req(
+            host, port, "GET", "/", headers=origin, secret=False)
+        self.assertIsNone(resp.getheader("Access-Control-Allow-Origin"))
+        resp.read()
+
+        # unlisted origin gets no CORS headers
+        resp = self._req(
+            host, port, "GET", "/v1/traces?workspace=demo&session=ses_a",
+            headers={"Origin": "https://evil.example.com"})
+        self.assertIsNone(resp.getheader("Access-Control-Allow-Origin"))
+        resp.read()
+
+        resp = self._req(
+            host, port, "OPTIONS", "/v1/turn",
+            headers={**origin,
+                     "Access-Control-Request-Headers": "x-relay-secret, content-type"},
+            secret=False)
+        self.assertEqual(resp.status, 204)
+        self.assertEqual(resp.getheader("Access-Control-Allow-Origin"),
+                         "https://dash.example.com")
+        self.assertIn("GET", resp.getheader("Access-Control-Allow-Methods"))
+        self.assertIn("x-relay-secret",
+                      resp.getheader("Access-Control-Allow-Headers"))
+        resp.read()
+
+        resp = self._req(
+            host, port, "OPTIONS", "/v1/turn",
+            headers={"Origin": "https://evil.example.com"}, secret=False)
+        self.assertEqual(resp.status, 404)
+        self.assertIsNone(resp.getheader("Access-Control-Allow-Origin"))
+        resp.read()
+
+    def test_cors_tauri_origin_implicit(self):
+        # Tauri webview origins are always echoed on /v1/* so the bundled
+        # desktop shell works against any relay, adopted or spawned.
+        self._workspace()
+        host, port = self._serve(_test_config())
+        for tauri_origin in (
+                "tauri://localhost", "http://tauri.localhost"):
+            resp = self._req(
+                host, port, "GET", "/v1/traces?workspace=demo&session=ses_a",
+                headers={"Origin": tauri_origin})
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.getheader("Access-Control-Allow-Origin"),
+                             tauri_origin)
+            resp.read()
+            resp = self._req(
+                host, port, "OPTIONS", "/v1/turn",
+                headers={"Origin": tauri_origin}, secret=False)
+            self.assertEqual(resp.status, 204)
+            resp.read()
+
+    def test_cors_origins_from_env(self):
+        with patch.dict(
+                "os.environ",
+                {"RELAY_CORS_ORIGINS": "https://a.example.com, https://b.example.com"},
+                clear=False):
+            self.assertEqual(
+                RelayConfig.from_env().cors_origins,
+                ("https://a.example.com", "https://b.example.com"),
+            )
+        with patch.dict("os.environ", {"RELAY_CORS_ORIGINS": ""}, clear=False):
+            self.assertEqual(RelayConfig.from_env().cors_origins, ())
+
+class TestMemberRoleAuthz(unittest.TestCase):
+    """ws members.json grants chat access before the env allowlist."""
+
+    def setUp(self):
+        from pathlib import Path as _P
+
+        self._tmp = tempfile.TemporaryDirectory()
+        root = _P(self._tmp.name)
+        self._env = patch.dict(
+            os.environ,
+            {
+                "AGENTS_HOST_DIR": str(root / "host"),
+                "AGENTS_WORKSPACE": "demo",
+            },
+        )
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        self.addCleanup(self._tmp.cleanup)
+        from agents_workspace import Host
+
+        self.ws = Host(dir=root / "host").create("demo")
+
+    def _cfg(self, allowed=()):
+        return _test_config(telegram_allowed_chat_ids=allowed)
+
+    def test_member_chat_id_is_not_identity_or_room_grant(self):
+        from agents_workspace.members import write_members
+        from agents_relay.telegram_adapter import chat_allowed
+
+        write_members(self.ws, [{"id": "999", "role": "member"}])
+        self.assertFalse(chat_allowed(999, self._cfg(allowed=())))
+
+    def test_nonmember_falls_back_to_env_list(self):
+        from agents_relay.telegram_adapter import chat_allowed
+
+        self.assertFalse(chat_allowed(999, self._cfg(allowed=())))
+        self.assertTrue(chat_allowed(999, self._cfg(allowed=(999,))))
+
+
+class TestWave1SecurityHardening(unittest.TestCase):
+    def test_v1_rejects_query_param_secret_and_token(self):
+        cfg = _test_config()
+        srv = serve_http(cfg)
+        host, port = srv.server_address  # type: ignore[misc]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            for method, path, body in (
+                ("GET", "/v1/workspaces?token=expected", None),
+                ("GET", "/v1/workspaces?secret=expected", None),
+                ("POST", "/v1/inject?secret=expected", json.dumps({"message": "hi"})),
+            ):
+                conn = HTTPConnection(host, port, timeout=5)
+                hdrs = {"Content-Type": "application/json"} if body else {}
+                conn.request(method, path, body=body, headers=hdrs)
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 401, (method, path))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2)
+
+    def test_redact_log_text_hides_query_secrets(self):
+        from agents_relay.http_adapter import _redact_log_text
+
+        self.assertEqual(
+            _redact_log_text("GET /?token=supersecret&x=1 HTTP/1.1"),
+            "GET /?token=[REDACTED]&x=1 HTTP/1.1",
+        )
+        self.assertEqual(
+            _redact_log_text("POST /v1/turn?a=1&secret=topsecret HTTP/1.1"),
+            "POST /v1/turn?a=1&secret=[REDACTED] HTTP/1.1",
+        )
+
+    def test_gateway_client_prefs_and_loopback_bearer(self):
+        from agents_relay.client import GatewayClient
+        from agents_workspace import Host, write_secret
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefs = root / "prefs.json"
+            prefs.write_text(
+                json.dumps(
+                    {
+                        "base_url": "http://127.0.0.1:9999",
+                        "secret": "legacy-plaintext-secret",
+                        "workspace": "stale-ws",
+                        "provider": "echo",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            client = GatewayClient(
+                base_url="http://127.0.0.1:8787",
+                workspace="cli-ws",
+                prefs_path=prefs,
+            )
+            client.load_prefs(explicit={"base_url", "workspace"})
+            self.assertEqual(client.secret, "")
+            self.assertEqual(client.base_url, "http://127.0.0.1:8787")
+            self.assertEqual(client.workspace, "cli-ws")
+            self.assertEqual(client.provider, "echo")
+
+            client.secret = "ephemeral-secret"
+            client._save_prefs()
+            saved = json.loads(prefs.read_text(encoding="utf-8"))
+            self.assertNotIn("secret", saved)
+
+            host_dir = root / "host"
+            Host.open(host_dir).create("demo")
+            write_secret("RELAY_WEB_TOKEN", "vault-web-tok", host=Host.open(host_dir), scope="host")
+            with patch.dict(os.environ, {"AGENTS_HOST_DIR": str(host_dir)}, clear=False):
+                auto = GatewayClient(base_url="http://127.0.0.1:8787")
+                hdrs = auto._headers()
+                self.assertEqual(hdrs.get("Authorization"), "Bearer vault-web-tok")
+                remote = GatewayClient(base_url="https://remote.example")
+                self.assertNotIn("Authorization", remote._headers())
+
+
 if __name__ == "__main__":
     unittest.main()
 
 
+class TestSymmetricAuthAndHealth(unittest.TestCase):
+    """agents-relay#29: Bearer via RELAY_WEB_TOKEN, host_id on /health."""
 
+    def _serve(self, cfg: RelayConfig) -> tuple[str, int]:
+        server = serve_http(cfg)
+        host, port = server.server_address  # type: ignore[misc]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(thread.join, 2)
+        return host, port
 
+    def test_bearer_via_web_token_only(self):
+        # cfg built as if only RELAY_WEB_TOKEN was set (symmetric fill).
+        cfg = _test_config(relay_secret="tok123", web_token="tok123")
+        host, port = self._serve(cfg)
+        conn = HTTPConnection(host, port, timeout=10)
+        conn.request("GET", "/v1/workspaces",
+                     headers={"Authorization": "Bearer tok123"})
+        resp = conn.getresponse()
+        resp.read()
+        self.assertEqual(resp.status, 200)
+        # Falsifying: no auth -> 401.
+        conn = HTTPConnection(host, port, timeout=10)
+        conn.request("GET", "/v1/workspaces")
+        resp = conn.getresponse()
+        resp.read()
+        self.assertEqual(resp.status, 401)
 
+    def test_health_has_host_id_no_path_leak(self):
+        import tempfile
+        from unittest.mock import patch
+        from agents_workspace import Host
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"AGENTS_HOST_DIR": tmp}):
+                expected_hid = Host.open(tmp).host_id()
+                host, port = self._serve(_test_config())
+                conn = HTTPConnection(host, port, timeout=10)
+                conn.request("GET", "/health")
+                resp = conn.getresponse()
+                data = json.loads(resp.read().decode())
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(data["host_id"], expected_hid)
+                self.assertEqual(data["service"], "agents-relay")
+                self.assertEqual(data["port"], port)
+                raw = json.dumps(data)
+                self.assertNotIn(tmp, raw)
+                self.assertNotIn('"dir"', raw)

@@ -22,6 +22,23 @@ from agents_relay.loop_client import LoopTurnResult
 from agents_relay.telegram_format import split_telegram_html, utf16_len
 
 
+def _can_symlink() -> bool:
+    """Windows needs Developer Mode or admin for symlinks (WinError 1314)."""
+    if getattr(os, "symlink", None) is None:
+        return False
+    with tempfile.TemporaryDirectory() as raw:
+        tmp = Path(raw)
+        try:
+            os.symlink(tmp / "a", tmp / "b")
+        except (OSError, NotImplementedError):
+            return False
+    return True
+
+
+_SYMLINK_OK = _can_symlink()
+_SYMLINK_SKIP = "os.symlink unavailable (Windows needs Developer Mode or admin; WinError 1314)"
+
+
 def _result(reply: str = "ok") -> LoopTurnResult:
     return LoopTurnResult(reply=reply, session="s", user_id="u", alias="a", returncode=0, stderr="")
 
@@ -203,89 +220,211 @@ class TestApproval(unittest.TestCase):
 
         for decision, expected in (("1", 0), ("0", 1)):
             with tempfile.TemporaryDirectory() as tmp:
-                cfg = _cfg(Path(tmp))
-                request = dict(self._request())
-                if decision == "0":
-                    request["id"] = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-                holder: dict[str, int | str] = {}
+                with patch.dict(os.environ, {"AGENTS_HOST_DIR": tmp}, clear=False):
+                    cfg = _cfg(Path(tmp))
+                    request = dict(self._request())
+                    if decision == "0":
+                        request["id"] = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                    holder: dict[str, int | str] = {}
 
-                def _run() -> None:
-                    code, note = run_approve(
-                        chat_id=12345,
-                        timeout=5,
-                        request=request,
-                        config=cfg,
-                        poll_interval=0.05,
-                    )
-                    holder["code"] = code
-                    holder["note"] = note
+                    def _run() -> None:
+                        code, note = run_approve(
+                            chat_id=12345,
+                            timeout=5,
+                            request=request,
+                            config=cfg,
+                            poll_interval=0.05,
+                        )
+                        holder["code"] = code
+                        holder["note"] = note
 
-                with patch("agents_relay.telegram_adapter.send_message", return_value={"ok": True}) as sent:
-                    with patch("agents_relay.telegram_adapter._post_json") as posted:
-                        with patch("agents_relay.telegram_adapter.edit_message", return_value={"ok": True}):
-                            thread = threading.Thread(target=_run)
-                            thread.start()
-                            deadline = time.time() + 2
-                            path = Path(tmp) / "approvals" / f"{request['id']}.json"
-                            while time.time() < deadline and not path.is_file():
-                                time.sleep(0.02)
-                            self.assertTrue(path.is_file())
-                            handle_callback_query(
-                                {
-                                    "id": "cb-1",
-                                    "from": {"id": 12345},
-                                    "data": f"ap:{request['id']}:{decision}",
-                                    "message": {"message_id": 9, "chat": {"id": 12345}, "text": "Approval needed"},
-                                },
-                                config=cfg,
-                            )
-                            thread.join(timeout=3)
-                self.assertFalse(thread.is_alive())
-                self.assertEqual(holder["code"], expected)
-                sent.assert_called()
-                markup = sent.call_args.kwargs["reply_markup"]
-                self.assertEqual(markup["inline_keyboard"][0][0]["text"], "Approve")
-                self.assertEqual(markup["inline_keyboard"][0][1]["text"], "Deny")
-                answered = posted.call_args[0][1]["text"]
-                self.assertIn("Approved" if expected == 0 else "Denied", answered)
-                self.assertNotIn(str(tmp), json.dumps(sent.call_args.args) + "secret")
+                    with patch("agents_relay.telegram_adapter.send_message", return_value={"ok": True}) as sent:
+                        with patch("agents_relay.telegram_adapter._post_json") as posted:
+                            with patch("agents_relay.telegram_adapter.edit_message", return_value={"ok": True}), \
+                                    patch("agents_relay.telegram_adapter.delete_message"):
+                                thread = threading.Thread(target=_run)
+                                thread.start()
+                                deadline = time.time() + 2
+                                path = Path(tmp) / "run" / "approvals" / f"{request['id']}.json"
+                                while time.time() < deadline and not path.is_file():
+                                    time.sleep(0.02)
+                                self.assertTrue(path.is_file())
+                                handle_callback_query(
+                                    {
+                                        "id": "cb-1",
+                                        "from": {"id": 12345},
+                                        "data": f"ap:{request['id']}:{decision}",
+                                        "message": {"message_id": 9, "chat": {"id": 12345}, "text": "Approval needed"},
+                                    },
+                                    config=cfg,
+                                )
+                                thread.join(timeout=3)
+                    self.assertFalse(thread.is_alive())
+                    self.assertEqual(holder["code"], expected)
+                    sent.assert_called()
+                    markup = sent.call_args.kwargs["reply_markup"]
+                    self.assertEqual(markup["inline_keyboard"][0][0]["text"], "Approve")
+                    self.assertEqual(markup["inline_keyboard"][0][1]["text"], "Deny")
+                    answered = posted.call_args[0][1]["text"]
+                    self.assertIn("Approved" if expected == 0 else "Denied", answered)
+                    self.assertNotIn(str(tmp), json.dumps(sent.call_args.args) + "secret")
 
     def test_non_allowlisted_cannot_decide(self):
         from agents_relay.approvals import create_pending, read_approval
         from agents_relay.telegram_adapter import handle_callback_query
 
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _cfg(Path(tmp))
-            request = self._request()
-            create_pending(cfg, 12345, request)
-            with patch("agents_relay.telegram_adapter._post_json") as posted:
-                handle_callback_query(
-                    {
-                        "id": "cb-2",
-                        "from": {"id": 999},
-                        "data": f"ap:{request['id']}:1",
-                        "message": {"message_id": 3, "chat": {"id": 12345}, "text": "Approval"},
-                    },
-                    config=cfg,
+            with patch.dict(os.environ, {"AGENTS_HOST_DIR": tmp}, clear=False):
+                cfg = _cfg(Path(tmp))
+                request = self._request()
+                create_pending(cfg, 12345, request)
+                with patch("agents_relay.telegram_adapter._post_json") as posted:
+                    handle_callback_query(
+                        {
+                            "id": "cb-2",
+                            "from": {"id": 999},
+                            "data": f"ap:{request['id']}:1",
+                            "message": {"message_id": 3, "chat": {"id": 12345}, "text": "Approval"},
+                        },
+                        config=cfg,
+                    )
+                self.assertEqual(read_approval(cfg, request["id"])["status"], "pending")
+                self.assertEqual(posted.call_args[0][1]["text"], "Not allowed")
+
+    def test_local_file_allow_deny_and_timeout(self):
+        from agents_relay.approvals import decide_approval, run_local_approve
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"AGENTS_HOST_DIR": tmp}, clear=False):
+                cfg = _cfg(Path(tmp), token="")
+                request = self._request()
+                holder: dict[str, int | str] = {}
+
+                def _run() -> None:
+                    code, note = run_local_approve(
+                        cfg, request, 5, poll_interval=0.05
+                    )
+                    holder["code"] = code
+                    holder["note"] = note
+
+                thread = threading.Thread(target=_run)
+                thread.start()
+                path = Path(tmp) / "run" / "approvals" / f"{request['id']}.json"
+                deadline = time.time() + 2
+                while time.time() < deadline and not path.is_file():
+                    time.sleep(0.02)
+                self.assertTrue(path.is_file())
+                code, note = decide_approval(cfg, request["id"], allow=True)
+                self.assertEqual((code, note), (0, "approved"))
+                thread.join(timeout=3)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(holder["code"], 0)
+                self.assertEqual(holder["note"], "approved")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"AGENTS_HOST_DIR": tmp}, clear=False):
+                cfg = _cfg(Path(tmp), token="")
+                request = dict(self._request())
+                request["id"] = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                holder = {}
+
+                def _deny() -> None:
+                    code, note = run_local_approve(cfg, request, 5, poll_interval=0.05)
+                    holder["code"] = code
+                    holder["note"] = note
+
+                thread = threading.Thread(target=_deny)
+                thread.start()
+                path = Path(tmp) / "run" / "approvals" / f"{request['id']}.json"
+                deadline = time.time() + 2
+                while time.time() < deadline and not path.is_file():
+                    time.sleep(0.02)
+                self.assertTrue(path.is_file())
+                self.assertEqual(decide_approval(cfg, request["id"], allow=False), (0, "denied"))
+                thread.join(timeout=3)
+                self.assertEqual(holder["code"], 1)
+                self.assertEqual(holder["note"], "denied")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"AGENTS_HOST_DIR": tmp}, clear=False):
+                cfg = _cfg(Path(tmp), token="")
+                code, note = run_local_approve(
+                    cfg, self._request(), 0.2, poll_interval=0.05
                 )
-            self.assertEqual(read_approval(cfg, request["id"])["status"], "pending")
-            self.assertEqual(posted.call_args[0][1]["text"], "Not allowed")
+                self.assertEqual(code, 2)
+                self.assertEqual(note, "timeout")
+                self.assertEqual(decide_approval(cfg, "missing-id", allow=True)[0], 2)
+
+    def test_cli_local_decide(self):
+        request = {
+            "id": "cli-local-1",
+            "session": "ses_1",
+            "user": "local",
+            "tool": "mcp.terminal.run",
+            "args": {"cmd": "echo hi"},
+            "summary": "mcp.terminal.run cmd=echo hi",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["AGENTS_HOST_DIR"] = tmp
+            env["AGENTS_RELAY_STATE"] = tmp
+            env["AGENTS_NO_UPDATE_CHECK"] = "1"
+            env.pop("TELEGRAM_BOT_TOKEN", None)
+            env.pop("AGENTS_RELAY_URL", None)
+            env.pop("AGENTS_APPROVAL_TOKEN", None)
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "agents_relay", "approve", "--local", "--timeout", "5"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                text=True,
+            )
+            out = ""
+            err = ""
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write(json.dumps(request))
+                proc.stdin.close()
+                # communicate() flushes stdin; a closed pipe raises.
+                proc.stdin = None
+                path = Path(tmp) / "run" / "approvals" / "cli-local-1.json"
+                deadline = time.time() + 3
+                while time.time() < deadline and not path.is_file():
+                    time.sleep(0.02)
+                self.assertTrue(path.is_file())
+                decided = subprocess.run(
+                    [sys.executable, "-m", "agents_relay", "approve", "--decide", "cli-local-1", "--deny"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(decided.returncode, 0, decided.stderr)
+                out, err = proc.communicate(timeout=5)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            self.assertEqual(proc.returncode, 1, err)
+            self.assertIn("denied", out)
 
     def test_timeout_exit_2(self):
         from agents_relay.telegram_adapter import run_approve
 
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _cfg(Path(tmp))
-            with patch("agents_relay.telegram_adapter.send_message", return_value={"ok": True}):
-                code, note = run_approve(
-                    chat_id=12345,
-                    timeout=0.3,
-                    request=self._request(),
-                    config=cfg,
-                    poll_interval=0.05,
-                )
-            self.assertEqual(code, 2)
-            self.assertEqual(note, "timeout")
+            with patch.dict(os.environ, {"AGENTS_HOST_DIR": tmp}, clear=False):
+                cfg = _cfg(Path(tmp))
+                with patch("agents_relay.telegram_adapter.send_message", return_value={"ok": True}):
+                    code, note = run_approve(
+                        chat_id=12345,
+                        timeout=0.3,
+                        request=self._request(),
+                        config=cfg,
+                        poll_interval=0.05,
+                    )
+                self.assertEqual(code, 2)
+                self.assertEqual(note, "timeout")
 
     def test_cli_invalid_stdin_and_help(self):
         import io
@@ -296,6 +435,8 @@ class TestApproval(unittest.TestCase):
         blob = json.dumps(_help_json())
         self.assertIn("approve", blob)
         self.assertIn("--timeout", blob)
+        self.assertIn("--local", blob)
+        self.assertIn("--decide", blob)
         with patch("sys.stdin", io.StringIO("not-json")):
             self.assertEqual(relay_main(["approve", "--user", "12345", "--timeout", "1"]), 2)
 
@@ -303,10 +444,11 @@ class TestApproval(unittest.TestCase):
         from agents_relay.telegram_adapter import run_approve
 
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _cfg(Path(tmp))
-            code, note = run_approve(chat_id=99, timeout=1, request=self._request(), config=cfg)
-            self.assertEqual(code, 2)
-            self.assertIn("allowlist", note)
+            with patch.dict(os.environ, {"AGENTS_HOST_DIR": tmp}, clear=False):
+                cfg = _cfg(Path(tmp))
+                code, note = run_approve(chat_id=99, timeout=1, request=self._request(), config=cfg)
+                self.assertEqual(code, 2)
+                self.assertIn("allowlist", note)
 
     def test_non_numeric_user_falls_back_to_approver_or_single_chat(self):
         import io
@@ -331,26 +473,73 @@ class TestApproval(unittest.TestCase):
 
         request = json.dumps(self._request())
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _cfg(Path(tmp), allowed=(7, 8), approver="7")
-            with patch("agents_relay.__main__.RelayConfig.from_env", return_value=cfg):
-                with patch("agents_relay.__main__.run_approve", return_value=(0, "approved")) as approved:
-                    with patch("sys.stdin", io.StringIO(request)):
-                        with patch("sys.stdout", io.StringIO()):
-                            rc = relay_main(["approve", "--user", "anonymous", "--timeout", "5"])
-            self.assertEqual(rc, 0)
-            self.assertEqual(approved.call_args.kwargs["chat_id"], 7)
+            with patch.dict(os.environ, {"AGENTS_HOST_DIR": tmp}, clear=False):
+                os.environ.pop("AGENTS_RELAY_URL", None)
+                os.environ.pop("AGENTS_APPROVAL_TOKEN", None)
+                cfg = _cfg(Path(tmp), allowed=(7, 8), approver="7")
+                with patch("agents_relay.__main__.RelayConfig.from_env", return_value=cfg):
+                    with patch("agents_relay.__main__.run_approve", return_value=(0, "approved")) as approved:
+                        with patch("sys.stdin", io.StringIO(request)):
+                            with patch("sys.stdout", io.StringIO()):
+                                rc = relay_main(["approve", "--user", "anonymous", "--timeout", "5"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(approved.call_args.kwargs["chat_id"], 7)
 
-            buf = io.StringIO()
-            denied_cfg = _cfg(Path(tmp), allowed=(7, 8), approver="")
-            with patch("agents_relay.__main__.RelayConfig.from_env", return_value=denied_cfg):
-                with patch("agents_relay.__main__.run_approve") as not_called:
-                    with patch("sys.stdin", io.StringIO(request)):
-                        with patch("sys.stdout", buf):
-                            rc = relay_main(["approve", "--user", "anonymous", "--timeout", "5"])
-            self.assertEqual(rc, 2)
-            not_called.assert_not_called()
-            self.assertIn("anonymous", buf.getvalue())
-            self.assertIn("AGENTS_RELAY_APPROVER", buf.getvalue())
+                buf = io.StringIO()
+                denied_cfg = _cfg(Path(tmp), allowed=(7, 8), approver="")
+                with patch("agents_relay.__main__.RelayConfig.from_env", return_value=denied_cfg):
+                    with patch("agents_relay.__main__.run_approve") as not_called:
+                        with patch("sys.stdin", io.StringIO(request)):
+                            with patch("sys.stdout", buf):
+                                rc = relay_main(["approve", "--user", "anonymous", "--timeout", "5"])
+                self.assertEqual(rc, 2)
+                not_called.assert_not_called()
+                self.assertIn("anonymous", buf.getvalue())
+                self.assertIn("AGENTS_RELAY_APPROVER", buf.getvalue())
+
+    def test_cli_prefers_http_roundtrip_and_falls_back_local(self):
+        import io
+
+        from agents_relay.__main__ import main as relay_main
+
+        req_json = json.dumps(self._request())
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(
+                os.environ,
+                {
+                    "AGENTS_HOST_DIR": tmp,
+                    "AGENTS_RELAY_URL": "http://127.0.0.1:9999",
+                    "AGENTS_APPROVAL_TOKEN": "tok-ephemeral",
+                    "AGENTS_WORKSPACE": "demo",
+                },
+                clear=False,
+            ):
+                cfg = _cfg(Path(tmp), allowed=(7,), approver="7")
+                with patch("agents_relay.__main__.RelayConfig.from_env", return_value=cfg):
+                    with patch("agents_relay.__main__.run_http_approve", return_value=(0, "approved")) as http_ap:
+                        with patch("agents_relay.__main__.run_approve") as tg_ap:
+                            with patch("sys.stdin", io.StringIO(req_json)):
+                                with patch("sys.stdout", io.StringIO()) as out:
+                                    rc = relay_main(["approve", "--user", "local", "--timeout", "5"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(out.getvalue())["note"], "approved")
+                http_ap.assert_called_once()
+                self.assertEqual(http_ap.call_args.kwargs["workspace"], "demo")
+                tg_ap.assert_not_called()
+
+            # Without AGENTS_RELAY_URL/TOKEN and without TELEGRAM_BOT_TOKEN -> local host dir
+            with patch.dict(os.environ, {"AGENTS_HOST_DIR": tmp}, clear=False):
+                os.environ.pop("AGENTS_RELAY_URL", None)
+                os.environ.pop("AGENTS_APPROVAL_TOKEN", None)
+                local_cfg = _cfg(Path(tmp), token="")
+                with patch("agents_relay.__main__.RelayConfig.from_env", return_value=local_cfg):
+                    with patch("agents_relay.__main__.run_local_approve", return_value=(1, "denied")) as loc_ap:
+                        with patch("sys.stdin", io.StringIO(req_json)):
+                            with patch("sys.stdout", io.StringIO()) as out:
+                                rc = relay_main(["approve", "--user", "local", "--timeout", "5"])
+                self.assertEqual(rc, 1)
+                self.assertEqual(json.loads(out.getvalue())["note"], "denied")
+                loc_ap.assert_called_once()
 
 
 class TestConcurrency(unittest.TestCase):
@@ -373,7 +562,8 @@ class TestConcurrency(unittest.TestCase):
                 return _result(kwargs["message"])
 
             with patch("agents_relay.telegram_adapter.send_message", return_value={"result": {"message_id": 1}}):
-                with patch("agents_relay.telegram_adapter.edit_message", return_value={"ok": True}):
+                with patch("agents_relay.telegram_adapter.edit_message", return_value={"ok": True}), \
+                        patch("agents_relay.telegram_adapter.delete_message"):
                     began = time.monotonic()
                     dispatch_update(_message(1, "slow"), config=cfg, on_turn=turn, registry=registry)
                     self.assertLess(time.monotonic() - began, 0.5)
@@ -384,7 +574,7 @@ class TestConcurrency(unittest.TestCase):
                         job.done.wait(3)
             self.assertEqual(set(started), {"1", "2"})
 
-    def test_per_chat_cap_queues(self):
+    def test_chat_turns_serialize_per_conversation(self):
         from agents_relay.telegram_adapter import dispatch_update
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -395,22 +585,22 @@ class TestConcurrency(unittest.TestCase):
 
             def turn(**kwargs):
                 started.append(kwargs["message"])
-                release.wait(3)
+                if kwargs["message"] == "m0":
+                    release.wait(3)
                 return _result()
 
             with patch("agents_relay.telegram_adapter.send_message", return_value={"result": {"message_id": 1}}):
-                with patch("agents_relay.telegram_adapter.edit_message", return_value={"ok": True}):
+                with patch("agents_relay.telegram_adapter.edit_message", return_value={"ok": True}), \
+                        patch("agents_relay.telegram_adapter.delete_message"):
                     for index in range(3):
                         dispatch_update(_message(7, f"m{index}"), config=cfg, on_turn=turn, registry=registry)
                     deadline = time.time() + 2
-                    while time.time() < deadline and len(started) < 2:
+                    while time.time() < deadline and not started:
                         time.sleep(0.01)
-                    self.assertEqual(sorted(started), ["m0", "m1"])
+                    self.assertEqual(started, ["m0"])
                     queued = [job for job in registry.list_chat(7) if not job.running]
-                    self.assertEqual(len(queued), 1)
+                    self.assertEqual(len(queued), 2)
                     release.set()
-                    for job in list(registry.list_chat(7)):
-                        self.assertTrue(job.done.wait(3))
                     deadline = time.time() + 2
                     while time.time() < deadline and len(started) < 3:
                         time.sleep(0.01)
@@ -440,7 +630,8 @@ class TestConcurrency(unittest.TestCase):
                 return {"result": {"message_id": 1}}
 
             with patch("agents_relay.telegram_adapter.send_message", side_effect=fake_send):
-                with patch("agents_relay.telegram_adapter.edit_message", return_value={"ok": True}):
+                with patch("agents_relay.telegram_adapter.edit_message", return_value={"ok": True}), \
+                        patch("agents_relay.telegram_adapter.delete_message"):
                     with patch("agents_relay.jobs.kill_process_tree") as killer:
                         dispatch_update(_message(5, "work"), config=cfg, on_turn=turn, registry=registry)
                         self.assertTrue(running.wait(2))
@@ -470,12 +661,131 @@ class TestConcurrency(unittest.TestCase):
                 return _result()
 
             with patch("agents_relay.telegram_adapter.send_message", return_value={"result": {"message_id": 1}}) as sent:
-                with patch("agents_relay.telegram_adapter.edit_message", return_value={"ok": True}):
+                with patch("agents_relay.telegram_adapter.edit_message", return_value={"ok": True}), \
+                        patch("agents_relay.telegram_adapter.delete_message"):
                     dispatch_update(_message(5, "/jobs@klanker_bot"), config=cfg, on_turn=turn, registry=registry)
                     dispatch_update(_message(5, "/stop"), config=cfg, on_turn=turn, registry=registry)
             self.assertEqual(called, [])
             texts = [call.args[2] for call in sent.call_args_list]
             self.assertTrue(any("No running jobs" in text for text in texts))
+
+    def test_followup_queues_and_starts_after_active_turn_without_kill(self):
+        from agents_relay.telegram_adapter import dispatch_update
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _cfg(Path(tmp), allowed=(5,))
+            registry = reset_registry(cfg)
+            release = threading.Event()
+            running = threading.Event()
+            second_done = threading.Event()
+            started: list[str] = []
+
+            def turn(**kwargs):
+                on_pid = kwargs.get("on_pid")
+                if on_pid:
+                    on_pid(31337)
+                started.append(kwargs["message"])
+                if kwargs["message"] == "old":
+                    running.set()
+                    release.wait(3)
+                if kwargs["message"] == "redirect":
+                    second_done.set()
+                return _result(kwargs["message"])
+
+            with patch("agents_relay.telegram_adapter.send_message", return_value={"result": {"message_id": 1}}):
+                with patch("agents_relay.telegram_adapter.edit_message", return_value={"ok": True}), \
+                        patch("agents_relay.telegram_adapter.delete_message"):
+                    with patch("agents_relay.jobs.kill_process_tree") as killer:
+                        dispatch_update(_message(5, "old"), config=cfg, on_turn=turn, registry=registry)
+                        self.assertTrue(running.wait(2))
+                        dispatch_update(_message(5, "redirect"), config=cfg, on_turn=turn, registry=registry)
+                        killer.assert_not_called()
+                        self.assertEqual(started, ["old"])
+                        self.assertEqual(len(registry.list_chat(5)), 2)
+                        release.set()
+                        self.assertTrue(second_done.wait(2))
+            self.assertEqual(started, ["old", "redirect"])
+
+    def test_explicit_steer_appends_to_active_turn_without_queueing(self):
+        from agents_relay.telegram_adapter import dispatch_update
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _cfg(Path(tmp), allowed=(5,))
+            registry = reset_registry(cfg)
+            release = threading.Event()
+            running = threading.Event()
+
+            def turn(**kwargs):
+                running.set()
+                release.wait(3)
+                return _result()
+
+            with patch("agents_relay.telegram_adapter.send_message", return_value={"result": {"message_id": 1}}):
+                with patch("agents_relay.telegram_adapter.edit_message", return_value={"ok": True}), \
+                        patch("agents_relay.telegram_adapter.delete_message"):
+                    dispatch_update(_message(5, "work"), config=cfg, on_turn=turn, registry=registry)
+                    self.assertTrue(running.wait(2))
+                    dispatch_update(_message(5, "/steer focus on the failing test"), config=cfg, on_turn=turn, registry=registry)
+                    jobs = registry.list_chat(5)
+                    self.assertEqual(len(jobs), 1)
+                    with open(jobs[0].steer_path, encoding="utf-8") as fh:
+                        rows = [json.loads(line) for line in fh if line.strip()]
+                    self.assertEqual(rows[0]["kind"], "steering")
+                    self.assertEqual(rows[0]["text"], "focus on the failing test")
+                    self.assertEqual(rows[0]["actor"]["subject"], "5")
+                    release.set()
+
+    def test_stop_touches_interrupt_file_before_kill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _cfg(Path(tmp), allowed=(5,))
+            registry = reset_registry(cfg)
+            release = threading.Event()
+            running = threading.Event()
+
+            def fn(job):
+                job.bind_pid(31337)
+                running.set()
+                release.wait(3)
+
+            registry.submit(5, "work", fn)
+            self.assertTrue(running.wait(2))
+            job = registry.list_chat(5)[0]
+            self.assertTrue(job.interrupt_path)
+            with patch("agents_relay.jobs.kill_process_tree"):
+                registry.stop(5)
+            self.assertTrue(Path(job.interrupt_path).exists())
+            release.set()
+
+    def test_run_loop_turn_passes_interrupt_env(self):
+        from agents_relay.loop_client import run_loop_turn
+
+        trailer = json.dumps({"session": "s", "user_id": "u", "alias": "a"})
+        env_seen: dict[str, str] = {}
+
+        class _Proc:
+            stdout = f"answer\n---agents-loop-trailer---\n{trailer}\n"
+            stderr = ""
+            returncode = 0
+
+        def fake_run(argv, **kwargs):
+            env_seen.update(kwargs.get("env") or {})
+            return _Proc()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _cfg(Path(tmp))
+            with patch("agents_relay.loop_client.subprocess.run", side_effect=fake_run):
+                with patch("agents_relay.loop_client._container_rewrite", side_effect=lambda a, w, wd, e=None: (a, e or os.environ.copy(), None)):
+                    result = run_loop_turn(
+                        channel="telegram",
+                        user="u",
+                        message="hi",
+                        config=cfg,
+                        interrupt_file=str(Path(tmp) / "i"),
+                        steer_file=str(Path(tmp) / "s.jsonl"),
+                    )
+            self.assertEqual(result.reply, "answer")
+            self.assertEqual(env_seen.get("AGENTS_INTERRUPT_FILE"), str(Path(tmp) / "i"))
+            self.assertEqual(env_seen.get("AGENTS_STEER_FILE"), str(Path(tmp) / "s.jsonl"))
 
     def test_callback_not_blocked_by_running_turn(self):
         from agents_relay.telegram_adapter import dispatch_update
@@ -490,7 +800,8 @@ class TestConcurrency(unittest.TestCase):
                 return _result()
 
             with patch("agents_relay.telegram_adapter.send_message", return_value={"result": {"message_id": 1}}):
-                with patch("agents_relay.telegram_adapter.edit_message", return_value={"ok": True}):
+                with patch("agents_relay.telegram_adapter.edit_message", return_value={"ok": True}), \
+                        patch("agents_relay.telegram_adapter.delete_message"):
                     with patch("agents_relay.telegram_adapter._post_json") as posted:
                         dispatch_update(_message(5, "slow"), config=cfg, on_turn=turn, registry=registry)
                         began = time.monotonic()
@@ -566,6 +877,7 @@ class TestAttachmentsAndKill(unittest.TestCase):
             self.assertEqual(result.reply, "hi")
             self.assertTrue(pids and pids[0] > 0)
 
+    @unittest.skipUnless(os.name != "nt", "process groups and `sleep` are POSIX-only")
     def test_kill_process_tree(self):
         code = (
             "import subprocess, sys, time\n"
@@ -624,7 +936,8 @@ class TestAttachmentsAndKill(unittest.TestCase):
 
             with patch("agents_relay.telegram_adapter._download_telegram_file", side_effect=fake_download):
                 with patch("agents_relay.telegram_adapter.send_message", return_value={"result": {"message_id": 1}}):
-                    with patch("agents_relay.telegram_adapter.edit_message", return_value={"ok": True}):
+                    with patch("agents_relay.telegram_adapter.edit_message", return_value={"ok": True}), \
+                            patch("agents_relay.telegram_adapter.delete_message"):
                         process_update(photo, config=cfg, on_turn=turn)
             self.assertEqual(seen["user"], "12345")
             self.assertEqual(seen["message"], "what is this?")
@@ -724,6 +1037,7 @@ class TestAttachmentsAndKill(unittest.TestCase):
                 server.shutdown()
                 thread.join(timeout=2)
 
+    @unittest.skipUnless(_SYMLINK_OK, _SYMLINK_SKIP)
     def test_local_path_confined_and_mime_extension(self):
         from agents_relay.attachments import AttachmentRejected, materialize_attachments
 
@@ -848,7 +1162,8 @@ class TestAttachmentsAndKill(unittest.TestCase):
                 return _result("A" * 5000)
 
             with patch("agents_relay.telegram_adapter.send_message", side_effect=fake_send):
-                with patch("agents_relay.telegram_adapter.edit_message", side_effect=fake_edit):
+                with patch("agents_relay.telegram_adapter.edit_message", side_effect=fake_edit), \
+                        patch("agents_relay.telegram_adapter.delete_message"):
                     handle_inbound_text(chat_id=12345, text="go", config=cfg, on_turn=turn)
             bodies = [re.sub(r"<[^>]+>", "", piece) for piece in pieces]
             self.assertEqual("".join(bodies).count("A"), 5000)
