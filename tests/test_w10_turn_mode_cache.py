@@ -241,7 +241,7 @@ def test_acp_run_argv_stays_free_of_loop_only_flags(monkeypatch: pytest.MonkeyPa
 def test_chat_stream_accepts_directives_and_forwards_tier_sse(tmp_path: Path) -> None:
     seen: dict = {}
 
-    def fake_stream(params, config, *, cancel=None, on_pid=None):
+    def fake_stream(params, config, *, cancel=None, on_pid=None, run_id=None):
         seen["turn_mode"] = params.turn_mode
         seen["reasoning"] = params.reasoning
         yield StreamEvent(

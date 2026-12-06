@@ -84,7 +84,7 @@ class TestWave11AProvidersAndStream(unittest.TestCase):
             "meta": {"session": "ses_test"},
         }
 
-        def _empty_stream(_params, _config, cancel=None):
+        def _empty_stream(_params, _config, cancel=None, run_id=None):
             yield SimpleNamespace(type="status", text="thinking")
 
         with patch.object(relay_web, "iter_loop_stream_live", _empty_stream), patch.object(

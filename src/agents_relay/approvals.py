@@ -130,6 +130,8 @@ def mint_approval_token(
     conversation: str = "",
     requester_id: str = "",
     requester_provider: str = "",
+    run_id: str = "",
+    session: str = "",
 ) -> tuple[str, str]:
     """Mint an ephemeral per-turn approval token and register its hash host-side."""
     token = secrets.token_urlsafe(32)
@@ -147,6 +149,8 @@ def mint_approval_token(
         ("conversation", conversation),
         ("requester_id", requester_id),
         ("requester_provider", requester_provider),
+        ("run_id", run_id),
+        ("session", session),
     ):
         text = str(value or "").strip()
         if text:
@@ -291,6 +295,17 @@ def decision_matches_request(existing: dict, request: dict) -> bool:
     return bool(ex_hash) and hmac.compare_digest(ex_hash, approval_request_hash(request))
 
 
+def _notify_web_approval(record: dict[str, Any], *, resolved: bool = False) -> None:
+    try:
+        if resolved:
+            from .web import notify_approval_resolved as notify
+        else:
+            from .web import notify_approval_wait as notify
+        notify(record)
+    except Exception:  # noqa: BLE001 - stream fan-out never blocks approvals
+        pass
+
+
 def create_pending(
     config: RelayConfig,
     chat_id: int,
@@ -302,6 +317,8 @@ def create_pending(
     conversation: str = "",
     requester_id: str = "",
     requester_provider: str = "",
+    run_id: str = "",
+    session: str = "",
     from_mirror: bool = False,
 ) -> dict:
     ident = str(request.get("id") or "")
@@ -313,6 +330,7 @@ def create_pending(
             stored_req["preview"] = clean_prev
         else:
             stored_req.pop("preview", None)
+    eff_session = str(stored_req.get("session") or "").strip() or str(session or "").strip()
 
     def _apply(current: dict) -> dict | None:
         status = str(current.get("status") or "")
@@ -330,6 +348,11 @@ def create_pending(
             "created_at": time.time(),
             "decided_at": None,
         }
+        if eff_session:
+            record["session"] = eff_session
+        clean_run_id = str(run_id or "").strip()
+        if clean_run_id:
+            record["run_id"] = clean_run_id
         if token_hash:
             record["token_hash"] = token_hash
         for key, value in (
@@ -345,6 +368,7 @@ def create_pending(
 
     updated = _mutate(config, ident, _apply)
     if updated and updated.get("status") == _PENDING:
+        _notify_web_approval(updated)
         from .push import notify_approval_pending
 
         notify_approval_pending(config, {**stored_req, "id": ident}, ws_ref=eff_ws)
@@ -401,6 +425,8 @@ def record_decision(
     updated = _mutate(config, ident, _apply)
     if not changed:
         return None
+    if updated:
+        _notify_web_approval(updated, resolved=True)
     if not from_mirror and on_decided_fn is not None:
         try:
             on_decided_fn(updated)
@@ -418,20 +444,26 @@ def read_approval(config: RelayConfig, ident: str) -> dict | None:
 def expire_pending(config: RelayConfig, ident: str, *, note: str = "timeout") -> dict:
     """Transition a pending approval record to timeout atomically."""
     path = approval_path(config, ident)
+    transitioned = False
 
     def _apply(current: dict) -> dict | None:
+        nonlocal transitioned
         status = str(current.get("status") or "")
         if status in (_APPROVED, _DENIED):
             return None
         if not current:
             current = {"id": ident, "chat_id": None, "request": {}}
+        transitioned = status == _PENDING
         current["status"] = _TIMEOUT
         current["note"] = note
         current["decided_at"] = time.time()
         return current
 
     try:
-        return _mutate(config, ident, _apply) or {}
+        updated = _mutate(config, ident, _apply) or {}
+        if transitioned and updated:
+            _notify_web_approval(updated, resolved=True)
+        return updated
     except TimeoutError:
         return read_json(path) or {}
 

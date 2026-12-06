@@ -698,6 +698,8 @@ def turn_approval_env(
     conversation: str = "",
     requester_id: str = "",
     requester_provider: str = "",
+    run_id: str = "",
+    session: str = "",
 ) -> Iterator[dict[str, str]]:
     """Mint an ephemeral per-turn AGENTS_APPROVAL_TOKEN and revoke it on exit."""
     from .approvals import mint_approval_token, revoke_approval_token
@@ -717,6 +719,8 @@ def turn_approval_env(
         conversation=conversation,
         requester_id=requester_id,
         requester_provider=requester_provider,
+        run_id=run_id,
+        session=session,
     )
     extra: dict[str, str] = {"AGENTS_APPROVAL_TOKEN": token}
     relay_url = _resolve_relay_url(config)
@@ -1054,6 +1058,7 @@ def iter_loop_stream_live(
     timeout_sec: int = 900,
     cancel: threading.Event | None = None,
     on_pid: Callable[[int], None] | None = None,
+    run_id: str = "",
 ) -> Iterator[StreamEvent]:
     """Stream one turn, interleaving stderr progress with stdout answer deltas.
 
@@ -1077,6 +1082,8 @@ def iter_loop_stream_live(
         params.workspace,
         config=cfg,
         ttl_sec=ttl_sec,
+        run_id=run_id,
+        session=params.session,
         **_approval_binding_kwargs(params),
     ) as approval_extra:
         merged_extra = {**dict(extra or {}), **approval_extra}

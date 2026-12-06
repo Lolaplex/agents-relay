@@ -3502,6 +3502,8 @@ class TurnHandler(BaseHTTPRequestHandler):
         tok_conversation = str(tok_rec.get("conversation") or "").strip()
         tok_requester = str(tok_rec.get("requester_id") or "").strip()
         tok_requester_provider = str(tok_rec.get("requester_provider") or "").strip()
+        tok_run_id = str(tok_rec.get("run_id") or "").strip()
+        tok_session = str(tok_rec.get("session") or "").strip()
         body_target = str(body.get("chat_target") or req_obj.get("chat_target") or "").strip()
         body_conversation = str(body.get("conversation") or req_obj.get("conversation") or "").strip()
         if tok_target and body_target and body_target != tok_target:
@@ -3638,6 +3640,8 @@ class TurnHandler(BaseHTTPRequestHandler):
         req_payload["id"] = ident
         if tok_ws:
             req_payload["workspace"] = tok_ws
+        if tok_session and not str(req_payload.get("session") or "").strip():
+            req_payload["session"] = tok_session
         # Host-bound target/conversation live on the approval record itself.
         # Do not rewrite the child request object: retries must hash the same
         # bytes the child originally signed up for.
@@ -3657,6 +3661,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             conversation=tok_conversation,
             requester_id=tok_requester,
             requester_provider=tok_requester_provider,
+            run_id=tok_run_id,
         )
         def _record_prompt_delivery(platform: str, target: str, message_ids: list[str]) -> None:
             if not message_ids or not target or not tok_ws:

@@ -118,7 +118,7 @@ class TestU13StructuredTurnStream(unittest.TestCase):
         self.assertEqual(status_texts, ["thinking..."])
 
     def test_chat_stream_sse_emits_typed_events(self):
-        def _fake_stream(_params, _cfg, *, cancel=None, on_pid=None):
+        def _fake_stream(_params, _cfg, *, cancel=None, on_pid=None, run_id=None):
             yield StreamEvent(type="status", text="thinking...")
             yield StreamEvent(type="thought", text="deep check", data={"type": "thought", "text": "deep check"})
             yield StreamEvent(
