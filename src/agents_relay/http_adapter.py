@@ -2035,6 +2035,12 @@ class TurnHandler(BaseHTTPRequestHandler):
             except (KeyError, ValueError):
                 self.send_error(404, "unknown workspace")
                 return
+            # A local-only workspace on the hub never coordinates leases —
+            # answer 404 (not 403) so spokes treat their own same-id workspace
+            # as "no shared lease state" instead of credential revocation.
+            if str(getattr(lease_ws, "sync_policy", "local") or "local").strip().lower() == "local":
+                self.send_error(404, "workspace is local-only on hub")
+                return
             try:
                 if not lease_ws.allows_device(did):
                     self.send_error(403, "device not in workspace sync_hosts")

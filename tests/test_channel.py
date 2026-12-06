@@ -509,6 +509,27 @@ class TestChannelWire(unittest.TestCase):
             headers=auth_b)
         self.assertTrue(g2["granted"])
 
+    def test_lease_local_workspace_is_404_not_403(self):
+        res = self._redeem_device()
+        host = Host.from_env()
+        # A local-only hub workspace never coordinates leases — the spoke
+        # must read 404 ("no shared lease state"), never 403 ("revoked").
+        host.create("w_local", "w_local", sync_policy="local")
+        auth = {"Authorization": f"Bearer {res['token']}"}
+        st, _ = self.srv.req(
+            "POST", "/v1/hub/lease",
+            {"action": "acquire", "ws": "w_local", "session": "s1"},
+            headers=auth)
+        self.assertEqual(st, 404)
+        # synced/shared keep the strict ACL: excluded caller stays 403.
+        host.create("w_other", "w_other", sync_policy="synced",
+                    sync_hosts=["dev-someone-else"])
+        st, _ = self.srv.req(
+            "POST", "/v1/hub/lease",
+            {"action": "acquire", "ws": "w_other", "session": "s1"},
+            headers=auth)
+        self.assertEqual(st, 403)
+
     def test_lease_bad_fence_is_400(self):
         res_a = self._redeem_device()
         auth_a = {"Authorization": f"Bearer {res_a['token']}"}
