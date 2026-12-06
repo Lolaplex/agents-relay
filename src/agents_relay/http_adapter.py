@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hmac
+import importlib
 import ipaddress
 import json
 import logging
@@ -23,32 +24,54 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from . import __version__
-from .a2a import handle_a2a_mail, list_peers
 from .config import RelayConfig
-from .loop_client import LoopTurnResult, run_loop_turn
 from .read_cache import cache_key, host_dir_key, relay_read_cache
-from .turn import (
-    iter_loop_stream,
-    resolve_workspace_id,
-    turn_directive_error,
-    turn_params_from_body,
-    valid_id,
-)
-from .web import (
-    cookie_from_header,
-    handle_chat_stop,
-    handle_chat_stream,
-    handle_login,
-    handle_logout,
-    handle_runs_attach,
-    handle_status,
-    handle_token_query,
-    serve_static,
-    verify_cookie,
-    web_enabled,
-)
-from .push import handle_push_send, handle_push_subscribe, handle_vapid_key
-from .webhooks import handle_webhook
+
+
+def _lazy_call(module: str, attr: str):
+    """Import a runtime-only relay module attribute on first use."""
+
+    def _call(*args, **kwargs):
+        fn = getattr(importlib.import_module(f".{module}", __package__), attr)
+        return fn(*args, **kwargs)
+
+    _call.__name__ = attr
+    return _call
+
+
+handle_a2a_mail = _lazy_call("a2a", "handle_a2a_mail")
+list_peers = _lazy_call("a2a", "list_peers")
+run_loop_turn = _lazy_call("loop_client", "run_loop_turn")
+iter_loop_stream = _lazy_call("turn", "iter_loop_stream")
+resolve_workspace_id = _lazy_call("turn", "resolve_workspace_id")
+turn_directive_error = _lazy_call("turn", "turn_directive_error")
+turn_params_from_body = _lazy_call("turn", "turn_params_from_body")
+valid_id = _lazy_call("turn", "valid_id")
+cookie_from_header = _lazy_call("web", "cookie_from_header")
+handle_chat_stop = _lazy_call("web", "handle_chat_stop")
+handle_chat_stream = _lazy_call("web", "handle_chat_stream")
+handle_login = _lazy_call("web", "handle_login")
+handle_logout = _lazy_call("web", "handle_logout")
+handle_runs_attach = _lazy_call("web", "handle_runs_attach")
+handle_status = _lazy_call("web", "handle_status")
+handle_token_query = _lazy_call("web", "handle_token_query")
+serve_static = _lazy_call("web", "serve_static")
+verify_cookie = _lazy_call("web", "verify_cookie")
+web_enabled = _lazy_call("web", "web_enabled")
+handle_push_send = _lazy_call("push", "handle_push_send")
+handle_push_subscribe = _lazy_call("push", "handle_push_subscribe")
+handle_vapid_key = _lazy_call("push", "handle_vapid_key")
+handle_webhook = _lazy_call("webhooks", "handle_webhook")
+
+
+def __getattr__(name: str):
+    """Backward-compatible lazy access to LoopTurnResult for annotations/importers."""
+    if name == "LoopTurnResult":
+        from .loop_client import LoopTurnResult as value
+
+        globals()[name] = value
+        return value
+    raise AttributeError(name)
 
 log = logging.getLogger("agents_relay.http")
 
@@ -1396,6 +1419,27 @@ class TurnHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _is_ready(self) -> bool:
+        ready_event = getattr(self.server, "ready_event", None)
+        return ready_event is None or bool(ready_event.is_set())
+
+    def _warming_gate(self, path: str) -> bool:
+        """Fail closed on API routes until the caller marks boot complete."""
+        if not path.startswith("/v1/") or self._is_ready():
+            return False
+        data = json.dumps({
+            "ok": False,
+            "status": "warming",
+            "error": "relay warming",
+        }).encode("utf-8")
+        self.send_response(503)
+        self.send_header("Retry-After", "1")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+        return True
+
     def _cfg(self) -> RelayConfig:
         return self.config or RelayConfig.from_env()
 
@@ -1640,6 +1684,8 @@ class TurnHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path, query_params = _parse_query(self.path)
+        if self._warming_gate(path):
+            return
         if path.startswith("/v1/providers"):
             _invalidate_provider_reads()
         if path.startswith("/v1/workspaces"):
@@ -3231,6 +3277,126 @@ class TurnHandler(BaseHTTPRequestHandler):
             {"ok": True, "workspace": ws.id, "persona": persona,
              "inbox": list_inbox(ws, persona)}, 200)
 
+    def _require_ws_access(self, ws_ref: str):
+        """Workspace object after id, ws_member allowlist, and device admission checks."""
+        if not valid_id(ws_ref):
+            self.send_error(400, f"invalid workspace id: {ws_ref!r}")
+            return None
+        ctx = self._auth_ctx()
+        if ctx.get("role") == "ws_member" and not _ws_allowed(ctx, ws_ref):
+            self.send_error(403, "workspace not in allowlist")
+            return None
+        from .workspaces import get_workspace
+
+        try:
+            ws = get_workspace(ws_ref)
+        except KeyError:
+            self.send_error(404, "unknown workspace")
+            return None
+        if ctx.get("kind") == "device":
+            did = str(ctx.get("device_id") or "")
+            try:
+                admitted = bool(ws.allows_device(did))
+            except Exception:  # noqa: BLE001 - fail closed
+                admitted = False
+            if not admitted:
+                self.send_error(403, "device not admitted to workspace")
+                return None
+        return ws
+
+    def _handle_session_export(self, ws, sid: str, query_params: dict) -> None:
+        if not valid_id(sid) and not sid.startswith(("ses_", "proc-", "telegram-", "repl-")):
+            self.send_error(400, f"invalid session id: {sid!r}")
+            return
+        raw_fmt = str(query_params.get("format") or "md").strip().lower()
+        if raw_fmt == "markdown":
+            raw_fmt = "md"
+        if raw_fmt not in ("md", "json"):
+            self._write_json(
+                {"ok": False, "error": "unsupported export format"}, 400)
+            return
+        include_tools = str(query_params.get("tools") or "1").strip().lower() not in ("0", "false")
+        include_frames = str(query_params.get("frames") or "1").strip().lower() not in ("0", "false")
+        try:
+            from agents_traces.export import ExportError, export_session
+            from agents_traces.models import TraceEvent
+            from agents_traces.store import TraceStore
+        except ImportError:
+            self._write_json(
+                {"ok": False, "error": "agents-traces unavailable"}, 501)
+            return
+
+        try:
+            base_store = TraceStore(ws.traces)
+            local_events = [
+                e.to_dict() if hasattr(e, "to_dict") else dict(e)
+                for e in base_store.iter_events(session_id=sid)
+            ]
+        except Exception as exc:
+            log.warning("session export trace scan unavailable: %s", exc)
+            local_events = []
+        try:
+            from .storeproj import session_known, synced_dead, union_events
+
+            if synced_dead(ws, sid):
+                merged_events: list[dict] = []
+                known = False
+            else:
+                merged_events = union_events(ws, sid, local_events)
+                known = bool(local_events) or session_known(ws, sid)
+        except Exception as exc:
+            log.warning("synced session export projection unavailable: %s", exc)
+            merged_events = local_events
+            known = bool(local_events)
+        if not known or not merged_events:
+            self._write_json({"ok": False, "error": "session not found"}, 404)
+            return
+
+        events = [
+            TraceEvent.from_dict(row)
+            for row in merged_events
+            if isinstance(row, dict)
+        ]
+
+        class _ExportStore:
+            def __init__(self, traces_dir, rows) -> None:
+                self.traces_dir = traces_dir
+                self._rows = rows
+
+            def get_events_for_session(self, session_id: str):
+                return [row for row in self._rows if row.session == session_id]
+
+        try:
+            rendered = export_session(
+                sid,
+                store=_ExportStore(base_store.traces_dir, events),
+                fmt=raw_fmt,
+                include_tools=include_tools,
+                include_frames=include_frames,
+            )
+        except ExportError as exc:
+            if exc.code == "not_found":
+                self._write_json({"ok": False, "error": "session not found"}, 404)
+            else:
+                self._write_json({"ok": False, "error": str(exc)}, 400)
+            return
+
+        ext = "md" if raw_fmt == "md" else "json"
+        content_type = (
+            "text/markdown; charset=utf-8" if ext == "md"
+            else "application/json; charset=utf-8"
+        )
+        safe_sid = re.sub(r"[^A-Za-z0-9_.-]+", "_", sid).strip("._")[:80] or "session"
+        data = rendered.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header(
+            "Content-Disposition", f'attachment; filename="{safe_sid}.{ext}"')
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def _handle_session_get(self, parts: list[str], query_params: dict) -> None:
         try:
             ws, persona = self._ws_and_persona(parts)
@@ -4055,6 +4221,8 @@ class TurnHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path, query_params = _parse_query(self.path)
+        if self._warming_gate(path):
+            return
         cfg = self._cfg()
         if self._gate_ws_member("GET", path, query_params):
             return
@@ -4525,6 +4693,33 @@ class TurnHandler(BaseHTTPRequestHandler):
             handle_proxy(self, rid, "/" + parts[4] if len(parts) > 4 else "/")
             return
         parts = path.split("/")
+        # GET /v1/workspaces/<ws>/sessions/<sid>/export
+        if (len(parts) == 7 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "sessions"
+                and parts[6] == "export"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            ws = self._require_ws_access(parts[3])
+            if ws is None:
+                return
+            self._handle_session_export(ws, parts[5], query_params)
+            return
+        # GET /v1/workspaces/<ws>/personas/<p>/sessions/<sid>/export
+        if (len(parts) == 9 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "personas"
+                and parts[6] == "sessions" and parts[8] == "export"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            if not valid_id(parts[5]):
+                self.send_error(400, f"invalid persona id: {parts[5]!r}")
+                return
+            ws = self._require_ws_access(parts[3])
+            if ws is None:
+                return
+            self._handle_session_export(ws, parts[7], query_params)
+            return
         # GET /v1/workspaces/<ws>/personas/archived — operator-only.
         if (len(parts) == 6 and parts[1] == "v1"
                 and parts[2] == "workspaces" and parts[4] == "personas"
@@ -4790,6 +4985,9 @@ class TurnHandler(BaseHTTPRequestHandler):
             if path == "/health":
                 body["service"] = "agents-relay"
                 body["version"] = __version__
+                is_ready = self._is_ready()
+                body["ready"] = is_ready
+                body["status"] = "ready" if is_ready else "warming"
                 try:
                     body["port"] = int(self.server.server_address[1])
                 except (AttributeError, IndexError, TypeError, ValueError):
@@ -4826,6 +5024,8 @@ class TurnHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self) -> None:
         path, query_params = _parse_query(self.path)
+        if self._warming_gate(path):
+            return
         if path.startswith("/v1/providers"):
             _invalidate_provider_reads()
         if path.startswith("/v1/workspaces"):
@@ -4949,8 +5149,16 @@ class TurnHandler(BaseHTTPRequestHandler):
             return
         self.send_error(404)
 
+    def do_PUT(self) -> None:
+        path, _query_params = _parse_query(self.path)
+        if self._warming_gate(path):
+            return
+        self.send_error(501, "Unsupported method ('PUT')")
+
     def do_DELETE(self) -> None:
         path, query_params = _parse_query(self.path)
+        if self._warming_gate(path):
+            return
         if path.startswith("/v1/providers"):
             _invalidate_provider_reads()
         if path.startswith("/v1/workspaces"):
@@ -5322,7 +5530,14 @@ class _RelayHTTPServer(ThreadingHTTPServer):
         super().server_close()
 
 
-def serve_http(config: RelayConfig, *, on_turn: Callable[..., LoopTurnResult] | None = None) -> ThreadingHTTPServer:
+def serve_http(
+    config: RelayConfig,
+    *,
+    on_turn: Callable[..., LoopTurnResult] | None = None,
+    ready_event: threading.Event | None = None,
+    on_bound: Callable[[], None] | None = None,
+    init_error_box: list[str] | None = None,
+) -> ThreadingHTTPServer:
     try:
         from .events import reset_bus
 
@@ -5337,6 +5552,20 @@ def serve_http(config: RelayConfig, *, on_turn: Callable[..., LoopTurnResult] | 
         attrs["turn_hook"] = _TurnHook(on_turn)
     handler = type("ConfiguredRelayHandler", (TurnHandler,), attrs)
     server = _RelayHTTPServer((config.relay_host, config.relay_port), handler)
+    server.ready_event = ready_event  # type: ignore[attr-defined]
+    server.init_error_box = init_error_box  # type: ignore[attr-defined]
+    bound_url = _bound_relay_url(server)
+    effective_cfg = config if config.relay_url else replace(config, relay_url=bound_url)
+    handler.config = effective_cfg
+    server.relay_url = bound_url  # type: ignore[attr-defined]
+    server.relay_url_explicit = bool(config.relay_url)  # type: ignore[attr-defined]
+    boot_env = dict(os.environ)
+    if on_bound is not None:
+        on_bound()
+
+    def _note_init_error(label: str, exc: Exception) -> None:
+        if init_error_box is not None:
+            init_error_box.append(f"{label}: {exc}")
 
     def _sweep_containers() -> None:
         try:
@@ -5345,33 +5574,41 @@ def serve_http(config: RelayConfig, *, on_turn: Callable[..., LoopTurnResult] | 
             removed = sweep()
             if removed:
                 log.info("swept %d stale klanker-ws containers", len(removed))
-        except Exception:
-            pass
+        except Exception as exc:
+            _note_init_error("workspace sweep", exc)
 
+    def _post_bind_init() -> None:
+        try:
+            from .wake import replay_all
+
+            if on_turn is not None:
+                run_turn = attrs["turn_hook"]
+            else:
+                run_turn = lambda **kw: run_loop_turn(config=effective_cfg, **kw)  # noqa: E731
+            replayed = replay_all(
+                run_turn=run_turn, on_change=_emit_inbox_wake_change,
+                env=boot_env)
+            if replayed:
+                log.info("replayed %d unfinished handoff wake(s)", sum(replayed.values()))
+        except Exception as exc:  # noqa: BLE001 - replay never blocks boot
+            _note_init_error("handoff wake replay", exc)
+            log.exception("handoff wake replay failed")
+        try:
+            from .acp import ensure_acp_manifest
+
+            ensure_acp_manifest()
+        except Exception as exc:  # noqa: BLE001 - manifest drop never blocks boot
+            _note_init_error("acp provider manifest", exc)
+            log.exception("acp provider manifest failed")
+
+    post_bind = threading.Thread(
+        target=_post_bind_init, name="relay-post-bind-init", daemon=True)
+    post_bind.start()
     threading.Thread(target=_sweep_containers, name="klanker-ws-sweep", daemon=True).start()
-    bound_url = _bound_relay_url(server)
-    effective_cfg = config if config.relay_url else replace(config, relay_url=bound_url)
-    handler.config = effective_cfg
-    server.relay_url = bound_url  # type: ignore[attr-defined]
-    server.relay_url_explicit = bool(config.relay_url)  # type: ignore[attr-defined]
-    try:
-        from .wake import replay_all
-
-        if on_turn is not None:
-            run_turn = attrs["turn_hook"]
-        else:
-            run_turn = lambda **kw: run_loop_turn(config=effective_cfg, **kw)  # noqa: E731
-        replayed = replay_all(
-            run_turn=run_turn, on_change=_emit_inbox_wake_change)
-        if replayed:
-            log.info("replayed %d unfinished handoff wake(s)", sum(replayed.values()))
-    except Exception:  # noqa: BLE001 - replay never blocks boot
-        log.exception("handoff wake replay failed")
-    try:
-        from .acp import ensure_acp_manifest
-
-        ensure_acp_manifest()
-    except Exception:  # noqa: BLE001 - manifest drop never blocks boot
-        log.exception("acp provider manifest failed")
+    # Replay normally finishes in milliseconds because wake_task only spawns
+    # detached turns. A short grace preserves the historical synchronous
+    # cleanup observable at serve_http return, while a blocked scan/manifest
+    # still cannot hold the freshly bound socket hostage.
+    post_bind.join(timeout=0.2)
     log.info("HTTP listening on %s:%s", config.relay_host, config.relay_port)
     return server

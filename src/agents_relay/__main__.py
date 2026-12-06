@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import logging
 import os
@@ -13,29 +14,52 @@ from dataclasses import replace
 from typing import Any
 
 from . import __version__
-from .approvals import (
-    decide_approval,
-    resolve_approver_chat,
-    run_http_approve,
-    run_local_approve,
-)
-from .chat_dispatch import (
-    DISCORD_INVITE_PERMISSIONS,
-    discord_invite_url,
-    parse_target,
-    react,
-    send_text,
-)
-from .client import GatewayClient
 from .config import RelayConfig
-from .discord_adapter import inbound_payload as discord_inbound_payload
-from .discord_adapter import inject_text as discord_inject_text
-from .discord_adapter import run_approve as run_discord_approve
-from .discord_adapter import send_to_user as send_discord_to_user
-from .discord_adapter import start_discord_thread
-from .http_adapter import serve_http
-from .jobs import shutdown_jobs
-from .telegram_adapter import inbound_payload, inject_text, run_approve, send_to_user, start_telegram_thread
+
+
+def _lazy_call(module: str, attr: str):
+    """Import ``module.attr`` on first call, keeping the CLI import graph light."""
+
+    def _call(*args, **kwargs):
+        fn = getattr(importlib.import_module(f".{module}", __package__), attr)
+        return fn(*args, **kwargs)
+
+    _call.__name__ = attr
+    return _call
+
+
+decide_approval = _lazy_call("approvals", "decide_approval")
+resolve_approver_chat = _lazy_call("approvals", "resolve_approver_chat")
+run_http_approve = _lazy_call("approvals", "run_http_approve")
+run_local_approve = _lazy_call("approvals", "run_local_approve")
+discord_invite_url = _lazy_call("chat_dispatch", "discord_invite_url")
+parse_target = _lazy_call("chat_dispatch", "parse_target")
+react = _lazy_call("chat_dispatch", "react")
+send_text = _lazy_call("chat_dispatch", "send_text")
+discord_inbound_payload = _lazy_call("discord_adapter", "inbound_payload")
+discord_inject_text = _lazy_call("discord_adapter", "inject_text")
+run_discord_approve = _lazy_call("discord_adapter", "run_approve")
+send_discord_to_user = _lazy_call("discord_adapter", "send_to_user")
+start_discord_thread = _lazy_call("discord_adapter", "start_discord_thread")
+serve_http = _lazy_call("http_adapter", "serve_http")
+shutdown_jobs = _lazy_call("jobs", "shutdown_jobs")
+inbound_payload = _lazy_call("telegram_adapter", "inbound_payload")
+inject_text = _lazy_call("telegram_adapter", "inject_text")
+run_approve = _lazy_call("telegram_adapter", "run_approve")
+send_to_user = _lazy_call("telegram_adapter", "send_to_user")
+start_telegram_thread = _lazy_call("telegram_adapter", "start_telegram_thread")
+
+
+def __getattr__(name: str):
+    """Backward-compatible lazy access to non-callable CLI exports."""
+    if name == "GatewayClient":
+        from .client import GatewayClient as value
+    elif name == "DISCORD_INVITE_PERMISSIONS":
+        from .chat_dispatch import DISCORD_INVITE_PERMISSIONS as value
+    else:
+        raise AttributeError(name)
+    globals()[name] = value
+    return value
 
 log = logging.getLogger("agents_relay")
 
@@ -226,6 +250,8 @@ def _cmd_chat_react(args: argparse.Namespace) -> int:
 
 
 def _cmd_chat_invite_url(args: argparse.Namespace) -> int:
+    from .chat_dispatch import DISCORD_INVITE_PERMISSIONS
+
     config = RelayConfig.from_env()
     try:
         url = discord_invite_url(
@@ -553,6 +579,8 @@ def _channel_main(args: argparse.Namespace) -> int:
 
 
 def _client_main(args: argparse.Namespace) -> int:
+    from .client import GatewayClient
+
     if args.client_cmd == "health":
         client = GatewayClient(base_url=args.url)
         print(json.dumps(client.health(), indent=2))
