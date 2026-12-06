@@ -10,13 +10,20 @@ written to the child process and never logged or stored.
 """
 from __future__ import annotations
 
+import hashlib
+import inspect
 import os
+import platform
 import re
 import shutil
 import subprocess
+import sys
+import tarfile
 import threading
 import time
+import urllib.request
 import uuid
+from pathlib import Path
 from typing import Any
 
 from .providers_api import ProviderError, create_provider
@@ -123,6 +130,211 @@ CURATED_ACP_SPECS: dict[str, dict[str, Any]] = {
 _NPM_BLOCKED = "Node.js / npm is required on this host to install {binary}"
 
 
+# --- pinned Node.js bootstrap (stdlib only) ---------------------------------
+#
+# claude/codex install through npm, but the stock Klanker container ships no
+# node. Instead of baking node into the image we download a pinned, checksum-
+# verified official tarball into the persistent ~/.local prefix (/data/.local
+# inside Docker) — surviving container recreations because /data is a volume.
+# URLs, versions and checksums are hardcoded here only; HTTP callers can never
+# influence them.
+
+NODE_BOOTSTRAP_VERSION = "v22.23.5"
+NODE_BOOTSTRAP_TARBALLS: dict[str, tuple[str, str]] = {
+    "x64": (
+        "https://nodejs.org/dist/v22.23.5/node-v22.23.5-linux-x64.tar.xz",
+        "cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8",
+    ),
+    "arm64": (
+        "https://nodejs.org/dist/v22.23.5/node-v22.23.5-linux-arm64.tar.xz",
+        "2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09",
+    ),
+}
+
+
+def _node_bootstrap_arch() -> str | None:
+    """Pinned-tarball arch key, or None when this host cannot bootstrap."""
+    if not sys.platform.startswith("linux"):
+        return None
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        return "x64"
+    if machine in ("aarch64", "arm64"):
+        return "arm64"
+    return None
+
+
+def _local_prefix() -> Path:
+    return Path.home() / ".local"
+
+
+def _private_node_dir(arch: str) -> Path:
+    return (
+        _local_prefix() / "share" / "klanker-node"
+        / f"node-{NODE_BOOTSTRAP_VERSION}-linux-{arch}"
+    )
+
+
+def _exec_file(path: Path) -> bool:
+    try:
+        return path.exists() and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def _find_private_npm() -> tuple[str, str] | None:
+    """(npm path, node bin dir) of an already-bootstrapped runtime, if valid."""
+    arch = _node_bootstrap_arch()
+    if arch is None:
+        return None
+    node_bin = _private_node_dir(arch) / "bin"
+    npm = node_bin / "npm"
+    node = node_bin / "node"
+    if _exec_file(node) and _exec_file(npm):
+        return (str(npm), str(node_bin))
+    return None
+
+
+def _download_file(url: str, dest: Path, timeout: float = 120.0) -> None:
+    """Seamed for tests — the one place the bootstrap tarball is fetched."""
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with open(dest, "wb") as fh:
+            shutil.copyfileobj(resp, fh)
+
+
+def _safe_extract_tar_xz(archive: Path, dest_dir: Path) -> None:
+    """Extract with strict traversal/symlink-escape/device rejection."""
+    dest = Path(dest_dir)
+    dest_real = os.path.realpath(dest)
+
+    def _inside(path: str) -> bool:
+        norm = os.path.normpath(path)
+        return norm == dest_real or norm.startswith(dest_real + os.sep)
+
+    with tarfile.open(archive, "r:xz") as tar:
+        members = tar.getmembers()
+        for member in members:
+            name = member.name
+            if os.path.isabs(name) or re.match(r"^[A-Za-z]:", name):
+                raise RuntimeError(f"unsafe absolute path in node tarball: {name!r}")
+            if ".." in Path(name).parts:
+                raise RuntimeError(f"unsafe traversal path in node tarball: {name!r}")
+            if not _inside(os.path.join(dest_real, name)):
+                raise RuntimeError(f"unsafe escape path in node tarball: {name!r}")
+            if member.isdev() or member.isfifo():
+                raise RuntimeError(f"unsafe special member in node tarball: {name!r}")
+            if member.issym() or member.islnk():
+                link = member.linkname or ""
+                if os.path.isabs(link) or re.match(r"^[A-Za-z]:", link):
+                    raise RuntimeError(f"unsafe absolute link in node tarball: {name!r}")
+                base = os.path.dirname(os.path.join(dest_real, name))
+                if not _inside(os.path.join(base, link)):
+                    raise RuntimeError(f"unsafe escaping link in node tarball: {name!r}")
+        # filter="data" exists on 3.12+/patched 3.11; members are fully
+        # pre-validated above, so older interpreters extract safely without it.
+        if "filter" in inspect.signature(tarfile.TarFile.extractall).parameters:
+            tar.extractall(dest, members=members, filter="data")
+        else:
+            tar.extractall(dest, members=members)
+
+
+def _link_local_bin(target: Path, link_name: str) -> None:
+    """Point ~/.local/bin/<link_name> at target, replacing atomically. Falls
+    back to a copy on filesystems/hosts without symlink privilege."""
+    bin_dir = _local_prefix() / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    link = bin_dir / link_name
+    tmp = bin_dir / f".{link_name}.tmp-{uuid.uuid4().hex[:8]}"
+    try:
+        os.symlink(str(target), tmp)
+        os.replace(tmp, link)
+        return
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    if link.exists() or link.is_symlink():
+        try:
+            link.unlink()
+        except OSError:
+            pass
+    shutil.copy2(target, link)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+_NODE_BOOTSTRAP_LOCK = threading.Lock()
+
+
+def _ensure_node_runtime() -> tuple[str, str]:
+    """Guarantee a private pinned Node.js runtime under ~/.local; return
+    (npm path, node bin dir). Reuses a valid existing runtime without any
+    download; verifies SHA-256 strictly against the pinned checksum."""
+    with _NODE_BOOTSTRAP_LOCK:
+        return _ensure_node_runtime_locked()
+
+
+def _ensure_node_runtime_locked() -> tuple[str, str]:
+    arch = _node_bootstrap_arch()
+    if arch is None:
+        raise RuntimeError(
+            f"pinned Node.js bootstrap unsupported on {sys.platform}/{platform.machine()}"
+        )
+    existing = _find_private_npm()
+    if existing is not None:
+        node_bin = Path(existing[1])
+        _link_local_bin(node_bin / "node", "node")
+        _link_local_bin(node_bin / "npm", "npm")
+        return existing
+    pinned = NODE_BOOTSTRAP_TARBALLS.get(arch)
+    if pinned is None:
+        raise RuntimeError(f"no pinned Node.js tarball for architecture {arch!r}")
+    url, expected_sha256 = pinned
+    root = _local_prefix() / "share" / "klanker-node"
+    downloads = root / ".downloads"
+    downloads.mkdir(parents=True, exist_ok=True)
+    part = downloads / f"node-{NODE_BOOTSTRAP_VERSION}-linux-{arch}.tar.xz.part"
+    try:
+        _download_file(url, part)
+        if _sha256_file(part) != expected_sha256:
+            raise RuntimeError("pinned Node.js runtime checksum mismatch")
+    except Exception:
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        raise
+    staging = root / f".staging-{uuid.uuid4().hex[:12]}"
+    staging.mkdir(parents=True, exist_ok=True)
+    try:
+        _safe_extract_tar_xz(part, staging)
+        extracted = staging / f"node-{NODE_BOOTSTRAP_VERSION}-linux-{arch}"
+        node_bin = extracted / "bin"
+        if not (node_bin / "node").exists() or not (node_bin / "npm").exists():
+            raise RuntimeError("pinned Node.js tarball is missing bin/node or bin/npm")
+        final = _private_node_dir(arch)
+        if final.exists():
+            shutil.rmtree(final, ignore_errors=True)
+        os.rename(extracted, final)  # same parent dir -> same fs -> atomic
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+        try:
+            part.unlink()
+        except OSError:
+            pass
+    node_bin = _private_node_dir(arch) / "bin"
+    _link_local_bin(node_bin / "node", "node")
+    _link_local_bin(node_bin / "npm", "npm")
+    return (str(node_bin / "npm"), str(node_bin))
+
+
 def agent_spec(agent_id: str) -> dict[str, Any]:
     spec = CURATED_ACP_SPECS.get(str(agent_id or "").strip())
     if spec is None:
@@ -150,7 +362,10 @@ def resolve_spec_exe(spec: dict[str, Any], *, refresh: bool = False) -> str | No
 def install_blocked_reason(spec: dict[str, Any]) -> str:
     """Empty when install can run; concise human reason otherwise."""
     if spec["id"] in ("claude", "codex") and not shutil.which("npm"):
-        return _NPM_BLOCKED.format(binary=spec["binary"])
+        # No system npm is fine when a private runtime already exists or the
+        # host arch can bootstrap the pinned one — blocked otherwise.
+        if _find_private_npm() is None and _node_bootstrap_arch() is None:
+            return _NPM_BLOCKED.format(binary=spec["binary"])
     if spec["id"] == "devin":
         argv, tools = spec["install"]()
         missing = [t for t in tools if not shutil.which(t)]
@@ -245,16 +460,39 @@ def _ensure_provider_manifest(spec: dict[str, Any], config: Any = None) -> None:
         pass
 
 
-def _run_cmd(argv: list[str], timeout: float) -> Any:
+def _run_cmd(argv: list[str], timeout: float, env: dict[str, str] | None = None) -> Any:
     """Seam for tests — the one place install commands execute."""
-    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
 
 
 def _run_install(agent_id: str, job: dict[str, Any], config: Any, on_done: Any) -> None:
     spec = agent_spec(agent_id)
     argv, _tools = spec["install"]()
+    env: dict[str, str] | None = None
+    if spec["id"] in ("claude", "codex") and not _windows() and not shutil.which("npm"):
+        # No host npm (stock Docker image): bootstrap the pinned private
+        # runtime into ~/.local and drive its npm directly.
+        try:
+            npm_path, node_bin_dir = _ensure_node_runtime()
+        except Exception as exc:
+            job["status"] = "error"
+            job["error"] = f"Node.js runtime bootstrap failed: {exc}"
+            job["finished_at"] = time.time()
+            return
+        package = str(argv[-1])
+        argv = [npm_path, "install", "-g", "--prefix", str(_local_prefix()), package]
+        env = dict(os.environ)
+        env["PATH"] = os.pathsep.join([
+            node_bin_dir,
+            str(_local_prefix() / "bin"),
+            env.get("PATH", ""),
+        ])
     try:
-        proc = _run_cmd(argv, _INSTALL_TIMEOUT_SEC)
+        if env is None:
+            # two-arg form keeps legacy test seams (argv, timeout) working
+            proc = _run_cmd(argv, _INSTALL_TIMEOUT_SEC)
+        else:
+            proc = _run_cmd(argv, _INSTALL_TIMEOUT_SEC, env=env)
         job["output_tail"] = _tail(f"{proc.stdout or ''}\n{proc.stderr or ''}")
         job["returncode"] = proc.returncode
     except Exception as exc:
@@ -265,7 +503,10 @@ def _run_install(agent_id: str, job: dict[str, Any], config: Any, on_done: Any) 
     resolved = resolve_spec_exe(spec, refresh=True)
     if not resolved:
         job["status"] = "error"
-        job["error"] = f"{spec['binary']} still not on PATH after install"
+        job["error"] = (
+            f"{spec['binary']} still not on PATH after install "
+            f"(installer exit {job.get('returncode')})"
+        )
         job["finished_at"] = time.time()
         return
     job["resolved_path"] = resolved

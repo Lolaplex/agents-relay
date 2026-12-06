@@ -226,7 +226,11 @@ class TestAcpInstallFlow(unittest.TestCase):
             self.assertIn("not on PATH", latest["error"])
 
     def test_npm_missing_blocks_claude_and_codex(self):
-        with patch.object(acp_setup.shutil, "which", lambda t: None if t == "npm" else t):
+        # simulate a host where npm is missing AND no pinned bootstrap is
+        # possible (Windows / unsupported arch) — on Linux x64/arm64 the
+        # bootstrap makes claude/codex installable without system npm.
+        no_bootstrap = patch.object(acp_setup, "_node_bootstrap_arch", lambda: None)
+        with no_bootstrap, patch.object(acp_setup.shutil, "which", lambda t: None if t == "npm" else t):
             for agent in ("claude", "codex"):
                 spec = acp_setup.agent_spec(agent)
                 reason = acp_setup.install_blocked_reason(spec)
@@ -342,7 +346,8 @@ class TestAcpCandidatesShape(unittest.TestCase):
     def test_candidates_carry_setup_metadata(self):
         from agents_relay.providers_api import acp_agent_candidates
 
-        with patch.object(acp_setup.shutil, "which", lambda t: None if t == "npm" else t):
+        no_bootstrap = patch.object(acp_setup, "_node_bootstrap_arch", lambda: None)
+        with no_bootstrap, patch.object(acp_setup.shutil, "which", lambda t: None if t == "npm" else t):
             rows = acp_agent_candidates(refresh=True)
         self.assertEqual({r["id"] for r in rows}, {"devin", "claude", "codex"})
         for row in rows:
@@ -458,7 +463,10 @@ class TestAcpSetupHttpGate(unittest.TestCase):
         self.assertEqual(status, 404)
 
     def test_npm_missing_install_400_over_http(self):
-        with patch.object(acp_setup.shutil, "which", lambda t: None):
+        with (
+            patch.object(acp_setup.shutil, "which", lambda t: None),
+            patch.object(acp_setup, "_node_bootstrap_arch", lambda: None),
+        ):
             status, data = self.srv.request("POST", "/v1/providers/agents/claude/install", {})
             self.assertEqual(status, 400)
             self.assertIn("npm", json.dumps(data))
