@@ -553,7 +553,7 @@ class TestDiscordDispatch(unittest.TestCase):
 
 class TestDiscordAmbient(unittest.TestCase):
     def setUp(self) -> None:
-        self.cfg = _cfg(discord_ambient=True)
+        self.cfg = _cfg(discord_ambient=True, discord_require_mention=False)
         self.registry = reset_registry(self.cfg)
         self.io = DiscordIoCapture()
         self.patcher = self.io.patch()
@@ -689,6 +689,28 @@ class TestDiscordAmbient(unittest.TestCase):
             bot_user_id=999,
         )
         self.assertFalse(done.wait(0.5))
+
+    def test_require_mention_records_but_spawns_no_ambient_turn(self):
+        from agents_relay.discord_adapter import dispatch_message
+
+        cfg = _cfg(discord_ambient=True, discord_require_mention=True)
+        registry = reset_registry(cfg)
+        try:
+            done = threading.Event()
+            with patch("agents_relay.discord_adapter._record_ambient_message") as rec:
+                dispatch_message(
+                    _message("unaddressed chatter"),
+                    config=cfg,
+                    on_turn=lambda **kw: done.set() or _result(),
+                    registry=registry,
+                    bot_user_id=999,
+                )
+            rec.assert_called_once()
+            self.assertFalse(done.wait(0.5))
+            self.assertEqual(registry.list_chat("discord:777:123"), [])
+        finally:
+            registry.shutdown()
+            reset_registry(cfg)
 
 
 class TestDiscordApprovals(unittest.TestCase):
