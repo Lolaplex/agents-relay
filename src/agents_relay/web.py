@@ -770,7 +770,7 @@ def _event_payload(entry: dict[str, Any], event: Any) -> dict[str, Any] | None:
         }
     if event.type == "tool_end":
         d = getattr(event, "data", None) or {}
-        return {
+        out: dict[str, Any] = {
             "type": "tool_end",
             "id": str(d.get("id") or ""),
             "tool": str(d.get("tool") or ""),
@@ -779,6 +779,40 @@ def _event_payload(entry: dict[str, Any], event: Any) -> dict[str, Any] | None:
             "result_preview": str(d.get("result_preview") or ""),
             "error": d.get("error"),
         }
+        ws_ref = str((entry.get("meta") or {}).get("workspace") or "")
+        if d.get("artifacts") and ws_ref:
+            from .artifacts import sanitize_artifact_refs
+
+            arts = sanitize_artifact_refs(ws_ref, d.get("artifacts"))
+            if arts:
+                out["artifacts"] = arts
+        return out
+    if event.type == "artifact":
+        d = getattr(event, "data", None) or {}
+        ws_ref = str((entry.get("meta") or {}).get("workspace") or "")
+        art = d.get("artifact")
+        if ws_ref and isinstance(art, dict):
+            from .artifacts import sanitize_artifact_refs
+
+            sanitized = sanitize_artifact_refs(ws_ref, [art])
+            if sanitized:
+                return {
+                    "type": "artifact",
+                    "id": str(d.get("id") or ""),
+                    "tool": str(d.get("tool") or ""),
+                    "artifact": sanitized[0],
+                }
+        return None
+    if event.type == "artifacts":
+        d = getattr(event, "data", None) or {}
+        ws_ref = str((entry.get("meta") or {}).get("workspace") or "")
+        if ws_ref and isinstance(d.get("artifacts"), list):
+            from .artifacts import sanitize_artifact_refs
+
+            sanitized = sanitize_artifact_refs(ws_ref, d.get("artifacts"))
+            if sanitized:
+                return {"type": "artifacts", "artifacts": sanitized}
+        return None
     if event.type == "tier":
         d = getattr(event, "data", None) or {}
         tier = str(d.get("tier") or event.text or "")
@@ -813,9 +847,17 @@ def _event_payload(entry: dict[str, Any], event: Any) -> dict[str, Any] | None:
             "alias": event.alias,
             "returncode": event.returncode,
         }
-        error = str((getattr(event, "data", None) or {}).get("error") or "")
+        d = getattr(event, "data", None) or {}
+        error = str(d.get("error") or "")
         if error:
             payload["error"] = error
+        ws_ref = str((entry.get("meta") or {}).get("workspace") or "")
+        if ws_ref and isinstance(d.get("artifacts"), list):
+            from .artifacts import sanitize_artifact_refs
+
+            arts = sanitize_artifact_refs(ws_ref, d.get("artifacts"))
+            if arts:
+                payload["artifacts"] = arts
         return payload
     return {"type": "error", "text": event.text or "turn failed"}
 
