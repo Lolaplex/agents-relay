@@ -1776,12 +1776,28 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             from .web import steer_active
 
-            _run_id, active = steer_active(
-                web_session,
-                text,
-                workspace=_body_ws(body),
-                persona=str(body.get("persona") or "").strip(),
-            )
+            # Optional host-app steering seam.  Klanker's abi/v1 adapter uses
+            # it to route web-session injection through the kernel turn
+            # registry; a bare relay has no hook and keeps the legacy path.
+            steered = None
+            steer_hook = getattr(self, "web_turn_steer_hook", None)
+            if callable(steer_hook):
+                steered = steer_hook(
+                    web_session,
+                    text,
+                    workspace=_body_ws(body),
+                    persona=str(body.get("persona") or "").strip(),
+                    handler=self,
+                )
+            if steered is None:
+                _run_id, active = steer_active(
+                    web_session,
+                    text,
+                    workspace=_body_ws(body),
+                    persona=str(body.get("persona") or "").strip(),
+                )
+            else:
+                _run_id, active = steered
             if active is None:
                 self._write_json(
                     {"error": "no active run for session",
@@ -4457,6 +4473,13 @@ class TurnHandler(BaseHTTPRequestHandler):
             if not paths and not original.strip():
                 self.send_error(400, "; ".join(attachment_notes) or "attachment rejected")
                 return
+        # Optional host-app execution seam after all legacy validation and
+        # attachment materialization.  Klanker's abi/v1 adapter consumes the
+        # fully prepared TurnParams here and writes the legacy SSE wire shape
+        # itself; a bare relay has no hook and keeps iter_loop_stream below.
+        stream_hook = getattr(self, "legacy_stream_hook", None)
+        if callable(stream_hook) and stream_hook(self, params, attachment_notes):
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
