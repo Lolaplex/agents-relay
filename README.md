@@ -129,9 +129,10 @@ Telegram and Discord chats can send `/jobs`, `/stop`, `/stop <id>`, and `/steer 
 | `AGENTS_RELAY_MAX_JOBS_PER_CHAT` | Legacy concurrency cap for non-serialized `JobRegistry` users (default 3). Telegram/Discord conversation turns are serialized regardless; extra messages queue (queue cap 20) |
 | `AGENTS_RELAY_WAIT_TEXT` | Telegram placeholder while a turn runs (default `One moment …`). Status and fallback lines are English |
 | `RELAY_HOST` / `RELAY_PORT` | Bind (default `127.0.0.1:8787`; `GATEWAY_HOST` / `GATEWAY_PORT` fallbacks) |
-| `AGENTS_RELAY_WEB_DIR` | Static dir for `GET /app/` (default: bundled `agents_relay/web/` herd PWA) |
+| `AGENTS_RELAY_WEB_DIR` | Static dir for `GET /` (default: bundled `agents_relay/web/` when present) |
 | `TELEGRAM_POLL_TIMEOUT` | Long-poll seconds, clamped 1–50 (default 50) |
-| `RELAY_WEB_TOKEN` | Enables cookie auth and the web surface. Empty = no web surface |
+| `RELAY_WEB_TOKEN` | Enables cookie auth and the token-protected web surface |
+| `RELAY_NO_AUTH` | `1` suppresses implicit relay/web token resolution. With no explicit tokens, the API and configured static web surface are unprotected; explicit `RELAY_SECRET`/`RELAY_WEB_TOKEN` still win |
 | `RELAY_WEB_USER` | Harness `--user` for web turns (default `web`) |
 | `RELAY_STATIC_DIR` | Directory served at `/` (the dashboard build). Empty = no static assets |
 | `RELAY_WEB_SECURE` | `0` drops the `Secure` cookie flag for plain-HTTP local testing (default on) |

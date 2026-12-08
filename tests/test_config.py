@@ -95,10 +95,12 @@ class TestSymmetricAuth(unittest.TestCase):
 
         os.environ["RELAY_NO_AUTH"] = "1"
         cfg = RelayConfig.from_env()
+        self.assertTrue(cfg.no_auth)
         self.assertEqual(cfg.relay_secret, "")
         self.assertEqual(cfg.web_token, "")
         os.environ["RELAY_SECRET"] = "explicit"
         cfg = RelayConfig.from_env()
+        self.assertTrue(cfg.no_auth)
         self.assertEqual(cfg.relay_secret, "explicit")
         self.assertEqual(cfg.web_token, "")
 
