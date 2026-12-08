@@ -348,6 +348,19 @@ def web_enabled(config: RelayConfig) -> bool:
     return bool((config.web_token or "").strip())
 
 
+def auth_disabled(config: RelayConfig) -> bool:
+    """True only for the explicit no-auth opt-out with no effective tokens."""
+    return bool(
+        getattr(config, "no_auth", False)
+        and not (config.relay_secret or "").strip()
+        and not (config.web_token or "").strip()
+    )
+
+
+def static_enabled(config: RelayConfig) -> bool:
+    return web_enabled(config) or auth_disabled(config)
+
+
 def web_root() -> Path:
     """Bundled PWA root. ``AGENTS_RELAY_WEB_DIR`` overrides it."""
     override = os.environ.get("AGENTS_RELAY_WEB_DIR", "").strip()
@@ -583,14 +596,20 @@ def handle_logout(handler: BaseHTTPRequestHandler) -> None:
 def handle_status(handler: BaseHTTPRequestHandler) -> None:
     config = handler._cfg()  # type: ignore[attr-defined]
     raw = cookie_from_header(handler.headers.get("Cookie") or "")
-    user = verify_cookie(config, raw) if web_enabled(config) else None
+    disabled = auth_disabled(config)
+    user = config.web_user if disabled else (
+        verify_cookie(config, raw) if web_enabled(config) else None
+    )
+    auth_required = not disabled and bool(
+        (config.relay_secret or config.web_token or "").strip()
+    )
     is_secure = _secure_for(handler, config)
     host = _host_only(handler.headers.get("Host") or "")
     plain_http_non_loopback = (
         _forwarded_proto(handler) != "https" and host not in _LOOPBACK_HOSTS
     )
     cookie_warning = ""
-    if is_secure and plain_http_non_loopback:
+    if auth_required and is_secure and plain_http_non_loopback:
         cookie_warning = (
             "Relay issues Secure cookies but this request reached it over "
             "plain HTTP on a non-loopback host; browsers drop the cookie "
@@ -603,6 +622,7 @@ def handle_status(handler: BaseHTTPRequestHandler) -> None:
             "authenticated": bool(user),
             "user": user or "",
             "enabled": web_enabled(config),
+            "auth_required": auth_required,
             "secure_cookie": is_secure,
             "cookie_warning": cookie_warning,
         },

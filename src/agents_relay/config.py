@@ -143,6 +143,7 @@ class RelayConfig:
     discord_approver: str = ""
     discord_ambient: bool = False
     vapid_subject: str = ""
+    no_auth: bool = False
 
     @classmethod
     def from_env(cls) -> "RelayConfig":
@@ -198,6 +199,7 @@ class RelayConfig:
             discord_approver=_clean(os.environ.get("DISCORD_APPROVER", "")),
             discord_ambient=_flag(os.environ.get("DISCORD_AMBIENT", "")),
             vapid_subject=_clean(os.environ.get("RELAY_VAPID_SUBJECT", "")) or "mailto:notifications@klanker.local",
+            no_auth=_flag(os.environ.get("RELAY_NO_AUTH", "")),
         )
 
 

@@ -221,6 +221,88 @@ class TestStatic(unittest.TestCase):
                 srv.close()
 
 
+class TestNoAuthStatic(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        root = Path(self.dir.name)
+        (root / "index.html").write_text("<h1>open dashboard</h1>", encoding="utf-8")
+        assets = root / "assets"
+        assets.mkdir()
+        (assets / "app.js").write_text("console.log('open')", encoding="utf-8")
+        (root / "manifest.webmanifest").write_text("{}", encoding="utf-8")
+        self.root = root
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def _server(self, **overrides) -> _Server:
+        return _Server(_cfg(static_dir=str(self.root), **overrides))
+
+    def test_no_auth_serves_static_and_status_without_cookie(self):
+        srv = self._server(relay_secret="", web_token="", no_auth=True)
+        try:
+            root = srv.request("GET", "/")
+            self.assertEqual(root.status, 200)
+            self.assertIn("text/html", root.getheader("Content-Type") or "")
+            self.assertIn(b"open dashboard", root.read())
+
+            asset = srv.request("GET", "/assets/app.js")
+            self.assertEqual(asset.status, 200)
+            self.assertIn(b"console.log", asset.read())
+
+            manifest = srv.request("GET", "/manifest.webmanifest")
+            self.assertEqual(manifest.status, 200)
+            manifest.read()
+
+            status = srv.request("GET", "/v1/auth/status")
+            self.assertEqual(status.status, 200)
+            data = json.loads(status.read().decode())
+            self.assertTrue(data["authenticated"])
+            self.assertFalse(data["auth_required"])
+        finally:
+            srv.close()
+
+    def test_no_auth_events_stream_accepts_without_secret(self):
+        srv = self._server(relay_secret="", web_token="", no_auth=True)
+        conn = HTTPConnection(srv.host, srv.port, timeout=5)
+        try:
+            conn.request("GET", "/v1/events")
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.read(len(b": connected\n\n")), b": connected\n\n")
+        finally:
+            conn.close()
+            srv.close()
+
+    def test_static_stays_closed_without_token_or_no_auth(self):
+        srv = self._server(relay_secret="expected", web_token="", no_auth=False)
+        try:
+            root = srv.request("GET", "/")
+            self.assertEqual(json.loads(root.read().decode()), {"ok": True})
+
+            asset = srv.request("GET", "/assets/app.js")
+            self.assertEqual(asset.status, 404)
+            asset.read()
+
+            events = srv.request("GET", "/v1/events")
+            self.assertEqual(events.status, 401)
+            events.read()
+        finally:
+            srv.close()
+
+    def test_token_static_flow_still_serves_assets(self):
+        srv = self._server(relay_secret="expected", web_token="tok", no_auth=False)
+        try:
+            root = srv.request("GET", "/")
+            self.assertEqual(root.status, 200)
+            self.assertIn(b"open dashboard", root.read())
+            asset = srv.request("GET", "/assets/app.js")
+            self.assertEqual(asset.status, 200)
+            asset.read()
+        finally:
+            srv.close()
+
+
 class TestChatStream(unittest.TestCase):
     def setUp(self):
         self.srv = _Server(_cfg())

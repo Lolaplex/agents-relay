@@ -56,6 +56,7 @@ handle_runs_attach = _lazy_call("web", "handle_runs_attach")
 handle_status = _lazy_call("web", "handle_status")
 handle_token_query = _lazy_call("web", "handle_token_query")
 serve_static = _lazy_call("web", "serve_static")
+static_enabled = _lazy_call("web", "static_enabled")
 verify_cookie = _lazy_call("web", "verify_cookie")
 web_enabled = _lazy_call("web", "web_enabled")
 handle_push_send = _lazy_call("push", "handle_push_send")
@@ -5389,7 +5390,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             self._handle_session_get(parts, query_params)
             return
         if path in ("/health", "/"):
-            if path == "/" and web_enabled(cfg):
+            if path == "/" and static_enabled(cfg):
                 if str(query_params.get("token") or "").strip() and handle_token_query(
                     self, str(query_params["token"])
                 ):
@@ -5425,7 +5426,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                     body["klanker_version"] = klanker_version
             self._write_json(body, 200)
             return
-        if web_enabled(cfg) and serve_static(self, path):
+        if static_enabled(cfg) and serve_static(self, path):
             return
         if path == "/v1/a2a/peers":
             if not _check_secret(self, self.relay_secret, query_params):
