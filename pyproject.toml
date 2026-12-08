@@ -27,7 +27,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-push = ["pywebpush>=2.0"]
+push = ["cryptography>=42"]
 discord = ["websocket-client>=1.9.2,<1.10"]
 
 [project.urls]

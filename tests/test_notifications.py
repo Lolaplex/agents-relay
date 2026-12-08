@@ -581,3 +581,109 @@ def test_ring_trim_preserves_unread_approval_over_read_noise():
     assert len(stored) == 500
     assert any(row["id"] == "ntf_keep" for row in stored)
     assert stored[0]["title"] == "newest"
+
+
+class TestNotificationChannelConfigAndStatus:
+    def test_prefs_include_channel_status_and_host_meta(self):
+        cfg = _cfg(telegram_bot_token="tg-env-tok", telegram_allowed_chat_ids=(12345,))
+        server, thread = _server(cfg)
+        try:
+            status, out = _request(server, "GET", "/v1/notifications/prefs")
+            assert status == 200
+            assert out["ok"] is True
+            assert out["channel_status"]["telegram"]["configured"] is True
+            assert out["channel_status"]["telegram"]["token_configured"] is True
+            assert out["channel_status"]["telegram"]["token_source"] == "env"
+            assert out["channel_status"]["telegram"]["target"] == "12345"
+            assert out["channel_status"]["telegram"]["polling_active"] is True
+            assert out["channel_status"]["discord"]["configured"] is False
+            assert isinstance(out.get("host"), dict)
+            assert "tg-env-tok" not in json.dumps(out)
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
+    def test_configure_channel_writes_vault_secret_and_enables_live_delivery(self):
+        cfg = _cfg()
+        server, thread = _server(cfg)
+        try:
+            status, out = _request(
+                server,
+                "POST",
+                "/v1/notifications/channels/telegram",
+                {"bot_token": "999:secret-tg-token", "target": "777888", "enabled": True},
+            )
+            assert status == 200
+            assert out["ok"] is True
+            assert "999:secret-tg-token" not in json.dumps(out)
+            assert out["channel_status"]["telegram"]["configured"] is True
+            assert out["channel_status"]["telegram"]["token_source"] == "vault"
+            assert out["channel_status"]["telegram"]["target"] == "777888"
+            assert out["channel_status"]["telegram"]["restart_required"] is True
+            assert out["prefs"]["targets"]["telegram"] == "777888"
+            assert out["prefs"]["channels"]["telegram"] is True
+
+            with patch("agents_relay.telegram_adapter.send_to_user", return_value={"message_ids": [42]}) as mock_send:
+                test_status, test_out = _request(
+                    server,
+                    "POST",
+                    "/v1/notifications/test",
+                    {"channel": "telegram"},
+                )
+            assert test_status == 200
+            assert test_out["ok"] is True
+            assert test_out["result"]["status"] == "sent"
+            assert mock_send.called
+            assert mock_send.call_args.kwargs["token"] == "999:secret-tg-token"
+            assert mock_send.call_args.kwargs["chat_id"] == 777888
+
+            # Clearing token removes it from host vault and flips configured -> False.
+            clear_status, clear_out = _request(
+                server,
+                "POST",
+                "/v1/notifications/channels/telegram",
+                {"clear_token": True},
+            )
+            assert clear_status == 200
+            assert clear_out["channel_status"]["telegram"]["token_configured"] is False
+            assert clear_out["channel_status"]["telegram"]["configured"] is False
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
+    def test_configure_channel_rejects_invalid_target_and_ws_member(self):
+        from agents_relay.devices import mint_device
+
+        cfg = _cfg()
+        member = mint_device(label="guest", role="ws_member", allowlist=["alpha"])
+        server, thread = _server(cfg)
+        try:
+            bad_status, _ = _request(
+                server,
+                "POST",
+                "/v1/notifications/channels/telegram",
+                {"target": "not-a-chat-id"},
+            )
+            assert bad_status == 400
+
+            denied_status, _ = _request(
+                server,
+                "POST",
+                "/v1/notifications/channels/telegram",
+                {"target": "123"},
+                token=member["device_token"],
+            )
+            assert denied_status == 403
+
+            test_denied, _ = _request(
+                server,
+                "POST",
+                "/v1/notifications/test",
+                {"channel": "telegram"},
+                token=member["device_token"],
+            )
+            assert test_denied == 403
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
