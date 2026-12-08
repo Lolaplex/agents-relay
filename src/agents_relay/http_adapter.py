@@ -1699,9 +1699,19 @@ class TurnHandler(BaseHTTPRequestHandler):
         if ctx.get("kind") == "device" and ctx.get("role") != "client":
             self.send_error(403, "notification prefs are operator-only")
             return
-        from .notifications import get_prefs
+        from .notifications import _host_meta, channel_status, get_prefs
 
-        self._write_json({"ok": True, "prefs": get_prefs(self._cfg())}, 200)
+        cfg = self._cfg()
+        prefs = get_prefs(cfg)
+        self._write_json(
+            {
+                "ok": True,
+                "prefs": prefs,
+                "channel_status": channel_status(cfg, prefs),
+                "host": _host_meta(),
+            },
+            200,
+        )
 
     def _handle_notification_prefs_put(self) -> None:
         ctx = self._auth_ctx()
@@ -1712,14 +1722,74 @@ class TurnHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         raw = body.get("prefs") if isinstance(body.get("prefs"), dict) else body
-        from .notifications import save_prefs
+        from .notifications import _host_meta, channel_status, save_prefs
 
+        cfg = self._cfg()
         try:
-            prefs = save_prefs(raw, self._cfg())
+            prefs = save_prefs(raw, cfg)
         except ValueError as exc:
             self.send_error(400, str(exc))
             return
-        self._write_json({"ok": True, "prefs": prefs}, 200)
+        self._write_json(
+            {
+                "ok": True,
+                "prefs": prefs,
+                "channel_status": channel_status(cfg, prefs),
+                "host": _host_meta(),
+            },
+            200,
+        )
+
+    def _handle_notification_channel_configure(self, platform: str) -> None:
+        ctx = self._auth_ctx()
+        if ctx.get("kind") == "device" and ctx.get("role") != "client":
+            self.send_error(403, "notification channel config is operator-only")
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        from .notifications import configure_channel
+
+        bot_token = body.get("bot_token") if "bot_token" in body else None
+        if bot_token is not None and not isinstance(bot_token, str):
+            self.send_error(400, "bot_token must be a string")
+            return
+        target = body.get("target") if "target" in body else None
+        if target is not None and not isinstance(target, str):
+            self.send_error(400, "target must be a string")
+            return
+        enabled = body.get("enabled") if isinstance(body.get("enabled"), bool) else None
+        try:
+            out = configure_channel(
+                platform,
+                self._cfg(),
+                bot_token=bot_token,
+                clear_token=bool(body.get("clear_token")),
+                target=target,
+                enabled=enabled,
+            )
+        except ValueError as exc:
+            self.send_error(400, str(exc))
+            return
+        self._write_json({"ok": True, **out}, 200)
+
+    def _handle_notification_test(self) -> None:
+        ctx = self._auth_ctx()
+        if ctx.get("kind") == "device" and ctx.get("role") != "client":
+            self.send_error(403, "notification test is operator-only")
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        channel = str(body.get("channel") or "").strip().lower()
+        from .notifications import send_test_notification
+
+        try:
+            result = send_test_notification(channel, self._cfg())
+        except ValueError as exc:
+            self.send_error(400, str(exc))
+            return
+        self._write_json({"ok": True, "channel": channel, "result": result}, 200)
 
     def _handle_push_unsubscribe(self, query_params: dict) -> None:
         raw_len = (self.headers.get("Content-Length") or "0").strip()
@@ -2465,6 +2535,19 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(401, "unauthorized")
                 return
             self._handle_notifications_read_all(query_params)
+            return
+        if path == "/v1/notifications/test":
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            self._handle_notification_test()
+            return
+        if (len(parts) == 5 and parts[1] == "v1"
+                and parts[2] == "notifications" and parts[3] == "channels"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            self._handle_notification_channel_configure(parts[4])
             return
         if (len(parts) == 5 and parts[1] == "v1"
                 and parts[2] == "notifications"):

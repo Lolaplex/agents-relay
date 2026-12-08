@@ -8,8 +8,10 @@ over that record — never independent sources of truth.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import logging
+import os
 import re
 import secrets
 import threading
@@ -110,6 +112,284 @@ def _host_id() -> str:
         return str(Host.from_env().host_id() or "").strip()
     except Exception:  # noqa: BLE001 - host id is best-effort metadata
         return ""
+
+
+def _host_meta() -> dict[str, str]:
+    hid = ""
+    label = ""
+    try:
+        host = Host.from_env()
+        hid = str(host.host_id() or "").strip()
+        label_fn = getattr(host, "host_label", None)
+        if callable(label_fn):
+            label = str(label_fn() or "").strip()
+    except Exception:  # noqa: BLE001 - best-effort metadata
+        pass
+    return {"id": hid, "label": label or hid}
+
+
+_CHANNEL_SECRET_ENV = {
+    "telegram": "TELEGRAM_BOT_TOKEN",
+    "discord": "DISCORD_BOT_TOKEN",
+}
+
+
+def _vault_secret(key: str) -> str:
+    try:
+        from agents_workspace import secrets_host_file
+
+        path = secrets_host_file(Host.from_env())
+        if path.is_file():
+            raw = read_json_any(path)
+            if isinstance(raw, dict):
+                val = str(raw.get(key) or "").strip()
+                if val:
+                    return val
+    except Exception:  # noqa: BLE001 - vault read is best-effort
+        pass
+    return ""
+
+
+def _resolve_live_token(platform: str, cfg: RelayConfig) -> tuple[str, str]:
+    env_key = _CHANNEL_SECRET_ENV.get(platform, "")
+    if not env_key:
+        return "", ""
+    vault_val = _vault_secret(env_key)
+    if vault_val:
+        return vault_val, "vault"
+    cfg_val = str(
+        cfg.telegram_bot_token if platform == "telegram" else cfg.discord_bot_token
+    ).strip()
+    if cfg_val:
+        return cfg_val, "env"
+    env_val = str(os.environ.get(env_key) or "").strip()
+    if env_val:
+        return env_val, "env"
+    return "", ""
+
+
+def _parse_numeric_target_id(spec: str, platform: str) -> int | None:
+    text = str(spec or "").strip()
+    if not text:
+        return None
+    try:
+        from .chat_dispatch import parse_target
+
+        parsed = parse_target(text)
+        if parsed.platform == platform:
+            raw_id = parsed.thread_id or parsed.channel_id
+            return int(raw_id)
+    except Exception:  # noqa: BLE001 - fall back to bare/shorthand id
+        pass
+    head, sep, tail = text.partition(":")
+    raw = tail if sep and head.lower() == platform else text
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _live_chat_config(cfg: RelayConfig, prefs: dict[str, Any]) -> RelayConfig:
+    """Resolve live vault bot tokens and operator-saved targets without restart."""
+    tg_token, _ = _resolve_live_token("telegram", cfg)
+    dc_token, _ = _resolve_live_token("discord", cfg)
+    targets = prefs.get("targets") if isinstance(prefs.get("targets"), dict) else {}
+    tg_ids = list(cfg.telegram_allowed_chat_ids)
+    tg_target_id = _parse_numeric_target_id(str(targets.get("telegram") or ""), "telegram")
+    if tg_target_id is not None and tg_target_id not in tg_ids:
+        tg_ids.append(tg_target_id)
+    dc_ids = list(cfg.discord_allowed_channel_ids)
+    dc_target_id = _parse_numeric_target_id(str(targets.get("discord") or ""), "discord")
+    if dc_target_id is not None and dc_target_id not in dc_ids:
+        dc_ids.append(dc_target_id)
+    return dataclasses.replace(
+        cfg,
+        telegram_bot_token=tg_token,
+        discord_bot_token=dc_token,
+        telegram_allowed_chat_ids=tuple(tg_ids),
+        discord_allowed_channel_ids=tuple(dc_ids),
+    )
+
+
+def channel_status(
+    config: RelayConfig | None = None,
+    prefs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Honest host-side readiness for each notification delivery channel."""
+    cfg = config or RelayConfig.from_env()
+    cur = prefs if isinstance(prefs, dict) else get_prefs(cfg)
+    targets = cur.get("targets") if isinstance(cur.get("targets"), dict) else {}
+
+    push_available = False
+    push_subs = 0
+    push_reason = ""
+    try:
+        from . import push
+
+        push_available = bool(
+            push._import_pywebpush() is not None or push._cryptography_available()
+        )
+        push_subs = len(push.load_subscriptions(config=cfg))
+        if not push_available:
+            push_reason = "Web Push encryption library (cryptography) is not installed on this host."
+    except Exception as exc:  # noqa: BLE001
+        push_reason = str(exc)[:200]
+
+    out: dict[str, Any] = {
+        "in_app": {"configured": True},
+        "desktop": {"configured": True},
+        "web_push": {
+            "configured": push_available,
+            "subscriptions": push_subs,
+            "reason": push_reason,
+        },
+    }
+    for platform in ("telegram", "discord"):
+        token, source = _resolve_live_token(platform, cfg)
+        boot_token = str(
+            cfg.telegram_bot_token if platform == "telegram" else cfg.discord_bot_token
+        ).strip()
+        defaults = [
+            str(int(x))
+            for x in (
+                cfg.telegram_allowed_chat_ids
+                if platform == "telegram"
+                else cfg.discord_allowed_channel_ids
+            )
+        ]
+        saved_target = str(targets.get(platform) or "").strip()
+        effective_target = saved_target or (defaults[0] if defaults else "")
+        canonical = (
+            _canonical_or_legacy_target(effective_target, platform, cfg)
+            if effective_target
+            else ""
+        )
+        out[platform] = {
+            "configured": bool(token and canonical),
+            "token_configured": bool(token),
+            "token_source": source,
+            "target": effective_target,
+            "target_saved": saved_target,
+            "default_targets": defaults,
+            "polling_active": bool(boot_token),
+            "restart_required": bool(token and token != boot_token),
+        }
+    return out
+
+
+def configure_channel(
+    platform: str,
+    config: RelayConfig | None = None,
+    *,
+    bot_token: str | None = None,
+    clear_token: bool = False,
+    target: str | None = None,
+    enabled: bool | None = None,
+) -> dict[str, Any]:
+    """Configure Telegram or Discord bot token (host vault) + default target."""
+    plat = str(platform or "").strip().lower()
+    if plat not in _CHANNEL_SECRET_ENV:
+        raise ValueError(f"unsupported channel: {platform!r}")
+    cfg = config or RelayConfig.from_env()
+    env_key = _CHANNEL_SECRET_ENV[plat]
+
+    clean_target: str | None = None
+    if target is not None:
+        clean_target = str(target).strip()
+        if clean_target and not _canonical_or_legacy_target(clean_target, plat, cfg):
+            noun = "Telegram chat ID" if plat == "telegram" else "Discord channel ID"
+            raise ValueError(f"invalid {noun}: {clean_target!r}")
+
+    if clear_token:
+        from agents_workspace import delete_secret
+
+        delete_secret(env_key)
+    elif bot_token is not None and str(bot_token).strip():
+        clean_tok = str(bot_token).strip()
+        if any(ch in clean_tok for ch in ("\r", "\n", "\x00")) or len(clean_tok) > 500:
+            raise ValueError("invalid bot token format")
+        from agents_workspace import write_secret
+
+        write_secret(env_key, clean_tok)
+
+    patch: dict[str, Any] = {}
+    if clean_target is not None:
+        patch["targets"] = {plat: clean_target}
+    if isinstance(enabled, bool):
+        patch["channels"] = {plat: enabled}
+    prefs = save_prefs(patch, cfg) if patch else get_prefs(cfg)
+    return {
+        "prefs": prefs,
+        "channel_status": channel_status(cfg, prefs),
+        "host": _host_meta(),
+    }
+
+
+def send_test_notification(
+    channel: str,
+    config: RelayConfig | None = None,
+) -> dict[str, Any]:
+    """Send a diagnostic test notification to one delivery channel."""
+    ch = str(channel or "").strip().lower()
+    if ch not in ("in_app", "web_push", "telegram", "discord"):
+        raise ValueError(f"unsupported test channel: {channel!r}")
+    cfg = config or RelayConfig.from_env()
+    prefs = get_prefs(cfg)
+    host_name = _host_meta().get("label") or "Klanker"
+    if ch == "in_app":
+        rec = emit_notification(
+            cfg,
+            type="system",
+            title=f"Test notification ({host_name})",
+            body="In-app notification delivery is working.",
+            source="settings:test",
+            emit_external=False,
+        )
+        return {"status": "sent", "id": rec.get("id", "")}
+    test_row = _base_record(
+        notif_type="system",
+        title=f"Klanker test notification ({host_name})",
+        body=f"{ch.replace('_', ' ').title()} notification delivery is configured and working.",
+        severity="info",
+        url="/",
+        workspace="",
+        persona="",
+        session="",
+        source="settings:test",
+        ref_id="",
+        dedupe_key="",
+    )
+    if ch == "web_push":
+        try:
+            from . import push
+
+            sent = push.send_push_all(
+                cfg,
+                {
+                    "title": test_row["title"],
+                    "body": test_row["body"],
+                    "tag": f"notif:{test_row['id']}",
+                    "url": "/",
+                    "notification_id": test_row["id"],
+                    "type": "system",
+                },
+                ttl=300,
+            )
+            return {"status": "sent", "count": int(sent)}
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "error", "error": _redact(str(exc))[:300]}
+    live_cfg = _live_chat_config(cfg, prefs)
+    token = live_cfg.telegram_bot_token if ch == "telegram" else live_cfg.discord_bot_token
+    if not token:
+        raise ValueError(f"{ch.title()} bot token is not configured on this host")
+    target = _default_chat_target(ch, prefs, live_cfg)
+    if not target:
+        noun = "chat ID" if ch == "telegram" else "channel ID"
+        raise ValueError(f"{ch.title()} {noun} is not configured")
+    try:
+        return _send_chat_target(test_row, live_cfg, target)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "target": target, "error": _redact(str(exc))[:300]}
 
 
 def _protected(row: dict[str, Any]) -> bool:
@@ -565,6 +845,8 @@ def _default_chat_target(platform: str, prefs: dict[str, Any], cfg: RelayConfig)
         return _canonical_or_legacy_target(configured, platform, cfg)
     if platform == "telegram" and cfg.telegram_allowed_chat_ids:
         return _canonical_or_legacy_target(str(int(cfg.telegram_allowed_chat_ids[0])), platform, cfg)
+    if platform == "discord" and cfg.discord_allowed_channel_ids:
+        return _canonical_or_legacy_target(str(int(cfg.discord_allowed_channel_ids[0])), platform, cfg)
     return ""
 
 
@@ -637,6 +919,7 @@ def _deliver_external(
     skip_channels: set[str] | tuple[str, ...] = (),
 ) -> dict[str, Any]:
     prefs = get_prefs(cfg)
+    live_cfg = _live_chat_config(cfg, prefs)
     quiet = _quiet_suppressed(row, prefs)
     skipped_channels = {str(item) for item in (skip_channels or ())}
     deliveries: dict[str, Any] = {}
@@ -651,7 +934,7 @@ def _deliver_external(
     skipped: list[str] = []
     suppressed = False
     if explicit:
-        explicit_targets, skipped, suppressed = _expand_deliver_spec(explicit, cfg)
+        explicit_targets, skipped, suppressed = _expand_deliver_spec(explicit, live_cfg)
 
     for platform in ("telegram", "discord"):
         if platform in skipped_channels:
@@ -660,13 +943,13 @@ def _deliver_external(
             targets = list(explicit_targets.get(platform) or [])
             platform_skipped = skipped if platform == "telegram" else []
         else:
-            configured = _default_chat_target(platform, prefs, cfg)
+            configured = _default_chat_target(platform, prefs, live_cfg)
             targets = [configured] if configured else []
             platform_skipped = []
         if suppressed and explicit:
             targets = []
         result = _deliver_chat_platform(
-            row, cfg, prefs, platform, targets,
+            row, live_cfg, prefs, platform, targets,
             quiet=quiet, skipped=platform_skipped,
         )
         if result is not None:
