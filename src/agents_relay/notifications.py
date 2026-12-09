@@ -11,6 +11,7 @@ import copy
 import dataclasses
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -40,6 +41,7 @@ LEDGER_LIMIT = 1000
 # klanker projects workspace notifications into agents-store datoms through
 # this hook; agents-relay intentionally does not depend on agents-store.
 on_notification_change_fn = None  # fn(record) -> None
+on_prefs_saved_fn = None  # fn(portable_prefs) -> None
 
 _LOCK = threading.RLock()
 
@@ -56,7 +58,9 @@ def notifications_path() -> Path:
     return Host.from_env().dir / "notifications.json"
 
 
-def prefs_path() -> Path:
+def prefs_path(host_dir: str | Path | None = None) -> Path:
+    if host_dir is not None:
+        return Path(host_dir).expanduser() / "notification_prefs.json"
     return Host.from_env().dir / "notification_prefs.json"
 
 
@@ -513,6 +517,7 @@ def default_prefs() -> dict[str, Any]:
             "timezone": "",
             "allow_urgent": True,
         },
+        "updated_at": 0.0,
     }
 
 
@@ -537,55 +542,94 @@ def _valid_hhmm(value: Any, fallback: str) -> str:
     return fallback
 
 
+def _prefs_timestamp(value: Any) -> float:
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(ts) or ts < 0:
+        return 0.0
+    return ts
+
+
+def _next_prefs_timestamp(previous: Any) -> float:
+    prior = _prefs_timestamp(previous)
+    now = time.time()
+    return now if now > prior else prior + 0.000001
+
+
+def _pref_channels() -> set[str]:
+    return {"in_app", "web_push", "desktop", "telegram", "discord"}
+
+
+def _merge_type_matrix(base: dict[str, Any], patch: Any) -> dict[str, dict[str, bool]]:
+    defaults = default_prefs()
+    channels = _pref_channels()
+    rows = patch if isinstance(patch, dict) else {}
+    out: dict[str, dict[str, bool]] = {}
+    for notif_type in NOTIFICATION_TYPES:
+        current = (
+            base.get(notif_type)
+            if isinstance(base.get(notif_type), dict)
+            else defaults["types"][notif_type]
+        )
+        out[notif_type] = _merge_bool_map(current, rows.get(notif_type), channels)
+    return out
+
+
+def _merge_quiet_hours(base: dict[str, Any], patch: Any) -> dict[str, Any]:
+    quiet = dict(base)
+    if not isinstance(patch, dict):
+        return quiet
+    if isinstance(patch.get("enabled"), bool):
+        quiet["enabled"] = patch["enabled"]
+    if isinstance(patch.get("allow_urgent"), bool):
+        quiet["allow_urgent"] = patch["allow_urgent"]
+    quiet["start"] = _valid_hhmm(patch.get("start"), str(quiet.get("start") or "23:00"))
+    quiet["end"] = _valid_hhmm(patch.get("end"), str(quiet.get("end") or "07:00"))
+    if isinstance(patch.get("timezone"), str):
+        quiet["timezone"] = patch["timezone"].strip()[:100]
+    return quiet
+
+
+def _raw_type_matrix(raw: dict[str, Any]) -> Any:
+    if isinstance(raw.get("types"), dict):
+        return raw.get("types")
+    return raw.get("categories")
+
+
 def _validate_prefs(raw: Any) -> dict[str, Any]:
     defaults = default_prefs()
     if not isinstance(raw, dict):
         return defaults
-    channels = {"in_app", "web_push", "desktop", "telegram", "discord"}
+    channels = _pref_channels()
     out = {
         "channels": _merge_bool_map(defaults["channels"], raw.get("channels"), channels),
-        "types": {},
+        "types": _merge_type_matrix(defaults["types"], _raw_type_matrix(raw)),
         "targets": dict(defaults["targets"]),
-        "quiet_hours": dict(defaults["quiet_hours"]),
+        "quiet_hours": _merge_quiet_hours(defaults["quiet_hours"], raw.get("quiet_hours")),
+        "updated_at": _prefs_timestamp(raw.get("updated_at")),
     }
-    raw_types = raw.get("types")
-    if isinstance(raw_types, dict):
-        for notif_type in NOTIFICATION_TYPES:
-            out["types"][notif_type] = _merge_bool_map(
-                defaults["types"][notif_type], raw_types.get(notif_type), channels)
-    else:
-        out["types"] = copy.deepcopy(defaults["types"])
     raw_targets = raw.get("targets")
     if isinstance(raw_targets, dict):
         for key in ("telegram", "discord"):
             value = raw_targets.get(key)
             if isinstance(value, str):
                 out["targets"][key] = value.strip()[:500]
-    raw_quiet = raw.get("quiet_hours")
-    if isinstance(raw_quiet, dict):
-        quiet = out["quiet_hours"]
-        if isinstance(raw_quiet.get("enabled"), bool):
-            quiet["enabled"] = raw_quiet["enabled"]
-        if isinstance(raw_quiet.get("allow_urgent"), bool):
-            quiet["allow_urgent"] = raw_quiet["allow_urgent"]
-        quiet["start"] = _valid_hhmm(raw_quiet.get("start"), quiet["start"])
-        quiet["end"] = _valid_hhmm(raw_quiet.get("end"), quiet["end"])
-        if isinstance(raw_quiet.get("timezone"), str):
-            quiet["timezone"] = raw_quiet["timezone"].strip()[:100]
     return out
 
 
 def _deep_merge_prefs(current: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
     merged = copy.deepcopy(current)
-    for key in ("channels", "types", "targets", "quiet_hours"):
+    for key in ("channels", "targets", "quiet_hours"):
         value = patch.get(key)
         if isinstance(value, dict) and isinstance(merged.get(key), dict):
-            if key == "types":
-                for type_key, type_value in value.items():
-                    if type_key in merged[key] and isinstance(type_value, dict):
-                        merged[key][type_key].update(type_value)
-            else:
-                merged[key].update(value)
+            merged[key].update(value)
+    types_patch = patch.get("types") if isinstance(patch.get("types"), dict) else patch.get("categories")
+    if isinstance(types_patch, dict) and isinstance(merged.get("types"), dict):
+        for type_key, type_value in types_patch.items():
+            if type_key in merged["types"] and isinstance(type_value, dict):
+                merged["types"][type_key].update(type_value)
     return merged
 
 
@@ -595,15 +639,85 @@ def get_prefs(config: RelayConfig | None = None) -> dict[str, Any]:
         return _validate_prefs(read_json_any(prefs_path()))
 
 
+def extract_portable_prefs(prefs: dict[str, Any]) -> dict[str, Any]:
+    """User-level sync projection; host-local delivery state is excluded."""
+    clean = _validate_prefs(prefs)
+    return {
+        "categories": copy.deepcopy(clean["types"]),
+        "quiet_hours": copy.deepcopy(clean["quiet_hours"]),
+        "updated_at": _prefs_timestamp(clean.get("updated_at")),
+    }
+
+
+def get_portable_prefs(host_dir: str | Path | None = None) -> dict[str, Any]:
+    with _LOCK:
+        return extract_portable_prefs(read_json_any(prefs_path(host_dir)))
+
+
+def set_prefs_saved_hook(fn) -> None:
+    global on_prefs_saved_fn
+    on_prefs_saved_fn = fn
+
+
+def _call_prefs_saved_hook(portable: dict[str, Any]) -> None:
+    if on_prefs_saved_fn is None:
+        return
+    try:
+        on_prefs_saved_fn(copy.deepcopy(portable))
+    except Exception as exc:  # noqa: BLE001 - sync projection never blocks prefs writes
+        log.warning("notification prefs saved hook failed: %s", exc)
+
+
 def save_prefs(prefs: dict[str, Any], config: RelayConfig | None = None) -> dict[str, Any]:
     del config
     if not isinstance(prefs, dict):
         raise ValueError("notification prefs must be a JSON object")
+    portable: dict[str, Any] | None = None
     with _LOCK:
-        merged = _deep_merge_prefs(get_prefs(), prefs)
+        before = get_prefs()
+        merged = _deep_merge_prefs(before, prefs)
         clean = _validate_prefs(merged)
+        portable_changed = (
+            clean.get("types") != before.get("types")
+            or clean.get("quiet_hours") != before.get("quiet_hours")
+        )
+        if portable_changed:
+            clean["updated_at"] = _next_prefs_timestamp(before.get("updated_at"))
+            portable = extract_portable_prefs(clean)
+        else:
+            clean["updated_at"] = _prefs_timestamp(before.get("updated_at"))
         write_json_atomic(prefs_path(), clean, mode=0o600)
-        return copy.deepcopy(clean)
+        out = copy.deepcopy(clean)
+    if portable is not None:
+        _call_prefs_saved_hook(portable)
+    return out
+
+
+def merge_portable_prefs(
+    remote: dict[str, Any],
+    host_dir: str | Path | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Apply a newer portable prefs snapshot by timestamp without echoing it."""
+    if not isinstance(remote, dict):
+        raise ValueError("portable notification prefs must be a JSON object")
+    path = prefs_path(host_dir)
+    with _LOCK:
+        raw_local = read_json_any(path)
+        local = _validate_prefs(raw_local)
+        local_ts = _prefs_timestamp(local.get("updated_at"))
+        remote_ts = _prefs_timestamp(remote.get("updated_at"))
+        if remote_ts <= local_ts:
+            return copy.deepcopy(local), False
+
+        merged = copy.deepcopy(local)
+        if isinstance(remote.get("categories"), dict):
+            merged["types"] = _merge_type_matrix(local["types"], remote["categories"])
+        if isinstance(remote.get("quiet_hours"), dict):
+            merged["quiet_hours"] = _merge_quiet_hours(local["quiet_hours"], remote["quiet_hours"])
+        merged.pop("categories", None)
+        merged["updated_at"] = remote_ts
+        write_json_atomic(path, merged, mode=0o600)
+        return copy.deepcopy(merged), True
 
 
 def _channel_enabled(prefs: dict[str, Any], notif_type: str, channel: str) -> bool:

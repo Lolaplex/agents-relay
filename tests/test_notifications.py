@@ -19,14 +19,19 @@ from agents_relay.notifications import (
     default_prefs,
     dismiss_notification,
     emit_notification,
+    extract_portable_prefs,
     get_notification,
+    get_portable_prefs,
     get_prefs,
     list_notifications,
     mark_all_read,
     mark_read,
+    merge_portable_prefs,
     notifications_path,
+    prefs_path,
     quiet_hours_active,
     save_prefs,
+    set_prefs_saved_hook,
     upsert_from_sync,
 )
 
@@ -208,6 +213,153 @@ class TestPrefsAndQuietHours:
         assert push.call_count == 1
         assert evt["kind"] == "notif.created"
         assert evt2["kind"] == "notif.created"
+
+
+class TestPortablePrefsSync:
+    def test_extract_portable_prefs_strictly_allowlists_user_prefs(self):
+        prefs = default_prefs()
+        prefs["types"]["alert"]["telegram"] = False
+        prefs["quiet_hours"]["enabled"] = True
+        prefs["updated_at"] = 123.5
+        prefs["channels"]["telegram"] = False
+        prefs["targets"]["telegram"] = "telegram:dm:42"
+        prefs["telegram_bot_token"] = "secret-token"
+        prefs["vapid_private_key"] = "secret-vapid"
+        prefs["webhook_url"] = "https://hooks.example/secret"
+
+        portable = extract_portable_prefs(prefs)
+
+        assert set(portable) == {"categories", "quiet_hours", "updated_at"}
+        assert portable["categories"]["alert"]["telegram"] is False
+        assert portable["quiet_hours"]["enabled"] is True
+        assert portable["updated_at"] == 123.5
+        assert "channels" not in portable
+        assert "targets" not in portable
+        encoded = json.dumps(portable)
+        assert "secret-token" not in encoded
+        assert "secret-vapid" not in encoded
+        assert "hooks.example" not in encoded
+
+    def test_get_portable_prefs_reads_host_file_without_host_state(self, tmp_path):
+        prefs = default_prefs()
+        prefs["types"]["failure"]["desktop"] = False
+        prefs["quiet_hours"]["start"] = "22:30"
+        prefs["updated_at"] = 99.25
+        prefs["channels"]["discord"] = False
+        prefs["discord_bot_token"] = "secret-discord"
+        prefs_path(tmp_path).write_text(json.dumps(prefs), encoding="utf-8")
+
+        portable = get_portable_prefs(host_dir=tmp_path)
+
+        assert set(portable) == {"categories", "quiet_hours", "updated_at"}
+        assert portable["categories"]["failure"]["desktop"] is False
+        assert portable["quiet_hours"]["start"] == "22:30"
+        assert portable["updated_at"] == 99.25
+        assert "channels" not in portable
+        assert "discord_bot_token" not in portable
+
+    def test_merge_newer_remote_wins_strips_remote_state_and_preserves_channels(self, tmp_path):
+        local = default_prefs()
+        local["channels"]["telegram"] = False
+        local["channels"]["desktop"] = False
+        local["updated_at"] = 10.0
+        prefs_path(tmp_path).write_text(json.dumps(local), encoding="utf-8")
+
+        remote_source = default_prefs()
+        remote_source["types"]["alert"]["web_push"] = False
+        remote_source["quiet_hours"]["enabled"] = True
+        remote_source["quiet_hours"]["start"] = "21:15"
+        remote_source["updated_at"] = 11.0
+        remote = extract_portable_prefs(remote_source)
+        remote["channels"] = {"telegram": True, "desktop": True}
+        remote["targets"] = {"telegram": "telegram:dm:999"}
+        remote["telegram_bot_token"] = "peer-token"
+        remote["vapid_private_key"] = "peer-vapid"
+
+        calls = []
+        set_prefs_saved_hook(calls.append)
+        try:
+            effective, applied = merge_portable_prefs(remote, host_dir=tmp_path)
+        finally:
+            set_prefs_saved_hook(None)
+
+        assert applied is True
+        assert effective["updated_at"] == 11.0
+        assert effective["types"]["alert"]["web_push"] is False
+        assert effective["quiet_hours"]["enabled"] is True
+        assert effective["quiet_hours"]["start"] == "21:15"
+        assert effective["channels"]["telegram"] is False
+        assert effective["channels"]["desktop"] is False
+        assert calls == []
+        disk = json.loads(prefs_path(tmp_path).read_text(encoding="utf-8"))
+        assert disk["channels"]["telegram"] is False
+        assert "telegram_bot_token" not in disk
+        assert "vapid_private_key" not in disk
+        assert "targets" in disk and disk["targets"]["telegram"] == ""
+
+    def test_merge_stale_or_equal_remote_does_not_overwrite_local(self, tmp_path):
+        local = default_prefs()
+        local["types"]["alert"]["web_push"] = False
+        local["quiet_hours"]["enabled"] = True
+        local["channels"]["telegram"] = False
+        local["updated_at"] = 20.0
+        prefs_path(tmp_path).write_text(json.dumps(local), encoding="utf-8")
+
+        remote_source = default_prefs()
+        remote_source["types"]["alert"]["web_push"] = True
+        remote_source["quiet_hours"]["enabled"] = False
+        for ts in (19.0, 20.0):
+            remote_source["updated_at"] = ts
+            remote = extract_portable_prefs(remote_source)
+            effective, applied = merge_portable_prefs(remote, host_dir=tmp_path)
+            assert applied is False
+            assert effective["types"]["alert"]["web_push"] is False
+            assert effective["quiet_hours"]["enabled"] is True
+            assert effective["channels"]["telegram"] is False
+            assert effective["updated_at"] == 20.0
+
+    def test_save_prefs_hook_fires_only_for_portable_changes_with_sanitized_payload(self):
+        calls = []
+        set_prefs_saved_hook(calls.append)
+        try:
+            save_prefs({"channels": {"telegram": False}})
+            assert calls == []
+
+            saved = save_prefs({"types": {"alert": {"web_push": False}}})
+            assert len(calls) == 1
+            portable = calls[0]
+            assert set(portable) == {"categories", "quiet_hours", "updated_at"}
+            assert portable["categories"]["alert"]["web_push"] is False
+            assert portable["updated_at"] == saved["updated_at"] > 0
+            assert "channels" not in portable
+
+            save_prefs({"types": {"alert": {"web_push": False}}})
+            assert len(calls) == 1
+
+            save_prefs({"quiet_hours": {"enabled": True}})
+            assert len(calls) == 2
+            assert calls[1]["quiet_hours"]["enabled"] is True
+        finally:
+            set_prefs_saved_hook(None)
+
+    def test_save_prefs_hook_accepts_categories_alias_and_swallows_errors(self):
+        def boom(_portable):
+            raise RuntimeError("hook broke")
+
+        set_prefs_saved_hook(boom)
+        try:
+            saved = save_prefs({"categories": {"routine": {"telegram": False}}})
+        finally:
+            set_prefs_saved_hook(None)
+        assert saved["types"]["routine"]["telegram"] is False
+        assert saved["updated_at"] > 0
+
+    def test_updated_at_is_monotonic_when_clock_does_not_advance(self):
+        with patch("agents_relay.notifications.time.time", return_value=1000.0):
+            first = save_prefs({"types": {"alert": {"web_push": False}}})
+            second = save_prefs({"quiet_hours": {"enabled": True}})
+        assert first["updated_at"] == 1000.0
+        assert second["updated_at"] > first["updated_at"]
 
 
 class TestDeliveryFanout:
