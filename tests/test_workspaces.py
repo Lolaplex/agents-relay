@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import threading
 import unittest
@@ -15,7 +16,7 @@ from agents_relay.config import RelayConfig
 from agents_relay.http_adapter import serve_http
 from agents_relay.turn import run_loop_turn, workspace_env
 from agents_relay.workspaces import create_workspace, list_workspaces
-from agents_workspace import Workspace
+from agents_workspace import Host, Workspace
 
 
 def _cfg(**overrides) -> RelayConfig:
@@ -31,6 +32,29 @@ def _cfg(**overrides) -> RelayConfig:
     )
     base.update(overrides)
     return RelayConfig(**base)
+
+
+def test_list_workspaces_empty_hosts_mint_unique_entry(monkeypatch, tmp_path):
+    monkeypatch.delenv("AGENTS_WORKSPACE", raising=False)
+    monkeypatch.delenv("AGENTS_WORKSPACES_DIR", raising=False)
+    minted = []
+    for name in ("host-one", "host-two"):
+        monkeypatch.setenv("AGENTS_HOST_DIR", str(tmp_path / name))
+        rows = list_workspaces()
+        assert len(rows) == 1
+        assert re.fullmatch(r"ws_[0-9a-f]{12}", rows[0].id)
+        minted.append(rows[0].id)
+    assert minted[0] != minted[1]
+
+
+def test_list_workspaces_empty_host_preserves_legacy_default(monkeypatch, tmp_path):
+    monkeypatch.delenv("AGENTS_WORKSPACE", raising=False)
+    monkeypatch.delenv("AGENTS_WORKSPACES_DIR", raising=False)
+    host_dir = tmp_path / "legacy-host"
+    Host(host_dir).create("default")
+    monkeypatch.setenv("AGENTS_HOST_DIR", str(host_dir))
+    rows = list_workspaces()
+    assert [ws.id for ws in rows] == ["default"]
 
 
 class _Server:
@@ -279,12 +303,13 @@ class TestWorkspaceRoutes(unittest.TestCase):
         self.env.stop()
         self.dir.cleanup()
 
-    def test_get_lists_default(self):
+    def test_get_lists_entry_workspace(self):
         resp = self.srv.request("GET", "/v1/workspaces")
         self.assertEqual(resp.status, 200)
         data = json.loads(resp.read().decode())
         self.assertTrue(data["ok"])
         self.assertGreaterEqual(len(data["workspaces"]), 1)
+        self.assertIsNotNone(re.fullmatch(r"ws_[0-9a-f]{12}", data["workspaces"][0]["id"]))
 
     def test_post_creates_workspace(self):
         resp = self.srv.request("POST", "/v1/workspaces", {"label": "demo"})

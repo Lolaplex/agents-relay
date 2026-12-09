@@ -42,7 +42,7 @@ def list_workspaces() -> list[Workspace]:
     host = Host.from_env()
     items = host.list_workspaces()
     if not items:
-        host.create("default")
+        host.resolve_entry_workspace()
         items = host.list_workspaces()
     return items
 
