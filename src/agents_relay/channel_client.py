@@ -204,6 +204,13 @@ def connect_hub(hub_url: str, credential: str, *, label: str = "",
     token = str(res.get("token") or "")
     if token:
         write_secret(_secret_key(hub_id), token, scope="host")
+    elif prev_id and prev_id != hub_id:
+        from agents_workspace import delete_secret
+
+        old = hub_token(prev_id)
+        if old:
+            write_secret(_secret_key(hub_id), old, scope="host")
+            delete_secret(_secret_key(prev_id), scope="host")
     return {"hub_id": hub_id, "ws": res.get("ws") or "",
             "hub_label": resolved_hub_label,
             "reused": not token, **rows[hub_id]}
