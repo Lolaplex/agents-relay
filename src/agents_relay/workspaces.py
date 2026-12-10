@@ -881,7 +881,7 @@ def _synced_row(ws: Workspace, sid: str, meta: dict, persona: str) -> dict:
         "synced": True,
     }
     for key in ("title", "last_active", "last_message", "last_role",
-                "host", "branch", "repo"):
+                "host", "branch", "repo", "channel", "conversation"):
         if meta.get(key):
             row[key] = meta[key]
     if meta.get("wip_unpushed"):
@@ -978,7 +978,8 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
                      or (meta_ts and (not local_ts or meta_ts >= local_ts))):
             r["last_message"] = meta["last_message"]
             r["last_role"] = meta["last_role"]
-        for key in ("last_active", "host", "branch", "repo"):
+        for key in ("last_active", "host", "branch", "repo", "channel",
+                    "conversation"):
             if meta.get(key) and not r.get(key):
                 r[key] = meta[key]
             elif key == "last_active" and meta.get(key) \
@@ -1082,7 +1083,7 @@ def get_session(ws: Workspace, persona: str, session_id: str) -> dict | None:
                      or (meta_ts and (not local_ts or meta_ts >= local_ts))):
             out["last_message"] = meta["last_message"]
             out["last_role"] = meta["last_role"]
-        for key in ("host", "branch", "repo"):
+        for key in ("host", "branch", "repo", "channel", "conversation"):
             if meta.get(key) and not out.get(key):
                 out[key] = meta[key]
         if meta.get("wip_unpushed") and not out.get("wip_unpushed"):

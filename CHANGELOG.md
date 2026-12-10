@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Synced-session channel surfacing: `storeproj._meta_from` reads the `session:channel` datom, `list_sessions`/`get_session` fill `channel` on synced rows so foreign sessions (telegram/discord/…) are distinguishable and sortable per workspace.
 - Discord ambient record-always + symbolic wake gate: with `DISCORD_AMBIENT=1` every unaddressed room message banks into the shared room session as `delivery_kind="ambient"` context; a quiet turn now spawns only when the message addresses the bot by name (word-boundary match against the bot's gateway `username`/`global_name`, captured on READY) — no more one full turn per chatter line. The woken turn already holds the buffered room batch as session context, so the model judges conversation flow. `DISCORD_REQUIRE_MENTION=1` unchanged (record only, never speak unaddressed).
 - Discord reply-quote context: `referenced_message` content (and forwarded `message_snapshots`) now reaches the turn as a `> @author: …` line prefixed onto the turn text — previously only the author's id was read for the reply-to-bot check, so "or what do you think"-style replies arrived contextless.
 - Workspace session export (klanker#135, W30): `GET /v1/workspaces/<ws>/sessions/<sid>/export` (and the persona-scoped alias) downloads one session as Markdown or JSON with optional tool/frame inclusion, attachment semantics, trace/store-projection continuity, and workspace/device ACL enforcement.
