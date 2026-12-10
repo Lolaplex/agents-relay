@@ -46,6 +46,7 @@ def _message(
     guild_id: str | None = "777",
     bot: bool = False,
     referenced_author_id: str = "",
+    referenced_content: str = "",
     attachments: list | None = None,
 ) -> dict:
     author = {"id": author_id, "username": "alice", "bot": bot}
@@ -60,7 +61,10 @@ def _message(
     if guild_id:
         row["guild_id"] = guild_id
     if referenced_author_id:
-        row["referenced_message"] = {"author": {"id": referenced_author_id}}
+        row["referenced_message"] = {
+            "author": {"id": referenced_author_id, "username": "lars"},
+            "content": referenced_content,
+        }
     return row
 
 
@@ -428,6 +432,24 @@ class TestDiscordDispatch(unittest.TestCase):
         )
         self._wait_event(done)
 
+    def test_quoted_message_reaches_turn_text(self):
+        from agents_relay.discord_adapter import dispatch_message
+
+        seen = []
+        done = threading.Event()
+        dispatch_message(
+            _message("<@999> or what do you think",
+                     referenced_author_id="77",
+                     referenced_content="should we pick the green one or the red one"),
+            config=self.cfg,
+            on_turn=lambda **kw: (seen.append(kw), done.set(), _result())[2],
+            registry=self.registry,
+            bot_user_id=999,
+        )
+        self._wait_event(done)
+        self.assertTrue(seen[0]["message"].startswith("> @lars: should we pick the green one or the red one\n"))
+        self.assertTrue(seen[0]["message"].endswith("or what do you think"))
+
     def test_require_mention_can_be_disabled_for_channel_mirror(self):
         from agents_relay.discord_adapter import dispatch_message
 
@@ -571,7 +593,7 @@ class TestDiscordAmbient(unittest.TestCase):
         for job in self.registry.list_chat(chat):
             self.assertTrue(job.done.wait(2.0), "timed out waiting for discord job")
 
-    def test_unaddressed_room_message_spawns_ambient_turn(self):
+    def test_name_addressed_room_message_wakes_ambient_turn(self):
         from agents_relay.discord_adapter import dispatch_message
 
         seen = []
@@ -584,20 +606,38 @@ class TestDiscordAmbient(unittest.TestCase):
 
         with patch("agents_relay.discord_adapter._record_ambient_message") as rec:
             dispatch_message(
-                _message("anyone up for a game?"),
+                _message("klanker anyone up for a game?"),
                 config=self.cfg,
                 on_turn=fake_turn,
                 registry=self.registry,
                 bot_user_id=999,
+                bot_names=("klanker", "Klanker"),
             )
         self._wait_event(done)
         self._wait_jobs()
         self.assertTrue(seen[0]["ambient"])
-        self.assertEqual(seen[0]["message"], "anyone up for a game?")
+        self.assertEqual(seen[0]["message"], "klanker anyone up for a game?")
         # the spawned turn records the inbound msg itself — ambient
         # recording only fires on the no-turn paths (else the room
         # session sees every unaddressed message twice)
         rec.assert_not_called()
+
+    def test_plain_chatter_records_but_spawns_no_turn(self):
+        from agents_relay.discord_adapter import dispatch_message
+
+        done = threading.Event()
+        with patch("agents_relay.discord_adapter._record_ambient_message") as rec:
+            dispatch_message(
+                _message("anyone up for a game?"),
+                config=self.cfg,
+                on_turn=lambda **kw: done.set() or _result(),
+                registry=self.registry,
+                bot_user_id=999,
+                bot_names=("klanker",),
+            )
+        rec.assert_called_once()
+        self.assertFalse(done.wait(0.5))
+        self.assertEqual(self.registry.list_chat("discord:777:123"), [])
 
     def test_ambient_silence_posts_nothing(self):
         from agents_relay.discord_adapter import dispatch_message
@@ -610,11 +650,12 @@ class TestDiscordAmbient(unittest.TestCase):
 
         with patch("agents_relay.discord_adapter._record_ambient_message"):
             dispatch_message(
-                _message("just venting"),
+                _message("klanker just venting"),
                 config=self.cfg,
                 on_turn=fake_turn,
                 registry=self.registry,
                 bot_user_id=999,
+                bot_names=("klanker",),
             )
         self._wait_event(done)
         self._wait_jobs()
@@ -631,11 +672,12 @@ class TestDiscordAmbient(unittest.TestCase):
 
         with patch("agents_relay.discord_adapter._record_ambient_message"):
             dispatch_message(
-                _message("who plays rocket league?"),
+                _message("hey klanker who plays rocket league?"),
                 config=self.cfg,
                 on_turn=fake_turn,
                 registry=self.registry,
                 bot_user_id=999,
+                bot_names=("klanker",),
             )
         self._wait_event(done)
         self._wait_jobs()

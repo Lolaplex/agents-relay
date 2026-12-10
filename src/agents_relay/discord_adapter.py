@@ -946,6 +946,9 @@ def process_message(
         text = "(attachment)"
     if attachment_notes:
         text = apply_notes(text, attachment_notes)
+    quote = _quote_context(message)
+    if quote:
+        text = quote + text
     conversation = conv_ref.key() if room_mode else ""
     pref_key = _pref_key(channel_id, conversation)
     _migrate_pref_key(pref_key, channel_id)
@@ -1173,6 +1176,48 @@ def _replies_to_bot(message: dict, bot_user_id: int) -> bool:
         return False
 
 
+def _quote_context(message: dict) -> str:
+    """Render the message this one replies to as a ``>`` quote line.
+
+    Discord already delivers the referenced message in the event payload;
+    until now only its author id was read. Without it the turn sees a
+    contextless fragment — replies like "yes, do that" resolve to nothing.
+    """
+    ref = message.get("referenced_message")
+    if not isinstance(ref, dict):
+        snapshots = message.get("message_snapshots")
+        if isinstance(snapshots, list) and snapshots:
+            ref = (snapshots[0] or {}).get("message") or {}
+    if not isinstance(ref, dict):
+        return ""
+    content = str(ref.get("content") or "").strip()
+    if not content:
+        return ""
+    author = ref.get("author") or {}
+    name = str(author.get("global_name") or author.get("username") or "someone")
+    snippet = " ".join(content.split())[:400]
+    return f"> @{name}: {snippet}\n"
+
+
+def _ambient_wake(message: dict, *, bot_names: tuple[str, ...] = ()) -> bool:
+    """Symbolic wake gate for unaddressed room chatter.
+
+    Ambient mode records every message into the shared room session; a
+    turn only spawns when the message symbolically addresses the bot —
+    v1 is lexical: any known bot name (username or display name) as a
+    whole word. Everything else stays banked room context. The woken
+    turn's session already holds the buffered batch, so the model sees
+    conversation flow, not one isolated line.
+    """
+    content = str(message.get("content") or "")
+    if not content.strip():
+        return False
+    for name in bot_names:
+        if name and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", content, re.IGNORECASE):
+            return True
+    return False
+
+
 def _strip_bot_mentions(content: str, bot_user_id: int) -> str:
     if not bot_user_id:
         return content
@@ -1186,6 +1231,7 @@ def dispatch_message(
     on_turn: Callable[..., LoopTurnResult] | None = None,
     registry: JobRegistry | None = None,
     bot_user_id: int = 0,
+    bot_names: tuple[str, ...] = (),
 ) -> None:
     try:
         channel_id = int(message.get("channel_id") or 0)
@@ -1251,13 +1297,18 @@ def dispatch_message(
         )
         return
     if ambient:
-        # Ambient chatter is always recorded for room context. require_mention
-        # keeps the bot silent unless addressed; otherwise spawn one quiet
-        # turn at a time per conversation. The turn records the inbound msg
-        # itself — ambient recording is only for the no-turn paths, else the
-        # same message lands twice in the shared room session.
-        if config.discord_require_mention or any(
-                not j.done.is_set() for j in reg.list_chat(pref_key)):
+        # Record-always: every unaddressed room message banks into the
+        # shared room session. A turn only spawns on a symbolic wake
+        # (bot name addressed inline) — never per message. The woken
+        # turn's session already holds the buffered batch, so the model
+        # judges conversation flow instead of one isolated line. The
+        # turn records its own inbound; ambient recording covers the
+        # no-turn paths only, else the message lands twice.
+        if (
+            config.discord_require_mention
+            or any(not j.done.is_set() for j in reg.list_chat(pref_key))
+            or not _ambient_wake(message, bot_names=bot_names)
+        ):
             _record_ambient_message(message, actor, conversation, pref_key)
             return
         preview = content or "(attachment)"
@@ -1918,6 +1969,7 @@ class DiscordEventRouter:
         self.on_turn = on_turn
         self.registry = registry
         self.bot_user_id = 0
+        self.bot_names: tuple[str, ...] = ()
         self.bot_application_id = ""
         self.commands_registered = False
 
@@ -1929,10 +1981,17 @@ class DiscordEventRouter:
 
     def _dispatch(self, event_type: str, data: dict) -> None:
         if event_type == "READY":
+            user = data.get("user") if isinstance(data.get("user"), dict) else {}
             try:
-                self.bot_user_id = int((data.get("user") or {}).get("id") or 0)
+                self.bot_user_id = int(user.get("id") or 0)
             except (TypeError, ValueError):
                 self.bot_user_id = 0
+            self.bot_names = tuple(
+                n for n in {
+                    str(user.get("username") or ""),
+                    str(user.get("global_name") or ""),
+                } if n
+            )
             application = data.get("application") if isinstance(data.get("application"), dict) else {}
             self.bot_application_id = str(application.get("id") or self.bot_user_id or "")
             if not self.commands_registered and self.bot_application_id and self.config.discord_bot_token:
@@ -1965,6 +2024,7 @@ class DiscordEventRouter:
                 on_turn=self.on_turn,
                 registry=self.registry,
                 bot_user_id=self.bot_user_id,
+                bot_names=self.bot_names,
             )
             return
         if event_type == "INTERACTION_CREATE" and isinstance(data, dict):
