@@ -197,14 +197,29 @@ def test_edit_synced_persona_seeds_local_override(ws, store_db):
     assert disk == row
 
 
-def test_synced_only_persona_delete_does_not_fake_tombstone(ws, store_db):
+def test_synced_only_persona_delete_writes_tombstone(ws, store_db):
     _persona(store_db, "ops", seq=1, name="Ops")
     # Chat/job bookkeeping may create the persona directory without ever
-    # creating persona.json. Archiving that directory must not pretend the
-    # synced persona itself was deleted — no tombstone would propagate.
+    # creating persona.json. The synced persona deletes via the
+    # persona:deleted tombstone alone — the directory (and its session
+    # data) is left on disk, same contract as delete_session.
     (ws.personas / "ops" / "sessions").mkdir(parents=True)
-    assert delete_persona(ws, "ops") is None
-    assert get_persona(ws, "ops") is not None
+    assert delete_persona(ws, "ops") == "tombstoned"
+    assert "ops" in synced_personas(ws)["dead"]
+    assert all(r["id"] != "ops" for r in list_personas(ws))
+    assert get_persona(ws, "ops") is None
+
+
+def test_disk_persona_delete_also_tombstones(ws, store_db):
+    # A synced persona:<pid> projection on a peer must not resurrect the
+    # locally deleted manifest — the delete writes persona:deleted too.
+    (ws.personas / "ops").mkdir(parents=True)
+    (ws.personas / "ops" / "persona.json").write_text(
+        json.dumps({"id": "ops", "name": "Ops"}) + "\n", encoding="utf-8")
+    out = delete_persona(ws, "ops")
+    assert out is not None and out != "tombstoned"
+    assert "ops" in synced_personas(ws)["dead"]
+    assert all(r["id"] != "ops" for r in list_personas(ws))
 
 
 def test_synced_persona_prompt_reaches_loop_argv(ws, store_db):

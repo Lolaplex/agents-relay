@@ -488,6 +488,36 @@ def tombstone_session(ws, session_id: str, *, node: str = "") -> bool:
         conn.close()
 
 
+def tombstone_persona(ws, persona_id: str, *, node: str = "") -> bool:
+    """Write ``persona:deleted='true'`` into store.db so a synced copy
+    of the persona can never resurrect on this host or any peer it
+    re-shares to — the persona half of agents-relay#45. Synced-only
+    personas (no local manifest dir) delete via the tombstone alone."""
+    conn = _connect(ws)
+    if conn is None:
+        return False
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO attr"
+            " (name, value_type, cardinality, doc)"
+            " VALUES ('persona:deleted', 'bool', 'one',"
+            " 'persona tombstone')")
+        from agents_store.ingest import ingest
+
+        node = node or _node()
+        origin = f"relay@{node}:persona:{persona_id}"
+        res = ingest(
+            conn, origin, _next_seq(conn, origin),
+            _fresh_ord(conn, node),
+            [(f"persona:{persona_id}", "persona:deleted", "true", True)],
+        )
+        return bool(getattr(res, "applied", 0) or getattr(res, "dupes", 0))
+    except Exception:  # noqa: BLE001 - tombstone must never crash delete
+        return False
+    finally:
+        conn.close()
+
+
 def clear_persona_tombstone(ws, persona_id: str, *, node: str = "") -> bool:
     """Retract ``persona:deleted='true'`` for a restored persona.
 

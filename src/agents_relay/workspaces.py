@@ -706,25 +706,51 @@ def create_persona(ws: Workspace, persona_id: str, body: dict | None = None) -> 
     return data
 
 
-def delete_persona(ws: Workspace, persona_id: str, *, hard: bool = False) -> Path | None:
+def delete_persona(ws: Workspace, persona_id: str, *, hard: bool = False) -> Path | str | None:
     """Archive ``<ws>/personas/<id>`` to ``personas/.trash/<id>-<utc>`` (default)
-    or remove it entirely (``hard=True``). Returns the archive path or the
-    removed dir; None when the persona does not exist."""
+    or remove it entirely (``hard=True``) AND tombstone the synced
+    ``persona:deleted`` projection — otherwise a store.db copy resurrects
+    the persona on every peer (agents-relay#45). Synced-only personas
+    (no local manifest dir) delete via the tombstone alone. Returns the
+    archive path, the removed dir, or ``"tombstoned"`` for a synced-only
+    delete; None when the persona does not exist."""
     _valid_id(persona_id)
     pdir = Path(ws.personas) / persona_id
-    if not (pdir / "persona.json").is_file():
-        return None
+    on_disk = (pdir / "persona.json").is_file()
+    if not on_disk:
+        from .storeproj import synced_personas
+
+        try:
+            known = persona_id in (synced_personas(ws).get("live") or {})
+        except Exception:  # noqa: BLE001 - store unreadable: disk verdict
+            known = False
+        if not known:
+            return None
+        from .storeproj import tombstone_persona
+
+        try:
+            tombstone_persona(ws, persona_id)
+        except Exception:  # noqa: BLE001 - tombstone best-effort on top
+            pass
+        invalidate_workspace_read_cache()
+        return "tombstoned"
     if hard:
         shutil.rmtree(pdir)
-        invalidate_workspace_read_cache()
-        return pdir
-    trash = Path(ws.personas) / ".trash"
-    trash.mkdir(exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-    dst = trash / f"{persona_id}-{stamp}"
-    while dst.exists() or dst.is_symlink():
-        dst = trash / f"{persona_id}-{stamp}-{secrets.token_hex(2)}"
-    shutil.move(str(pdir), str(dst))
+        dst = pdir
+    else:
+        trash = Path(ws.personas) / ".trash"
+        trash.mkdir(exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+        dst = trash / f"{persona_id}-{stamp}"
+        while dst.exists() or dst.is_symlink():
+            dst = trash / f"{persona_id}-{stamp}-{secrets.token_hex(2)}"
+        shutil.move(str(pdir), str(dst))
+    from .storeproj import tombstone_persona
+
+    try:
+        tombstone_persona(ws, persona_id)
+    except Exception:  # noqa: BLE001 - tombstone best-effort on top
+        pass
     invalidate_workspace_read_cache()
     return dst
 
