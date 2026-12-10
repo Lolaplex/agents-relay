@@ -2102,9 +2102,9 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(400, f"invalid workspace id: {ws_id!r}")
                 return
             try:
-                ttl_sec = int(body.get("ttl_sec", 60))
+                ttl_sec = int(body.get("ttl_sec", 86400))
             except (TypeError, ValueError):
-                ttl_sec = 60
+                ttl_sec = 86400
             if device_id == "__admin__" and ws_invite_proxy_fn is not None:
                 try:
                     proxied = ws_invite_proxy_fn(ws_id, ttl_sec)
@@ -2145,7 +2145,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             pair_base, pair_meta = _pair_advertisement(self, cfg, "ws")
             res = create_pair(
                 mode="ws", ws=ws_id, granted_by=device_id,
-                host_id=host_id, ttl_sec=body.get("ttl_sec", 60),
+                host_id=host_id, ttl_sec=ttl_sec,
                 base_url=pair_base)
             self._write_json({"ok": True, **res, **pair_meta}, 200)
             return

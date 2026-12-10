@@ -186,6 +186,25 @@ class TestPairing(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_ws_mode_ttl_defaults_to_24h_and_clamps_to_7d(self):
+        store = pairing.PairingStore()
+        default = store.create_pair(mode="ws", ws="w1")
+        self.assertEqual(default["expires_in"], 86400)
+        week = store.create_pair(mode="ws", ws="w1", ttl_sec=604800)
+        self.assertEqual(week["expires_in"], 604800)
+        clamped = store.create_pair(mode="ws", ws="w1", ttl_sec=999999999)
+        self.assertEqual(clamped["expires_in"], 604800)
+        floor = store.create_pair(mode="ws", ws="w1", ttl_sec=1)
+        self.assertEqual(floor["expires_in"], 15)
+
+    def test_admin_modes_keep_60s_default_and_120s_clamp(self):
+        store = pairing.PairingStore()
+        for mode in ("web", "remote"):
+            default = store.create_pair(mode=mode)
+            self.assertEqual(default["expires_in"], 60, mode)
+            clamped = store.create_pair(mode=mode, ttl_sec=999999999)
+            self.assertEqual(clamped["expires_in"], 120, mode)
+
     def test_ws_invite_pairs_and_grants(self):
         """klanker#145: owner device mints ws-scoped invite; redeem pairs
         the new device AND fires the ws grant hook."""

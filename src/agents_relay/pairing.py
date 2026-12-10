@@ -16,6 +16,10 @@ _MODES = frozenset({"web", "remote", "ws"})
 _MIN_TTL_SEC = 15
 _MAX_TTL_SEC = 120
 _DEFAULT_TTL_SEC = 60
+# ws invites are operator-minted shares meant to survive a day (or a week
+# when explicitly asked) — far beyond the 60s type-it-in-now admin pair.
+_MAX_WS_TTL_SEC = 7 * 24 * 3600
+_DEFAULT_WS_TTL_SEC = 24 * 3600
 _MAX_PENDING = 64
 _MAX_WS_PENDING = 16  # ws invites are rarer than admin pairs — own quota
 _RATE_WINDOW_SEC = 60.0
@@ -56,7 +60,7 @@ class PairingStore:
         self,
         *,
         mode: str = "web",
-        ttl_sec: int = _DEFAULT_TTL_SEC,
+        ttl_sec: int | None = None,
         host_id: str = "",
         base_url: str = "",
         ws: str = "",
@@ -66,11 +70,16 @@ class PairingStore:
         if clean_mode not in _MODES:
             raise ValueError(
                 f"mode must be 'web', 'remote' or 'ws', got {mode!r}")
-        try:
-            ttl = int(ttl_sec)
-        except (TypeError, ValueError):
-            ttl = _DEFAULT_TTL_SEC
-        ttl = max(_MIN_TTL_SEC, min(_MAX_TTL_SEC, ttl))
+        default_ttl = _DEFAULT_WS_TTL_SEC if clean_mode == "ws" else _DEFAULT_TTL_SEC
+        max_ttl = _MAX_WS_TTL_SEC if clean_mode == "ws" else _MAX_TTL_SEC
+        if ttl_sec is None:
+            ttl = default_ttl
+        else:
+            try:
+                ttl = int(ttl_sec)
+            except (TypeError, ValueError):
+                ttl = default_ttl
+        ttl = max(_MIN_TTL_SEC, min(max_ttl, ttl))
 
         now_mono = self._clock()
         now_wall = int(time.time())
@@ -195,7 +204,7 @@ _STORE = PairingStore()
 def create_pair(
     *,
     mode: str = "web",
-    ttl_sec: int = _DEFAULT_TTL_SEC,
+    ttl_sec: int | None = None,
     host_id: str = "",
     base_url: str = "",
     ws: str = "",
