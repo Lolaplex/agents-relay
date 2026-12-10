@@ -498,7 +498,14 @@ def provider_rows(
     for raw in acp_provider_rows(config, refresh=refresh):
         row = dict(raw)
         row["source"] = source_of(raw)
-        row["key_configured"] = _is_key_configured(row)
+        # acp rows carry key_required=False (own-CLI login is an alternate
+        # credential path), so _is_key_configured would report True for
+        # everyone — readiness is the resolved-key presence instead.
+        row["key_configured"] = (
+            bool(row.get("key_present"))
+            if row.get("kind") == "acp-agent"
+            else _is_key_configured(row)
+        )
         rows.append(row)
     out: list[dict[str, Any]] = []
     for row in rows:
@@ -598,6 +605,10 @@ def set_provider_secret(key_env: str, value: str) -> dict[str, Any]:
     secret_val = str(value or "").strip()
     if not secret_val:
         raise ProviderError(400, "secret value is required")
+    # API keys are single tokens — internal whitespace means a UI error
+    # string or prose got pasted into the key field.
+    if any(c.isspace() for c in secret_val):
+        raise ProviderError(400, "value does not look like an API key")
     write_secret(name, secret_val, scope="host")
     relay_read_cache.invalidate("providers")
     relay_read_cache.invalidate("provider-agent-exe")

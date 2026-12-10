@@ -847,18 +847,35 @@ def acp_api_key(provider: str = "") -> str:
     names.append("AGENTS_ACP_API_KEY")
     for env_name in names:
         val = os.environ.get(env_name, "").strip()
-        if val:
+        if val and not any(c.isspace() for c in val):
             return val
     for env_name in names:
         try:
             from agents_workspace import resolve_secret
 
             val = str(resolve_secret(env_name) or "").strip()
-            if val:
+            if val and not any(c.isspace() for c in val):
                 return val
         except Exception:
             break
     return ""
+
+
+def acp_agent_key_env(provider: str) -> str:
+    """Canonical key env name for ``acp.<name>`` — the curated spec's
+    ``api_key_env`` (what the agent's own CLI honors, e.g. WINDSURF_API_KEY
+    for devin) over the per-agent ``AGENTS_ACP_API_KEY_<NAME>``."""
+    suffix = provider.split(".", 1)[1] if provider.startswith("acp.") else provider
+    if provider.startswith("acp."):
+        try:
+            from .acp_setup import agent_spec
+
+            env_key = str(agent_spec(suffix).get("api_key_env") or "").strip()
+            if env_key:
+                return env_key
+        except Exception:
+            pass
+    return f"AGENTS_ACP_API_KEY_{suffix.upper()}" if suffix else "AGENTS_ACP_API_KEY"
 
 
 def acp_provider_name() -> str:
@@ -1053,7 +1070,14 @@ def acp_provider_rows(config: RelayConfig, refresh: bool = False) -> list[dict[s
         row: dict[str, Any] = {
             "name": name, "kind": "acp-agent",
             "model": raw.get("model"), "when": raw.get("when"),
+            # key_env names the save target; presence resolves the whole
+            # acp_api_key chain (per-agent > spec > shared, env + vault) so
+            # a PAT under any lawful name counts as configured.
+            "key_env": acp_agent_key_env(name),
+            "key_required": False,
+            "key_present": bool(acp_api_key(name)),
         }
+        row["key_configured"] = row["key_present"]
         if isinstance(raw.get("label"), str) and raw["label"].strip():
             row["label"] = raw["label"].strip()
         if str(raw.get("command") or "").strip():

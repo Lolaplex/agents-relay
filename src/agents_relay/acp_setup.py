@@ -397,6 +397,16 @@ def auth_kind_for(spec: dict[str, Any], *, resolved: str | None = None) -> str:
 def check_auth_status(agent_id: str, *, resolved: str | None = None) -> bool | None:
     """Best-effort auth probe: True/False when verifiable, None when unknown."""
     spec = agent_spec(agent_id)
+    # A resolvable PAT (env or host vault) is itself a complete credential —
+    # the agent CLI's own `auth status` only knows its own login flow and
+    # would keep nagging for a browser sign-in the user doesn't need.
+    try:
+        from .acp import acp_api_key
+
+        if acp_api_key(str(spec.get("provider_name") or "")):
+            return True
+    except Exception:
+        pass
     if spec["id"] == "devin":
         exe = resolved or resolve_spec_exe(spec)
         if not exe:
@@ -405,9 +415,19 @@ def check_auth_status(agent_id: str, *, resolved: str | None = None) -> bool | N
             proc = _run_cmd([exe, "auth", "status"], 3)
         except Exception:
             return None
-        out = f"{proc.stdout or ''}\n{proc.stderr or ''}".lower()
-        if proc.returncode == 0 and "not logged in" not in out:
+        raw = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        if proc.returncode == 0 and "not logged in" not in raw.lower():
             return True
+        # `auth status` lies for migrated/PAT installs — the CLI's own
+        # credentials file is the ground truth it prints on the same line.
+        creds = re.search(r"credentials path:\s*(.+)", raw, re.IGNORECASE)
+        if creds:
+            try:
+                text = Path(creds.group(1).strip()).read_text("utf-8", "replace")
+                if re.search(r"(?im)^[ \t]*\w*api_key[ \t]*=[ \t]*\S", text):
+                    return True
+            except OSError:
+                pass
         return False
     # claude/codex: a configured host key is the only non-network signal.
     env_key = str(spec.get("api_key_env") or "")
