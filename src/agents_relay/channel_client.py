@@ -104,6 +104,101 @@ def _local_host_identity() -> tuple[str, str]:
         return "", ""
 
 
+def _user_store_is_fresh(user) -> bool:
+    """True when a user store carries no real content yet: no memory files
+    and store.db absent, zero-byte, or without a single row in any table.
+    Fail-closed — any read problem means NOT fresh (never auto-adopt)."""
+    try:
+        memory = user.memory
+        if memory.is_dir():
+            for entry in memory.rglob("*"):
+                if entry.is_file():
+                    return False
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        store = user.store_db
+        if not store.is_file() or store.stat().st_size == 0:
+            return True
+        import sqlite3
+
+        try:
+            conn = sqlite3.connect(f"file:{store}?mode=ro", uri=True)
+        except sqlite3.Error:
+            return False
+        try:
+            tables = [r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")]
+            for tbl in tables:
+                if str(tbl).startswith("sqlite_"):
+                    continue
+                try:
+                    row = conn.execute(
+                        f'SELECT 1 FROM "{tbl}" LIMIT 1').fetchone()
+                except sqlite3.Error:
+                    continue
+                if row is not None:
+                    return False
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def _stamp_owner_did(host, user, did: str) -> None:
+    """Write the hub-provided DID into the local user when it lacks one."""
+    if not did:
+        return
+    try:
+        if str(getattr(user, "did", "") or "").strip():
+            return
+        update_fn = getattr(host, "update_user", None)
+        if callable(update_fn):
+            update_fn(str(user.id), did=did)
+    except Exception as exc:  # noqa: BLE001 - cosmetic metadata, never fatal
+        log.warning("owner did stamping failed: %s", exc)
+
+
+def _adopt_hub_owner(hub_uid: str, hub_did: str) -> None:
+    """Adopt the hub's owner user id locally after a host-role redeem.
+
+    Only a fresh/empty local owner store is switched over (no memory
+    content, no store.db ops); a store with real content keeps its local
+    uid with a loud warning — merging is future work. Everything here is
+    best-effort: pairing must never fail because adoption did."""
+    try:
+        from agents_workspace import Host
+    except ImportError:
+        return
+    try:
+        host = Host.from_env()
+        ensure_fn = getattr(host, "ensure_owner_user", None)
+        set_owner_fn = getattr(host, "set_owner_user", None)
+        if not (callable(ensure_fn) and callable(set_owner_fn)):
+            return
+        local = ensure_fn()
+        local_uid = str(getattr(local, "id", "") or "").strip()
+        if not local_uid:
+            return
+        if local_uid == hub_uid:
+            _stamp_owner_did(host, local, hub_did)
+            return
+        if not _user_store_is_fresh(local):
+            log.warning(
+                "hub owner user %s differs from local owner %s and the local "
+                "user store has content — keeping local uid (no merge; "
+                "conflict resolution is future work)", hub_uid, local_uid)
+            return
+        set_owner_fn(hub_uid)
+        adopted = ensure_fn()  # resolves + lazily initializes the hub uid
+        _stamp_owner_did(host, adopted, hub_did)
+        log.info("adopted hub owner user %s (local %s was fresh)",
+                 hub_uid, local_uid)
+    except Exception as exc:  # noqa: BLE001 - adoption never fails pairing
+        log.warning("owner user adoption failed (pairing continues): %s", exc)
+
+
 def redeem_device(hub_url: str, credential: str, *, label: str = "",
                   bearer: str = "", client_host_id: str = "") -> dict:
     """POST /v1/pair/redeem on the hub -> device credentials (agents-relay#40).
@@ -151,6 +246,13 @@ def redeem_device(hub_url: str, credential: str, *, label: str = "",
         # Grant reuse for an already-paired device — no fresh credential
         # is issued (agents-relay#44).
         body["reused"] = True
+    # User-plane owner adoption: a host-role pair response carries the
+    # hub's owner identity — converge the local owner uid onto it when
+    # the local store is still fresh (best-effort, never fatal).
+    if body.get("mode") == "remote":
+        hub_uid = str(body.get("owner_user") or "").strip()
+        if hub_uid:
+            _adopt_hub_owner(hub_uid, str(body.get("owner_did") or "").strip())
     return body
 
 
@@ -552,6 +654,8 @@ class ChannelClient:
         self._seq_dirty = 0
         self.on_op = None    # fn(payload) — wired by the sync layer
         self.on_ack = None   # fn(payload) — wired by the sync layer
+        self.on_user_op = None   # fn(payload) — user-plane ops (host devices only)
+        self.on_user_ack = None  # fn(payload) — user-plane acks
         self.on_ws = None    # fn(kind, payload) — ws-share control frames
         self.on_hello = None  # fn(payload) — reconnect catch-up trigger
         self.on_approval = None  # fn(kind, payload) — approval mirror/decision
@@ -723,6 +827,12 @@ class ChannelClient:
                     elif kind == "ack":
                         if self.on_ack is not None:
                             self.on_ack(msg.get("payload") or {})
+                    elif kind == "user:op":
+                        if self.on_user_op is not None:
+                            self.on_user_op(msg.get("payload") or {})
+                    elif kind == "user:ack":
+                        if self.on_user_ack is not None:
+                            self.on_user_ack(msg.get("payload") or {})
                     elif kind in ("ws:announce", "ws:revoke"):
                         if self.on_ws is not None:
                             self.on_ws(kind, msg.get("payload") or {})

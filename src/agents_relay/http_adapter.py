@@ -585,6 +585,82 @@ def _guest_provider_row(row: dict) -> dict:
             if k in _PROVIDER_GUEST_KEYS}
 
 
+def _device_role_is_host(device_id: str) -> bool:
+    """Registry role of ``device_id`` is exactly "host" — fail-closed."""
+    try:
+        from .devices import load_devices
+
+        meta = load_devices().get(device_id) or {}
+        return str(meta.get("role") or "") == "host"
+    except Exception:  # noqa: BLE001 - registry read fails closed
+        return False
+
+
+def _owner_user_meta() -> dict:
+    """``{"owner_user": uid, "owner_did": did}`` for host-role pair responses.
+
+    Best-effort: resolves (and lazily initializes) the hub host's owner
+    user through the agents-workspace Host API. Empty dict on any failure —
+    pairing must never fail because user-plane metadata did."""
+    try:
+        from agents_workspace import Host
+
+        host = Host.from_env()
+        ensure_fn = getattr(host, "ensure_owner_user", None)
+        if not callable(ensure_fn):
+            return {}
+        user = ensure_fn()
+        uid = str(getattr(user, "id", "") or "").strip()
+        if not uid:
+            return {}
+        return {"owner_user": uid,
+                "owner_did": str(getattr(user, "did", "") or "").strip()}
+    except Exception as exc:  # noqa: BLE001 - owner metadata never blocks pairing
+        log.warning("owner user resolution failed (pairing continues): %s", exc)
+        return {}
+
+
+def _owner_sync_on_host_redeem(device_id: str) -> None:
+    """User-plane sync wiring when a host-role device redeems a pair.
+
+    Policy ``synced`` -> the new device joins ``sync_hosts``. Policy
+    ``local`` -> the moment a SECOND host device exists on this hub the
+    pairing itself proves host-to-host sync intent, so the policy upgrades
+    to ``synced`` seeded with every current host-role device. Fail-closed:
+    errors log a warning and never fail the pairing.
+    """
+    try:
+        from agents_workspace import Host
+
+        host = Host.from_env()
+        ensure_fn = getattr(host, "ensure_owner_user", None)
+        update_fn = getattr(host, "update_user", None)
+        if not (callable(ensure_fn) and callable(update_fn)):
+            return
+        user = ensure_fn()
+        uid = str(getattr(user, "id", "") or "").strip()
+        if not uid:
+            return
+        from .devices import load_devices
+
+        host_devs = sorted(
+            did for did, meta in load_devices().items()
+            if str((meta or {}).get("role") or "") == "host")
+        policy = str(getattr(user, "sync_policy", "local") or "local").strip().lower()
+        hosts = [str(h) for h in (getattr(user, "sync_hosts", ()) or ())
+                 if str(h).strip()]
+        if policy == "synced":
+            if device_id and device_id not in hosts:
+                update_fn(uid, sync_hosts=hosts + [device_id])
+        elif len(host_devs) >= 2:
+            # local + a second host device: host-to-host pairing implies
+            # sync intent — upgrade and seed with all host devices.
+            update_fn(uid, sync_policy="synced",
+                      sync_hosts=sorted(set(host_devs)))
+    except Exception as exc:  # noqa: BLE001 - sync wiring never blocks pairing
+        log.warning("owner sync_hosts update failed (pairing continues): %s", exc)
+
+
 def _check_device(handler: BaseHTTPRequestHandler) -> str:
     """Device-channel auth: Bearer device_token + X-Device-Id (agents-relay#40).
 
@@ -2301,6 +2377,8 @@ class TurnHandler(BaseHTTPRequestHandler):
                             {"ok": False,
                              "error": "device credential no longer valid"}, 403)
                         return
+                    if (updated.get("role") or current_role) == "host":
+                        _owner_sync_on_host_redeem(did)
                     self._write_json(
                         {"ok": True, "mode": "remote", "ws": "",
                          "host_id": entry.get("host_id", ""),
@@ -2309,6 +2387,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                          "device_id": did, "token": "",
                          "reused": True,
                          "role": updated.get("role") or current_role,
+                         **_owner_user_meta(),
                          "hub": {
                              "stream": "/v1/hub/stream",
                              "send": "/v1/hub/send",
@@ -2349,6 +2428,11 @@ class TurnHandler(BaseHTTPRequestHandler):
                         {"ok": False,
                          "error": f"ws grant failed: {exc}"}, 500)
                     return
+            is_host_pair = entry["mode"] != "ws"
+            if is_host_pair:
+                # Host-role mint: propagate the hub owner identity and wire
+                # user-plane sync_hosts (best-effort, never fatal).
+                _owner_sync_on_host_redeem(dev["device_id"])
             self._write_json(
                 {
                     "ok": True,
@@ -2359,6 +2443,9 @@ class TurnHandler(BaseHTTPRequestHandler):
                     "granted_by": entry.get("granted_by", ""),
                     "device_id": dev["device_id"],
                     "token": dev["device_token"],
+                    # owner_user/owner_did only for host-role pairings —
+                    # ws_member guests never learn owner-plane identity.
+                    **(_owner_user_meta() if is_host_pair else {}),
                     "hub": {
                         "stream": "/v1/hub/stream",
                         "send": "/v1/hub/send",
@@ -2398,6 +2485,19 @@ class TurnHandler(BaseHTTPRequestHandler):
             body = self._read_json()
             if body is None:
                 return
+            # User-plane ingress enforcement: any user:op/user:ack frame
+            # in the batch from a device whose registry role is not
+            # exactly "host" 403s the WHOLE batch before a single frame
+            # is applied — no partial application, and ws_member/client
+            # devices can never probe the user plane with a mixed batch.
+            msgs = body.get("msgs")
+            if isinstance(msgs, list) and any(
+                    isinstance(m, dict)
+                    and m.get("kind") in ("user:op", "user:ack")
+                    for m in msgs):
+                if not _device_role_is_host(did):
+                    self.send_error(403, "user-plane sync is host-device only")
+                    return
             from .channel import handle_hub_send
 
             self._write_json(handle_hub_send(self, did, body), 200)
