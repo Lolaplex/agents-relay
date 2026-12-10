@@ -432,6 +432,31 @@ class TestHubUrlNormalization(_W6Base):
         self.assertEqual(list(rows), ["h1"])
         self.assertEqual(rows["h1"]["hub_url"], "http://127.0.0.1")
 
+    def test_connect_hub_rekeys_vault_token_on_hub_id_change(self):
+        from agents_workspace import resolve_secret, write_secret
+
+        def fake_redeem(hub_url, cred, *, label="", bearer="", client_host_id=""):
+            return {"ok": True, "mode": "remote", "host_id": "did:key:zNew",
+                    "device_id": "d123", "token": ""}
+
+        cc._store_hubs({"host_old": {
+            "hub_url": "http://127.0.0.1",
+            "device_id": "d123",
+            "label": "stored",
+            "last_seq": 3,
+            "connected_at": 1,
+        }})
+        write_secret(cc._secret_key("host_old"), "OLDTOK", scope="host")
+        with patch.object(cc, "redeem_device", fake_redeem):
+            res = cc.connect_hub("http://127.0.0.1", "PAIRCODE", label="lab")
+        self.assertTrue(res["reused"])
+        self.assertEqual(res["hub_id"], "did:key:zNew")
+        rows = cc._load_hubs()
+        self.assertEqual(list(rows), ["did:key:zNew"])
+        self.assertEqual(cc.hub_token("did:key:zNew"), "OLDTOK")
+        self.assertEqual(
+            resolve_secret(cc._secret_key("host_old"), scope="host"), "")
+
 
 class TestWebSessionSteer(_W6Base):
     def _start_run(self, srv: _Srv, *, run: str, session: str,
