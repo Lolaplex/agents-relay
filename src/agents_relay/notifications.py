@@ -555,7 +555,19 @@ def _prefs_timestamp(value: Any) -> float:
 def _next_prefs_timestamp(previous: Any) -> float:
     prior = _prefs_timestamp(previous)
     now = time.time()
-    return now if now > prior else prior + 0.000001
+    if now > prior:
+        return now
+    step = max(0.000001, math.ulp(prior))
+    advanced = prior + step
+    return advanced if advanced > prior else math.nextafter(prior, math.inf)
+
+
+def _remote_prefs_timestamp(value: Any) -> float:
+    """Remote sync timestamps fail closed beyond a small future-skew budget."""
+    ts = _prefs_timestamp(value)
+    if ts > time.time() + 300.0:
+        return 0.0
+    return ts
 
 
 def _pref_channels() -> set[str]:
@@ -705,7 +717,7 @@ def merge_portable_prefs(
         raw_local = read_json_any(path)
         local = _validate_prefs(raw_local)
         local_ts = _prefs_timestamp(local.get("updated_at"))
-        remote_ts = _prefs_timestamp(remote.get("updated_at"))
+        remote_ts = _remote_prefs_timestamp(remote.get("updated_at"))
         if remote_ts <= local_ts:
             return copy.deepcopy(local), False
 

@@ -274,6 +274,73 @@ class TestNoAuthStatic(unittest.TestCase):
             conn.close()
             srv.close()
 
+    def test_api_fail_closed_without_tokens_or_no_auth(self):
+        srv = self._server(relay_secret="", web_token="", no_auth=False)
+        try:
+            for method, path, body in (
+                ("GET", "/v1/workspaces", None),
+                ("GET", "/v1/events", None),
+                ("POST", "/v1/turn", {"text": "hi"}),
+            ):
+                resp = srv.request(method, path, body)
+                self.assertEqual(resp.status, 401, (method, path))
+                resp.read()
+
+            status = srv.request("GET", "/v1/auth/status")
+            data = json.loads(status.read().decode())
+            self.assertFalse(data["authenticated"])
+            self.assertFalse(data["auth_required"])
+        finally:
+            srv.close()
+
+    def test_from_env_without_tokens_or_no_auth_fail_closed(self):
+        env = {
+            "RELAY_SECRET": "",
+            "RELAY_WEB_TOKEN": "",
+            "GATEWAY_SECRET": "",
+            "RELAY_NO_AUTH": "",
+            "RELAY_PORT": "0",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            cfg = RelayConfig.from_env()
+        self.assertEqual(cfg.relay_secret, "")
+        self.assertEqual(cfg.web_token, "")
+        self.assertFalse(cfg.no_auth)
+        srv = _Server(cfg)
+        try:
+            resp = srv.request("GET", "/v1/workspaces")
+            self.assertEqual(resp.status, 401)
+            resp.read()
+        finally:
+            srv.close()
+
+    def test_no_auth_web_token_only_authorizes_bearer_and_header(self):
+        env = {
+            "RELAY_SECRET": "",
+            "RELAY_WEB_TOKEN": "secret123",
+            "GATEWAY_SECRET": "",
+            "RELAY_NO_AUTH": "1",
+            "RELAY_PORT": "0",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            cfg = RelayConfig.from_env()
+        self.assertEqual(cfg.relay_secret, "secret123")
+        self.assertEqual(cfg.web_token, "secret123")
+        srv = _Server(cfg)
+        try:
+            for headers in (
+                {"Authorization": "Bearer secret123"},
+                {"X-Relay-Secret": "secret123"},
+            ):
+                resp = srv.request("GET", "/v1/workspaces", headers=headers)
+                self.assertEqual(resp.status, 200, headers)
+                resp.read()
+            resp = srv.request("GET", "/v1/workspaces")
+            self.assertEqual(resp.status, 401)
+            resp.read()
+        finally:
+            srv.close()
+
     def test_static_stays_closed_without_token_or_no_auth(self):
         srv = self._server(relay_secret="expected", web_token="", no_auth=False)
         try:
