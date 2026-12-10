@@ -30,7 +30,13 @@ log = logging.getLogger(__name__)
 ENVELOPE_V = 1
 KINDS = frozenset({"hello", "presence", "op", "rpc-req", "rpc-res", "ack",
                    "resync", "ws:announce", "ws:revoke",
-                   "approval-req", "approval-res"})
+                   "approval-req", "approval-res",
+                   "user:op", "user:ack"})
+
+# User-plane frame kinds: personal user-state replication. These replicate
+# ONLY between role="host" devices of the same owner — ws_member guests and
+# client devices must never send or receive them (agents-relay user plane).
+USER_KINDS = frozenset({"user:op", "user:ack"})
 REPLAY_LIMIT = 2000
 RPC_TIMEOUT_SEC = 30.0
 RPC_STREAM_TIMEOUT_SEC = 600.0
@@ -48,9 +54,13 @@ def envelope(kind: str, payload: dict[str, Any], *, ch: str = "", seq: int = 0,
 # apply them idempotently by approval id, and a device offline at
 # decision time must still learn the terminal state on reconnect or its
 # wait_for_decision blocks until timeout (klanker#148).
+# user:op/user:ack DO replay — reconnect catch-up needs them — but the
+# publish() role gate below guarantees they can never enter a wrong
+# device's replay ring in the first place.
 _REPLAYED_KINDS = frozenset({"hello", "presence", "op", "ack",
                              "ws:announce", "ws:revoke",
-                             "approval-req", "approval-res"})
+                             "approval-req", "approval-res",
+                             "user:op", "user:ack"})
 
 # Presence frame bounds (agents-relay#45): a device must not stuff
 # unbounded caps/status blobs into the hub's presence table.
@@ -165,6 +175,8 @@ class ChannelHub:
         self._gen: dict[str, int] = {}
         self._op_handler = None
         self._ack_handler = None
+        self._user_op_handler = None
+        self._user_ack_handler = None
         self._ws_handler = None
         self._connect_handler = None
         self._approval_handler = None
@@ -296,6 +308,15 @@ class ChannelHub:
         link = self.link(device_id)
         if link is None:
             return -1
+        if kind in USER_KINDS and not _device_is_host(device_id):
+            # Hard block BEFORE seq/replay: a user-plane frame must never
+            # enter a non-host device's replay ring or stream — not even
+            # once. ws_member guests and client devices are excluded by
+            # contract; registry lookup failures fail closed.
+            log.warning(
+                "user-plane %s to non-host device %s blocked — dropped",
+                kind, device_id)
+            return -1
         msg = envelope(kind, payload, ch=device_id, msg_id=msg_id)
         link.push(msg, self._lock)
         return link.seq
@@ -326,6 +347,16 @@ class ChannelHub:
     def set_ack_handler(self, fn) -> None:
         """fn(device_id, ack_payload) receives upstream op-acks."""
         self._ack_handler = fn
+
+    def set_user_op_handler(self, fn) -> None:
+        """fn(device_id, op_payload) receives upstream user-plane ops.
+        Unlike bare ``op`` there is NO broadcast fallback: without this
+        handler user:op frames are dropped loudly."""
+        self._user_op_handler = fn
+
+    def set_user_ack_handler(self, fn) -> None:
+        """fn(device_id, ack_payload) receives upstream user-plane acks."""
+        self._user_ack_handler = fn
 
     def set_ws_handler(self, fn) -> None:
         """fn(device_id, kind, payload) receives ws-share control frames
@@ -374,6 +405,38 @@ class ChannelHub:
                     self._op_handler(device_id, payload)
                 else:
                     self.broadcast("op", payload, skip={device_id})
+            elif kind in USER_KINDS:
+                # User-plane gate (host-device only): the payload must
+                # name a non-empty ``user`` and the sender's registry
+                # role must be exactly "host". Anything else is dropped
+                # as malformed — NEVER broadcast, never processed.
+                user_key = payload.get("user")
+                if not isinstance(user_key, str) or not user_key.strip():
+                    log.warning(
+                        "user-plane %s from %s missing/empty 'user' — dropped",
+                        kind, device_id)
+                    malformed += 1
+                    continue
+                if not _device_is_host(device_id):
+                    log.warning(
+                        "user-plane %s from non-host device %s — dropped",
+                        kind, device_id)
+                    malformed += 1
+                    continue
+                if kind == "user:op":
+                    if self._user_op_handler is not None:
+                        acked += 1
+                        self._user_op_handler(device_id, payload)
+                    else:
+                        # CRITICAL: no broadcast fallback here (unlike
+                        # bare `op`) — a user-plane frame must never
+                        # fan out to every connected device.
+                        log.warning(
+                            "user:op from %s dropped — no user-op handler "
+                            "installed (never broadcast)", device_id)
+                else:  # user:ack
+                    if self._user_ack_handler is not None:
+                        self._user_ack_handler(device_id, payload)
             elif kind == "ack":
                 if self._ack_handler is not None:
                     self._ack_handler(device_id, payload)
@@ -495,6 +558,22 @@ class ChannelHub:
         finally:
             with self._lock:
                 self._pending.pop((device_id, rpc_id), None)
+
+
+def _device_is_host(device_id: str) -> bool:
+    """Whether the device registry records ``device_id`` as role "host".
+
+    Fail-closed: unknown devices, missing rows, and registry read errors
+    all resolve to False — the user plane replicates only between devices
+    positively identified as the owner's hosts.
+    """
+    try:
+        from .devices import load_devices
+
+        meta = load_devices().get(device_id) or {}
+        return str(meta.get("role") or "") == "host"
+    except Exception:  # noqa: BLE001 - registry read fails closed
+        return False
 
 
 def _approval_res_allowed(device_id: str, payload: dict[str, Any]) -> bool:
