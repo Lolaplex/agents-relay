@@ -1295,6 +1295,11 @@ def _ws_hosts_payload(ws, ctx: dict, spoke_hosts_fn=None) -> dict:
     if self_id:
         members.add(self_id)
     labels = {r["id"]: r.get("label") for r in list_public()}
+    # Device meta carries each paired machine's host_id (agents-workspace
+    # Host id) — sessions bound under the legacy `host_<hex>` scheme can
+    # still resolve to a label downstream instead of rendering raw hex.
+    device_host_ids = {r["id"]: str(r.get("host_id") or "")
+                       for r in list_public()}
     leases: dict[str, list] = {}
     for s in hub_leases().snapshot():
         if s.get("ws") != ws.id:
@@ -1310,6 +1315,11 @@ def _ws_hosts_payload(ws, ctx: dict, spoke_hosts_fn=None) -> dict:
         is_self = did == self_id
         hosts.append({
             "device_id": did,
+            "host_id": (
+                self_id
+                if is_self and self_is_host
+                else device_host_ids.get(did, "")
+            ),
             "label": (
                 self_label
                 if is_self and self_label and not labels.get(did)
