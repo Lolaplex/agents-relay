@@ -354,6 +354,26 @@ class TestAcpProviderWiring(unittest.TestCase):
         self.assertEqual(acp_api_key("acp.devin"), "sk-devin")
         self.assertEqual(acp_api_key("acp.other"), "sk-shared")
 
+    def test_acp_api_key_reads_spec_key_env(self):
+        """UI sign-in writes the curated spec's api_key_env (WINDSURF_API_KEY
+        for devin) — the probe must see it, or post-sign-in probes still
+        report 'agent requires auth'."""
+        from agents_relay.acp import acp_api_key
+
+        self._env_save(
+            "AGENTS_ACP_API_KEY", "AGENTS_ACP_API_KEY_DEVIN", "WINDSURF_API_KEY"
+        )
+        for k in ("AGENTS_ACP_API_KEY", "AGENTS_ACP_API_KEY_DEVIN"):
+            os.environ.pop(k, None)
+        os.environ["WINDSURF_API_KEY"] = "sk-windsurf"
+        self.assertEqual(acp_api_key("acp.devin"), "sk-windsurf")
+        # precedence: explicit per-name ACP override still wins
+        os.environ["AGENTS_ACP_API_KEY_DEVIN"] = "sk-devin"
+        self.assertEqual(acp_api_key("acp.devin"), "sk-devin")
+        os.environ.pop("AGENTS_ACP_API_KEY_DEVIN")
+        os.environ["AGENTS_ACP_API_KEY"] = "sk-shared"
+        self.assertEqual(acp_api_key("acp.devin"), "sk-windsurf")
+
     def test_build_loop_argv_acp_spawn(self):
         from agents_relay.config import RelayConfig
         from agents_relay.turn import TurnParams, build_loop_argv

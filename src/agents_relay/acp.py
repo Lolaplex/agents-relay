@@ -819,14 +819,32 @@ def acp_agent_cmd(provider: str = "") -> str:
 def acp_api_key(provider: str = "") -> str:
     """API key for ``authenticate``: per-name env/vault over shared.
 
-    ``AGENTS_ACP_API_KEY_<NAME>`` > ``AGENTS_ACP_API_KEY`` > host vault
-    (same env names via resolve_secret)."""
+    ``AGENTS_ACP_API_KEY_<NAME>`` > manifest ``key_env`` / curated spec
+    ``api_key_env`` (what the UI sign-in writes, e.g. WINDSURF_API_KEY for
+    devin) > ``AGENTS_ACP_API_KEY`` — each resolved env first, then host
+    vault via resolve_secret."""
     suffix = provider.split(".", 1)[1] if provider.startswith("acp.") else ""
-    names = (
-        [f"AGENTS_ACP_API_KEY_{suffix.upper()}", "AGENTS_ACP_API_KEY"]
-        if suffix
-        else ["AGENTS_ACP_API_KEY"]
-    )
+    names = [f"AGENTS_ACP_API_KEY_{suffix.upper()}"] if suffix else []
+    if provider.startswith("acp."):
+        try:
+            from runner.providers import find_provider
+
+            manifest = find_provider(provider)
+            if isinstance(manifest, dict):
+                env_key = str(manifest.get("key_env") or "").strip()
+                if env_key and env_key not in names:
+                    names.append(env_key)
+        except Exception:
+            pass
+        try:
+            from .acp_setup import agent_spec
+
+            env_key = str(agent_spec(suffix).get("api_key_env") or "").strip()
+            if env_key and env_key not in names:
+                names.append(env_key)
+        except Exception:
+            pass
+    names.append("AGENTS_ACP_API_KEY")
     for env_name in names:
         val = os.environ.get(env_name, "").strip()
         if val:
