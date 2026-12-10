@@ -388,6 +388,22 @@ class TestRpcHttpWorkspaceAcl(_Base):
         self.assertNotEqual(first.get("status"), 403)
         self.assertNotIn("guest execution", str(first.get("error", "")))
 
+    def test_member_turn_without_ws_ref_resolves_entry_workspace(self):
+        ws = self._mk_ws("w1", sync_policy="synced", sync_hosts=["dev-x"],
+                         isolation="container")
+        body = json.dumps({"text": "x"}).encode()
+        seen = []
+        with patch.object(ha, "_guest_execution_denied",
+                          side_effect=lambda ws_id: seen.append(ws_id) or ""):
+            frames = self._frames({
+                "method": "POST", "path": "/v1/turn",
+                "caller_role": "ws_member",
+                "body_b64": base64.b64encode(body).decode("ascii"),
+            })
+        self.assertEqual(seen, [ws.id])
+        self.assertNotEqual(frames[0].get("status"), 403)
+        self.assertNotIn("unknown workspace", str(frames[0].get("error", "")))
+
     def test_member_acp_provider_and_handoff_wake_refused_over_rpc(self):
         self._mk_ws("w1", sync_policy="synced", sync_hosts=["dev-x"],
                     isolation="container")

@@ -102,7 +102,17 @@ class TestSymmetricAuth(unittest.TestCase):
         cfg = RelayConfig.from_env()
         self.assertTrue(cfg.no_auth)
         self.assertEqual(cfg.relay_secret, "explicit")
-        self.assertEqual(cfg.web_token, "")
+        self.assertEqual(cfg.web_token, "explicit")
+
+    def test_no_auth_web_token_only_mirrors_to_relay_secret(self):
+        from agents_relay.config import RelayConfig
+
+        os.environ["RELAY_NO_AUTH"] = "1"
+        os.environ["RELAY_WEB_TOKEN"] = "secret123"
+        cfg = RelayConfig.from_env()
+        self.assertTrue(cfg.no_auth)
+        self.assertEqual(cfg.relay_secret, "secret123")
+        self.assertEqual(cfg.web_token, "secret123")
 
     def test_loop_provider_default_openai(self):
         from agents_relay.config import RelayConfig

@@ -12,7 +12,7 @@ from agents_relay.channel_client import _rpc_denied
 from agents_relay.config import RelayConfig
 from agents_relay.http_adapter import serve_http
 from agents_relay.turn import StreamEvent, TurnParams, iter_loop_stream_live
-from agents_workspace import delete_secret
+from agents_workspace import Host, delete_secret
 
 
 class _FakePipe:
@@ -209,6 +209,29 @@ class TestU13AllowlistAndVoice(unittest.TestCase):
                     st, _, raw = _req(port, "GET", "/v1/approvals/allowlist", headers={"X-Relay-Secret": "sec-u13"})
                     self.assertEqual(st, 200)
                     self.assertEqual(json.loads(raw)["patterns"], ["mcp_terminal_run pytest*", "mcp_terminal_read *"])
+                    # Existing workspaces resolve by the full id (not its first character).
+                    Host.from_env().create("alpha", "alpha")
+                    st, _, raw = _req(port, "GET", "/v1/approvals/allowlist?workspace=alpha", headers={"X-Relay-Secret": "sec-u13"})
+                    self.assertEqual(st, 200)
+                    self.assertEqual(json.loads(raw)["workspace"], "alpha")
+                    # Unknown workspaces fail closed and create no phantom allowlist state.
+                    host_dir = Path(os.environ["AGENTS_HOST_DIR"])
+                    approvals_dir = host_dir / "approvals"
+                    approvals_existed = approvals_dir.exists()
+                    approvals_rows = set(approvals_dir.iterdir()) if approvals_existed else set()
+                    for method in ("GET", "DELETE"):
+                        st, _, _ = _req(
+                            port,
+                            method,
+                            "/v1/approvals/allowlist?workspace=does_not_exist",
+                            body={"pattern": "mcp_terminal_read *"} if method == "DELETE" else None,
+                            headers={"X-Relay-Secret": "sec-u13"},
+                        )
+                        self.assertEqual(st, 404, method)
+                    self.assertEqual(approvals_dir.exists(), approvals_existed)
+                    if approvals_existed:
+                        self.assertEqual(set(approvals_dir.iterdir()), approvals_rows)
+                    self.assertFalse((host_dir / "workspaces" / "does_not_exist").exists())
                     # Device DELETE -> 403
                     st, _, _ = _req(
                         port,

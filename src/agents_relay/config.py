@@ -79,10 +79,9 @@ def _auth_tokens() -> tuple[str, str]:
     ``RELAY_NO_AUTH=1`` keeps both empty unless explicitly set in env.
     """
     if _flag(os.environ.get("RELAY_NO_AUTH", "")):
-        return (
-            _clean(os.environ.get("RELAY_SECRET", "")),
-            _clean(os.environ.get("RELAY_WEB_TOKEN", "")),
-        )
+        primary = _clean(os.environ.get("RELAY_SECRET", ""))
+        web = _clean(os.environ.get("RELAY_WEB_TOKEN", ""))
+        return (primary or web, web or primary)
     # Explicit env always wins over stored vault tokens.
     primary = _clean(os.environ.get("RELAY_SECRET", ""))
     web = _clean(os.environ.get("RELAY_WEB_TOKEN", ""))

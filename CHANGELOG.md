@@ -38,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Relay boot now binds the HTTP socket before handoff replay, ACP manifest preparation, and workspace-container sweep complete (klanker#178, W30). `/health` reports `ready`/`warming` when callers provide a readiness event, `/v1/*` fails closed with 503 while warming, and the CLI/HTTP module graph lazy-loads Telegram, Discord, turn, web, push, and webhook dependencies on first use (klanker#180, W30).
 
 ### Fixed
+- Notification preference sync ignores remote `updated_at` values more than 300 seconds in the future (including millisecond timestamps such as `1796855000000.0`), and local saves advance even very large persisted timestamps by at least one float64 ULP instead of wedging cross-host sync.
+- Channel-dispatched `ws_member` turns without an explicit workspace now resolve the host entry workspace before guest execution policy checks instead of failing as `unknown workspace: ''`.
 - Empty-host workspace bootstrapping now delegates to `Host.resolve_entry_workspace()`: fresh hosts mint collision-resistant `ws_<12hex>` entry workspaces while existing legacy `default` workspaces remain the entry workspace.
 - Explicit no-auth serving (`RELAY_NO_AUTH=1` with no effective relay/web token) now serves the configured static web UI at `/` and its assets instead of falling through to the `{"ok": true}` health payload. Token-cookie static serving is unchanged, and a missing web token without the explicit no-auth opt-out keeps the static surface closed. `/v1/auth/status` now reports `auth_required` and treats the explicit no-auth mode as already authenticated.
 - `/v1/remote/<id>/*` now resolves symmetrically on paired spokes: a spoke can proxy directly to its paired hub for reads such as `GET /v1/providers` and turn streaming, while unknown `dev-*` peers are forwarded through the hub with device identity and hop-count loop protection. Workspace guests can read non-secret provider rows but remain unable to mutate provider manifests.
@@ -64,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A streamed turn that exits non-zero without assistant text now emits a loud `error` SSE event carrying the last raw stderr line and includes the same `error` on the trailer/channel `done` frame, so web clients show the real failure instead of `(no reply)`.
 
 ### Security
+- Empty-token relays without the explicit `RELAY_NO_AUTH=1` opt-out now fail `/v1/*` and `/v1/events` closed with 401 and no longer classify anonymous callers as admin. With `RELAY_NO_AUTH=1`, a single explicit `RELAY_SECRET` or `RELAY_WEB_TOKEN` is mirrored symmetrically so cookie, bearer, and header auth share the same credential boundary.
+- Approval allowlist reads/deletes scoped to a workspace now verify that the workspace exists before resolving storage; unknown ids return a JSON 404 instead of creating phantom per-workspace allowlist paths.
 - Archive restore/purge routes are operator-only, reject device credentials including workspace guests, and confine archive ids to one validated path segment so traversal fragments and symlinked archive entries cannot escape the trash directories.
 - Workspace guests can no longer rename another workspace through `PATCH /v1/workspaces/<id>` by supplying `label`.
 

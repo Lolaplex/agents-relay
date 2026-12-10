@@ -28,6 +28,7 @@ from agents_relay.notifications import (
     mark_read,
     merge_portable_prefs,
     notifications_path,
+    _next_prefs_timestamp,
     prefs_path,
     quiet_hours_active,
     save_prefs,
@@ -317,6 +318,55 @@ class TestPortablePrefsSync:
             assert effective["quiet_hours"]["enabled"] is True
             assert effective["channels"]["telegram"] is False
             assert effective["updated_at"] == 20.0
+
+    def test_merge_rejects_millisecond_remote_timestamp(self, tmp_path):
+        local = default_prefs()
+        local["updated_at"] = 10.0
+        prefs_path(tmp_path).write_text(json.dumps(local), encoding="utf-8")
+
+        remote_source = default_prefs()
+        remote_source["types"]["alert"]["web_push"] = False
+        remote_source["updated_at"] = 1796855000000.0
+        remote = extract_portable_prefs(remote_source)
+
+        effective, applied = merge_portable_prefs(remote, host_dir=tmp_path)
+
+        assert applied is False
+        assert effective["updated_at"] == 10.0
+        assert effective["types"]["alert"]["web_push"] is True
+        disk = json.loads(prefs_path(tmp_path).read_text(encoding="utf-8"))
+        assert disk["updated_at"] == 10.0
+
+    def test_merge_accepts_remote_timestamp_inside_future_skew_budget(self, tmp_path):
+        local = default_prefs()
+        local["updated_at"] = time.time() - 60.0
+        prefs_path(tmp_path).write_text(json.dumps(local), encoding="utf-8")
+        remote_source = default_prefs()
+        remote_source["types"]["alert"]["web_push"] = False
+        remote_source["updated_at"] = time.time() + 60.0
+        remote = extract_portable_prefs(remote_source)
+
+        effective, applied = merge_portable_prefs(remote, host_dir=tmp_path)
+
+        assert applied is True
+        assert effective["updated_at"] == remote["updated_at"]
+        assert effective["types"]["alert"]["web_push"] is False
+
+    def test_next_prefs_timestamp_advances_beyond_float64_millisecond_wedge(self):
+        wedged = 1796855000000.0
+        assert _next_prefs_timestamp(wedged) > wedged
+
+    def test_save_prefs_unwedges_large_persisted_timestamp_when_clock_is_lower(self):
+        prefs = default_prefs()
+        prefs["updated_at"] = 1796855000000.0
+        prefs_path().write_text(json.dumps(prefs), encoding="utf-8")
+
+        with patch("agents_relay.notifications.time.time", return_value=1000.0):
+            first = save_prefs({"types": {"alert": {"web_push": False}}})
+            second = save_prefs({"quiet_hours": {"enabled": True}})
+
+        assert first["updated_at"] > 1796855000000.0
+        assert second["updated_at"] > first["updated_at"]
 
     def test_save_prefs_hook_fires_only_for_portable_changes_with_sanitized_payload(self):
         calls = []

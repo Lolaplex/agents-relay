@@ -57,6 +57,7 @@ handle_status = _lazy_call("web", "handle_status")
 handle_token_query = _lazy_call("web", "handle_token_query")
 serve_static = _lazy_call("web", "serve_static")
 static_enabled = _lazy_call("web", "static_enabled")
+auth_disabled = _lazy_call("web", "auth_disabled")
 verify_cookie = _lazy_call("web", "verify_cookie")
 web_enabled = _lazy_call("web", "web_enabled")
 handle_push_send = _lazy_call("push", "handle_push_send")
@@ -114,6 +115,18 @@ def _parse_query(raw_path: str) -> tuple[str, dict[str, str]]:
     return path, params
 
 
+def _device_token_authorized(token: str) -> bool:
+    """Whether ``token`` is a live paired-device credential."""
+    if not token:
+        return False
+    try:
+        from .devices import device_id_for_token
+
+        return bool(device_id_for_token(token))
+    except Exception:
+        return False
+
+
 def _check_secret(
     handler: BaseHTTPRequestHandler,
     expected: str,
@@ -123,13 +136,6 @@ def _check_secret(
 ) -> bool:
     del query_params
     cfg = getattr(handler, "config", None)
-    if not expected:
-        # A web surface without a relay secret would expose every endpoint to
-        # anyone who can reach the port. The cookie is then the only gate.
-        if isinstance(cfg, RelayConfig) and web_enabled(cfg):
-            raw = cookie_from_header(handler.headers.get("Cookie") or "")
-            return bool(raw and verify_cookie(cfg, raw))
-        return True
     auth_header = (handler.headers.get("Authorization") or "").strip()
     bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
     got = (
@@ -140,6 +146,19 @@ def _check_secret(
         or bearer
         or ""
     ).strip()
+    if not expected:
+        # Scoped device credentials stay valid even when no master secret is
+        # configured; anonymous access does not.
+        if allow_device and _device_token_authorized(got):
+            return True
+        if isinstance(cfg, RelayConfig) and web_enabled(cfg):
+            raw = cookie_from_header(handler.headers.get("Cookie") or "")
+            return bool(raw and verify_cookie(cfg, raw))
+        if isinstance(cfg, RelayConfig):
+            # Without the explicit RELAY_NO_AUTH=1 opt-out an unauthenticated
+            # relay is a configuration error: fail every /v1 surface closed.
+            return auth_disabled(cfg)
+        return True
     if got and hmac.compare_digest(got.encode("utf-8"), expected.encode("utf-8")):
         return True
     # Scoped device credentials (agents-relay#40): a paired device token
@@ -147,14 +166,8 @@ def _check_secret(
     # is revocable per device via DELETE /v1/hub/devices/<id>. It must
     # never authorize credential minting or credential management — that
     # would let one stolen token mint unlimited further credentials.
-    if got and allow_device:
-        try:
-            from .devices import device_id_for_token
-
-            if device_id_for_token(got):
-                return True
-        except Exception:
-            pass
+    if got and allow_device and _device_token_authorized(got):
+        return True
     # A browser client authenticates with an HttpOnly cookie: the token stays
     # out of JS storage and EventSource, which cannot set headers, still works.
     if isinstance(cfg, RelayConfig) and web_enabled(cfg):
@@ -188,12 +201,6 @@ def _auth_context(handler: BaseHTTPRequestHandler) -> dict:
         ctx["kind"] = "admin"
         return ctx
     cfg = getattr(handler, "config", None)
-    if not expected:
-        # No master secret: the web cookie is the only gate — without a
-        # web surface this is loopback admin, matching _check_secret.
-        if not (isinstance(cfg, RelayConfig) and web_enabled(cfg)):
-            ctx["kind"] = "admin"
-            return ctx
     if got:
         try:
             from .devices import device_id_for_token, load_devices
@@ -216,6 +223,13 @@ def _auth_context(handler: BaseHTTPRequestHandler) -> dict:
             if user:
                 ctx["kind"] = "cookie"
                 ctx["user"] = user
+                return ctx
+    if not expected:
+        # Empty-token serving is loopback admin only after the explicit
+        # RELAY_NO_AUTH=1 opt-out. Otherwise the caller stays anonymous and
+        # _check_secret fails the /v1 surface closed.
+        if not isinstance(cfg, RelayConfig) or auth_disabled(cfg):
+            ctx["kind"] = "admin"
     return ctx
 
 
@@ -664,17 +678,23 @@ _AUDIO_EXT_BY_MIME = {
 }
 
 
-def _resolve_opt_workspace(query_params: dict) -> tuple[Any, str, tuple[int, str] | None]:
-    ws_id = str((query_params.get("workspace") or [""])[0] or "").strip()
+def _resolve_opt_workspace(query_params: dict) -> tuple[Any, str, tuple[int, dict] | None]:
+    raw_ws = (query_params or {}).get("workspace")
+    if isinstance(raw_ws, (list, tuple)):
+        raw_ws = raw_ws[-1] if raw_ws else ""
+    ws_id = str(raw_ws or "").strip()
     if not ws_id:
         return None, "", None
     try:
         from agents_workspace import Host
 
-        ws = Host.from_env().workspace(ws_id)
+        host = Host.from_env()
+        if not host.workspace_exists(ws_id):
+            return None, "", (404, {"ok": False, "error": f"unknown workspace: {ws_id}"})
+        ws = host.workspace(ws_id)
         return ws, str(getattr(ws, "id", "") or ws_id), None
     except Exception:
-        return None, "", (404, f"unknown workspace: {ws_id}")
+        return None, "", (404, {"ok": False, "error": f"unknown workspace: {ws_id}"})
 
 
 def _allowlist_fallback_files(ws: Any) -> list[Path]:
@@ -4751,7 +4771,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             ws, ws_id, err = _resolve_opt_workspace(query_params)
             if err is not None:
-                self.send_error(err[0], err[1])
+                self._write_json(err[1], err[0])
                 return
             patterns = _load_allowlist_patterns(ws)
             self._write_json({"ok": True, "patterns": patterns, "workspace": ws_id}, 200)
@@ -5644,7 +5664,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                 qp["workspace"] = [ws_from_body]
             ws, ws_id, err = _resolve_opt_workspace(qp)
             if err is not None:
-                self.send_error(err[0], err[1])
+                self._write_json(err[1], err[0])
                 return
             if not _remove_allowlist_pattern(pattern, ws):
                 self.send_error(404, "pattern not found")

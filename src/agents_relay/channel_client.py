@@ -417,9 +417,9 @@ def _rpc_http(params: dict, cfg: RelayConfig) -> Iterator[dict]:
         guest_ws = ws_ref
         if not guest_ws:
             try:
-                from agents_workspace import select_workspace
+                from agents_workspace import Host
 
-                guest_ws = str(select_workspace().id or "")
+                guest_ws = str(Host.from_env().resolve_entry_workspace().id or "")
             except Exception:  # noqa: BLE001
                 guest_ws = ""
         from .http_adapter import _guest_execution_denied
