@@ -214,11 +214,12 @@ def _meta_from(session_id: str, attrs: dict[str, str],
             last_message = text
             last_role = role
             break
-    persona = user = ""
+    persona = user = user_name = ""
     for r in live:
-        if r.get("persona") or r.get("user"):
+        if r.get("persona") or r.get("user") or r.get("user_name"):
             persona = str(r.get("persona") or "")
             user = str(r.get("user") or "")
+            user_name = str(r.get("user_name") or "")
             break
     return {
         "id": session_id,
@@ -235,6 +236,8 @@ def _meta_from(session_id: str, attrs: dict[str, str],
         "wip_unpushed": str(attrs.get("wip_unpushed") or "") == "true",
         "persona": persona,
         "user": user,
+        "user_name": user_name,
+        "conversation": str(attrs.get("conversation") or ""),
     }
 
 
@@ -558,7 +561,7 @@ def clear_persona_tombstone(ws, persona_id: str, *, node: str = "") -> bool:
 
 
 def synced_messages(ws, session_id: str) -> list[dict]:
-    """Live ``msg:*`` rows ``{role,text,ts,host,persona,user}``."""
+    """Live ``msg:*`` rows ``{role,text,ts,host,persona,user,user_name}``."""
     conn = _connect(ws)
     if conn is None:
         return []
@@ -579,6 +582,7 @@ def _shape_msgs(live: list[dict]) -> list[dict]:
             "host": str(r.get("host") or ""),
             "persona": str(r.get("persona") or ""),
             "user": str(r.get("user") or ""),
+            "user_name": str(r.get("user_name") or ""),
         }
         for r in live
     ]
@@ -670,6 +674,15 @@ def union_events(ws, session_id: str, local_events: list[dict]) -> list[dict]:
             md["persona"] = m["persona"]
         if m.get("user"):
             md["user"] = m["user"]
+        if m.get("user_name"):
+            md["user_name"] = m["user_name"]
+            if m.get("user"):
+                md["actor"] = {
+                    "kind": "user",
+                    "subject": m["user"],
+                    "username": m["user_name"],
+                    "display_name": m["user_name"],
+                }
         out.append(
             {
                 "ts": m["ts"],

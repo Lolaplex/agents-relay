@@ -24,6 +24,7 @@ ATTRS = {
     "msg:host": ("text", "one"),
     "msg:persona": ("text", "one"),
     "msg:user": ("text", "one"),
+    "msg:user_name": ("text", "one"),
     "msg:frame_id": ("text", "one"),
     "msg:deleted": ("bool", "one"),
     "session:host": ("text", "one"),
@@ -65,7 +66,8 @@ def _hlc(ts):
     return f"{ms:013d}.00000.proj"
 
 
-def _msg(conn, sid, ts, role, text, *, seq, user="", persona="", deleted=False):
+def _msg(conn, sid, ts, role, text, *, seq, user="", persona="",
+         user_name="", deleted=False):
     e = f"msg:{sid}:{role}:{ts}"
     datoms = [
         (e, "msg:session", sid, True),
@@ -76,6 +78,8 @@ def _msg(conn, sid, ts, role, text, *, seq, user="", persona="", deleted=False):
     ]
     if user:
         datoms.append((e, "msg:user", user, True))
+    if user_name:
+        datoms.append((e, "msg:user_name", user_name, True))
     if persona:
         datoms.append((e, "msg:persona", persona, True))
     if deleted:
@@ -374,6 +378,21 @@ def _frame(conn, sid, first_ts, last_ts, *, seq, kind="undo",
     if retired:
         datoms.append((e, "frame:retired", "true", True))
     ingest(conn, "proj@hostA:sid", seq, _hlc(last_ts), datoms)
+
+
+def test_union_events_carries_user_name_as_actor(ws, store_db):
+    # Room sessions: synced msgs carry the raw alias in msg:user plus the
+    # display name in msg:user_name — union_events reconstitutes an actor
+    # dict so the chat view renders the name, not discord:<id>.
+    _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user", "hi",
+         seq=1, user="discord:238", user_name="Ada")
+    out = union_events(ws, "s1", [])
+    assert len(out) == 1
+    md = out[0]["metadata"]
+    assert md["user"] == "discord:238"
+    assert md["user_name"] == "Ada"
+    assert md["actor"]["username"] == "Ada"
+    assert md["actor"]["subject"] == "discord:238"
 
 
 def test_union_events_preserves_repeated_messages(ws, store_db):

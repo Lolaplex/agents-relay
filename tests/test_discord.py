@@ -594,7 +594,10 @@ class TestDiscordAmbient(unittest.TestCase):
         self._wait_jobs()
         self.assertTrue(seen[0]["ambient"])
         self.assertEqual(seen[0]["message"], "anyone up for a game?")
-        rec.assert_called_once()
+        # the spawned turn records the inbound msg itself — ambient
+        # recording only fires on the no-turn paths (else the room
+        # session sees every unaddressed message twice)
+        rec.assert_not_called()
 
     def test_ambient_silence_posts_nothing(self):
         from agents_relay.discord_adapter import dispatch_message
@@ -676,6 +679,53 @@ class TestDiscordAmbient(unittest.TestCase):
         finally:
             release_first.set()
         self.assertEqual(seen, ["first"])
+
+    def test_ambient_records_into_shared_room_session(self):
+        # Ambient chatter lands in the room's durable ses_* — the same
+        # record turns resolve onto — never a parallel room:<conv> entity.
+        # A second speaker writes into the same session.
+        import tempfile
+        from pathlib import Path
+
+        from agents_traces.identity import SessionStore
+        from agents_workspace import Host
+
+        from agents_relay.chat_types import ChatActor
+        from agents_relay.discord_adapter import _record_ambient_message
+
+        conv = "discord:777:123"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+                os.environ, {"AGENTS_HOST_DIR": str(Path(tmp) / "host")},
+                clear=False):
+            ws = Host(dir=Path(tmp) / "host").create("demo")
+            _record_ambient_message(
+                {"content": "anyone up for a game?", "id": "m1"},
+                ChatActor(kind="user", provider="discord",
+                          subject="42", username="ada"),
+                conv, conv)
+            _record_ambient_message(
+                {"content": "yes, me", "id": "m2"},
+                ChatActor(kind="user", provider="discord",
+                          subject="99", username="bob"),
+                conv, conv)
+
+            recs = [r for r in SessionStore(ws).list()
+                    if r.conversation == conv]
+            self.assertEqual(len(recs), 1)
+            sid = recs[0].id
+            self.assertTrue(sid.startswith("ses_"))
+            self.assertFalse(sid.startswith("room:"))
+
+            from agents_relay.chat_feedback import trace_store_for_workspace
+            events = list(trace_store_for_workspace(ws).iter_events(
+                session_id=sid))
+            bodies = [str((e.metadata or {}).get("content") or "")
+                      for e in events if e.type == "message"]
+            self.assertIn("anyone up for a game?", bodies)
+            self.assertIn("yes, me", bodies)
+            kinds = {str((e.metadata or {}).get("delivery_kind") or "")
+                     for e in events if e.type == "message"}
+            self.assertIn("ambient", kinds)
 
     def test_ambient_disabled_keeps_require_mention_semantics(self):
         from agents_relay.discord_adapter import dispatch_message
