@@ -24,6 +24,7 @@ ATTRS = {
     "msg:host": ("text", "one"),
     "msg:persona": ("text", "one"),
     "msg:user": ("text", "one"),
+    "msg:user_name": ("text", "one"),
     "msg:frame_id": ("text", "one"),
     "msg:deleted": ("bool", "one"),
     "session:host": ("text", "one"),
@@ -65,7 +66,8 @@ def _hlc(ts):
     return f"{ms:013d}.00000.proj"
 
 
-def _msg(conn, sid, ts, role, text, *, seq, user="", persona="", deleted=False):
+def _msg(conn, sid, ts, role, text, *, seq, user="", persona="",
+         user_name="", deleted=False):
     e = f"msg:{sid}:{role}:{ts}"
     datoms = [
         (e, "msg:session", sid, True),
@@ -76,6 +78,8 @@ def _msg(conn, sid, ts, role, text, *, seq, user="", persona="", deleted=False):
     ]
     if user:
         datoms.append((e, "msg:user", user, True))
+    if user_name:
+        datoms.append((e, "msg:user_name", user_name, True))
     if persona:
         datoms.append((e, "msg:persona", persona, True))
     if deleted:
@@ -197,14 +201,29 @@ def test_edit_synced_persona_seeds_local_override(ws, store_db):
     assert disk == row
 
 
-def test_synced_only_persona_delete_does_not_fake_tombstone(ws, store_db):
+def test_synced_only_persona_delete_writes_tombstone(ws, store_db):
     _persona(store_db, "ops", seq=1, name="Ops")
     # Chat/job bookkeeping may create the persona directory without ever
-    # creating persona.json. Archiving that directory must not pretend the
-    # synced persona itself was deleted — no tombstone would propagate.
+    # creating persona.json. The synced persona deletes via the
+    # persona:deleted tombstone alone — the directory (and its session
+    # data) is left on disk, same contract as delete_session.
     (ws.personas / "ops" / "sessions").mkdir(parents=True)
-    assert delete_persona(ws, "ops") is None
-    assert get_persona(ws, "ops") is not None
+    assert delete_persona(ws, "ops") == "tombstoned"
+    assert "ops" in synced_personas(ws)["dead"]
+    assert all(r["id"] != "ops" for r in list_personas(ws))
+    assert get_persona(ws, "ops") is None
+
+
+def test_disk_persona_delete_also_tombstones(ws, store_db):
+    # A synced persona:<pid> projection on a peer must not resurrect the
+    # locally deleted manifest — the delete writes persona:deleted too.
+    (ws.personas / "ops").mkdir(parents=True)
+    (ws.personas / "ops" / "persona.json").write_text(
+        json.dumps({"id": "ops", "name": "Ops"}) + "\n", encoding="utf-8")
+    out = delete_persona(ws, "ops")
+    assert out is not None and out != "tombstoned"
+    assert "ops" in synced_personas(ws)["dead"]
+    assert all(r["id"] != "ops" for r in list_personas(ws))
 
 
 def test_synced_persona_prompt_reaches_loop_argv(ws, store_db):
@@ -359,6 +378,21 @@ def _frame(conn, sid, first_ts, last_ts, *, seq, kind="undo",
     if retired:
         datoms.append((e, "frame:retired", "true", True))
     ingest(conn, "proj@hostA:sid", seq, _hlc(last_ts), datoms)
+
+
+def test_union_events_carries_user_name_as_actor(ws, store_db):
+    # Room sessions: synced msgs carry the raw alias in msg:user plus the
+    # display name in msg:user_name — union_events reconstitutes an actor
+    # dict so the chat view renders the name, not discord:<id>.
+    _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user", "hi",
+         seq=1, user="discord:238", user_name="Ada")
+    out = union_events(ws, "s1", [])
+    assert len(out) == 1
+    md = out[0]["metadata"]
+    assert md["user"] == "discord:238"
+    assert md["user_name"] == "Ada"
+    assert md["actor"]["username"] == "Ada"
+    assert md["actor"]["subject"] == "discord:238"
 
 
 def test_union_events_preserves_repeated_messages(ws, store_db):

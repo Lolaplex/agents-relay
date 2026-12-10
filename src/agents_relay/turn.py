@@ -964,8 +964,15 @@ def iter_loop_stream(
     params: TurnParams,
     config: RelayConfig | None = None,
     timeout_sec: int = 600,
+    *,
+    cancel: threading.Event | None = None,
+    on_pid: Callable[[int], None] | None = None,
 ) -> Iterator[StreamEvent]:
-    """Yield SSE-shaped events from runner.loop --deliver stream."""
+    """Yield SSE-shaped events from runner.loop --deliver stream.
+
+    ``cancel``/``on_pid`` are additive embedding seams: bare relay callers use
+    neither and keep the historic generator-close cleanup semantics.
+    """
     cfg = config or RelayConfig.from_env()
     params, notes, extra = prepare_loop(params, cfg)
     stream_params = replace(params, deliver="stream")
@@ -981,6 +988,25 @@ def iter_loop_stream(
         proc, _ws = _spawn_stream(
             argv, env=None, workspace=params.workspace, workdir=params.workdir, extra=merged_extra
         )
+        if on_pid is not None and proc.pid:
+            try:
+                on_pid(int(proc.pid))
+            except Exception:
+                pass
+        if cancel is not None:
+            def _watch_cancel() -> None:
+                while proc.poll() is None:
+                    if cancel.is_set():
+                        try:
+                            from .jobs import kill_process_tree
+
+                            kill_process_tree(proc.pid)
+                        except Exception:
+                            pass
+                        return
+                    time.sleep(0.05)
+
+            threading.Thread(target=_watch_cancel, name="loop-stream-cancel", daemon=True).start()
         assert proc.stdout is not None
         stderr_lines: list[str] = []
         stderr_thread = threading.Thread(

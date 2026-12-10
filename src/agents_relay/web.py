@@ -806,7 +806,16 @@ def handle_chat_stream(handler: BaseHTTPRequestHandler, body: dict) -> bool:
     # POST /v1/chat/stop cancels.
     with _ACTIVE_LOCK:
         _ACTIVE[run] = entry  # registered only once the turn really starts
-    _start_run_driver(run, entry, params, config)
+    # Optional host-app execution seam.  The relay owns the wire/registry
+    # shape here; a host embedding (for example klanker's abi/v1 adapter) may
+    # supply the driver factory without the relay importing that host app.
+    # The factory receives the exact prepared run entry/params and must start
+    # the driver thread itself.  Bare relays use the legacy loop driver.
+    driver_factory = getattr(handler, "web_turn_driver_factory", None)
+    if callable(driver_factory):
+        driver_factory(run, entry, params, config, handler)
+    else:
+        _start_run_driver(run, entry, params, config)
     _send_sse_headers(handler)
 
     try:
@@ -1057,6 +1066,16 @@ def handle_chat_stop(handler: BaseHTTPRequestHandler, body: dict) -> None:
     # A workspace filter scopes the sweep — a ws-bound caller cancels
     # only its own runs, never the whole host (agents-relay#44).
     ws_filter = str(body.get("workspace") or "").strip()
+    extra_stopped: list[str] = []
+    # Optional host-app control-plane seam.  It lets an embedding cancel
+    # turns whose execution registry is unified outside the relay's legacy
+    # _ACTIVE table (notably kernel/ABI turns) while this route keeps its
+    # exact response shape.  The hook returns wire run ids it cancelled.
+    stop_hook = getattr(handler, "web_turn_stop_hook", None)
+    if callable(stop_hook):
+        # Hook failures are loud: silently omitting kernel-side runs would
+        # recreate exactly the split control plane this seam exists to remove.
+        extra_stopped = [str(item) for item in (stop_hook(body, handler) or []) if str(item)]
     stopped: list[str] = []
     with _ACTIVE_LOCK:
         for key, entry in list(_ACTIVE.items()):
@@ -1067,6 +1086,9 @@ def handle_chat_stop(handler: BaseHTTPRequestHandler, body: dict) -> None:
                 continue
             entry["cancel"].set()
             stopped.append(key)
+    for item in extra_stopped:
+        if item not in stopped:
+            stopped.append(item)
     handler._write_json({"ok": True, "stopped": stopped}, 200)  # type: ignore[attr-defined]
 
 

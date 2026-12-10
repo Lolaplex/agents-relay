@@ -611,19 +611,48 @@ def _record_turn_output(
             log.warning("discord agent reaction trace failed for session %s", session)
 
 
+def _room_session_id(ws, conversation: str, actor: ChatActor, pref_key: str) -> str:
+    """The room's durable ``ses_*`` id for ``conversation`` — the same
+    record a resolved turn lands on. Lookup via SessionStore; mint through
+    ``IdentityStore.resolve`` (which binds user + conversation) when no
+    room session exists yet — the first chatter creates the room."""
+    from agents_traces.identity import IdentityStore, SessionStore
+
+    stored = [r for r in SessionStore(ws).list()
+              if getattr(r, "conversation", "") == conversation]
+    if stored:
+        return max(stored,
+                   key=lambda r: (r.last_active or r.created_at, r.id)).id
+    resolved = IdentityStore(workspace=ws).resolve(
+        channel="discord",
+        user=actor.subject,
+        user_id=actor.user_id,
+        conversation=conversation,
+        persona=_chat_persona(pref_key),
+    )
+    return str(resolved.session.id)
+
+
 def _record_ambient_message(
     message: dict,
     actor: ChatActor,
     conversation: str,
     pref_key: str,
 ) -> None:
-    """Record unaddressed room chatter so the room projection keeps context.
+    """Record unaddressed room chatter into the room's shared session.
 
-    Rows land under a stable room session (no turn spawned); natural_key
-    dedupes by platform message id if the same event is seen twice.
+    Ambient rows land in the same ``ses_*`` the turns resolve onto — a
+    turn answers with full room context, and another member can answer on
+    generated output. ``delivery_kind='ambient'`` keeps them
+    distinguishable; natural_key dedupes by platform message id.
     """
     ws = _workspace_for_pref(pref_key)
     if ws is None or not conversation:
+        return
+    try:
+        session_id = _room_session_id(ws, conversation, actor, pref_key)
+    except Exception:
+        log.warning("discord ambient room session resolve failed for %s", pref_key)
         return
     try:
         from agents_traces.chat_events import record_chat_message
@@ -631,7 +660,7 @@ def _record_ambient_message(
         from .chat_feedback import trace_store_for_workspace
 
         record_chat_message(
-            "room:" + conversation,
+            session_id,
             "user",
             str(message.get("content") or ""),
             store=trace_store_for_workspace(ws),
@@ -1224,11 +1253,12 @@ def dispatch_message(
     if ambient:
         # Ambient chatter is always recorded for room context. require_mention
         # keeps the bot silent unless addressed; otherwise spawn one quiet
-        # turn at a time per conversation.
-        _record_ambient_message(message, actor, conversation, pref_key)
-        if config.discord_require_mention:
-            return
-        if any(not j.done.is_set() for j in reg.list_chat(pref_key)):
+        # turn at a time per conversation. The turn records the inbound msg
+        # itself — ambient recording is only for the no-turn paths, else the
+        # same message lands twice in the shared room session.
+        if config.discord_require_mention or any(
+                not j.done.is_set() for j in reg.list_chat(pref_key)):
+            _record_ambient_message(message, actor, conversation, pref_key)
             return
         preview = content or "(attachment)"
         work_message = dict(message)
