@@ -659,15 +659,46 @@ def union_events(ws, session_id: str, local_events: list[dict]) -> list[dict]:
                 content.encode("utf-8")).hexdigest(), ts))
             have_hash.add((hashlib.sha256(
                 _norm(content).encode("utf-8")).hexdigest(), ts))
+    # (ts, role) -> local event, so a synced row that dedupes out can still
+    # graft its msg:user_name onto a nameless local actor — events recorded
+    # before actor-name stamping otherwise render raw ids forever.
+    kept_by_key: dict[tuple[str, str], dict] = {}
+    for e in kept:
+        if e.get("type") != "message":
+            continue
+        md = e.get("metadata") or {}
+        ts = str(e.get("ts") or "")
+        role = str(md.get("role") or e.get("role") or "")
+        kept_by_key[(ts, role)] = e
+
+    def _graft_name(e: dict | None, m: dict) -> None:
+        if e is None or not m.get("user_name"):
+            return
+        md = e.get("metadata")
+        if not isinstance(md, dict):
+            return
+        actor = md.get("actor")
+        if not isinstance(actor, dict):
+            actor = {"kind": "user"}
+            if m.get("user"):
+                actor["subject"] = m["user"]
+            md["actor"] = actor
+        if not actor.get("username"):
+            actor["username"] = m["user_name"]
+        if not actor.get("display_name"):
+            actor["display_name"] = m["user_name"]
+
     out = list(kept)
     for m in remote:
         if (m["ts"], m["role"]) in have_keys:
+            _graft_name(kept_by_key.get((m["ts"], m["role"])), m)
             continue
         raw = hashlib.sha256(m["text"].encode("utf-8")).hexdigest()
         normed = hashlib.sha256(
             _norm(m["text"]).encode("utf-8")).hexdigest()
         if (raw, m["ts"]) in have_hash \
                 or (normed, m["ts"]) in have_hash:
+            _graft_name(kept_by_key.get((m["ts"], m["role"])), m)
             continue
         md: dict[str, Any] = {"role": m["role"], "content": m["text"],
                               "sha256": raw, "source": "store"}

@@ -395,6 +395,46 @@ def test_union_events_carries_user_name_as_actor(ws, store_db):
     assert md["actor"]["subject"] == "discord:238"
 
 
+def test_union_events_grafts_user_name_onto_nameless_local_actor(ws, store_db):
+    # Events recorded before actor-name stamping carry actor without
+    # display fields. When the synced msg:* row dedupes out, its
+    # msg:user_name must still land on the local event's actor.
+    _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user", "hi",
+         seq=1, user="discord:238", user_name="Ada")
+    local = [{
+        "ts": "2026-11-20T09:00:00Z", "session": "s1", "type": "message",
+        "metadata": {
+            "role": "user", "content": "hi",
+            "actor": {"kind": "user", "provider": "discord",
+                      "subject": "238"},
+        },
+    }]
+    out = union_events(ws, "s1", local)
+    assert len(out) == 1
+    actor = out[0]["metadata"]["actor"]
+    assert actor["username"] == "Ada"
+    assert actor["display_name"] == "Ada"
+    assert actor["subject"] == "238"
+
+
+def test_union_events_graft_keeps_stamped_name(ws, store_db):
+    # A local actor that already carries a name is not overwritten.
+    _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user", "hi",
+         seq=1, user="discord:238", user_name="Ada")
+    local = [{
+        "ts": "2026-11-20T09:00:00Z", "session": "s1", "type": "message",
+        "metadata": {
+            "role": "user", "content": "hi",
+            "actor": {"kind": "user", "username": "Real", "subject": "238"},
+        },
+    }]
+    out = union_events(ws, "s1", local)
+    assert len(out) == 1
+    actor = out[0]["metadata"]["actor"]
+    assert actor["username"] == "Real"
+    assert actor["display_name"] == "Ada"
+
+
 def test_union_events_preserves_repeated_messages(ws, store_db):
     # two identical remote turns ("ok") at different ts both survive —
     # dedupe is (ts, role) + content hash, never content alone
