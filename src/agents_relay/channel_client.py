@@ -104,10 +104,25 @@ def _local_host_identity() -> tuple[str, str]:
         return "", ""
 
 
+# Store-initialization bookkeeping, never user content: agents-store's
+# schema seed (seed.sql core vocabulary) and klanker's ensure_domains()
+# sync attrs write rows into these tables the moment a store.db is
+# opened — before a single user-caused write. Every OTHER table (datom,
+# tx, entity, lineage, provenance, refusal, scrubbed, event, ...) only
+# gains rows through real local writes or replicated remote ops, so any
+# row there is genuine user data. Unknown future tables count as content
+# too — a false "not fresh" blocks adoption (safe, merge stays manual)
+# while a false "fresh" would silently abandon a content-bearing store.
+_SCHEMA_META_TABLES = frozenset({"attr", "kind"})
+
+
 def _user_store_is_fresh(user) -> bool:
     """True when a user store carries no real content yet: no memory files
-    and store.db absent, zero-byte, or without a single row in any table.
-    Fail-closed — any read problem means NOT fresh (never auto-adopt)."""
+    and store.db absent, zero-byte, or without a single row in any
+    content-bearing table. Schema-metadata rows (``attr``/``kind``) are
+    written by store initialization itself and explicitly do not count —
+    an initialized but otherwise empty store is still fresh. Fail-closed:
+    any read problem means NOT fresh (never auto-adopt)."""
     try:
         memory = user.memory
         if memory.is_dir():
@@ -131,6 +146,8 @@ def _user_store_is_fresh(user) -> bool:
                 "SELECT name FROM sqlite_master WHERE type='table'")]
             for tbl in tables:
                 if str(tbl).startswith("sqlite_"):
+                    continue
+                if str(tbl) in _SCHEMA_META_TABLES:
                     continue
                 try:
                     row = conn.execute(

@@ -624,9 +624,13 @@ def _owner_sync_on_host_redeem(device_id: str) -> None:
     """User-plane sync wiring when a host-role device redeems a pair.
 
     Policy ``synced`` -> the new device joins ``sync_hosts``. Policy
-    ``local`` -> the moment a SECOND host device exists on this hub the
-    pairing itself proves host-to-host sync intent, so the policy upgrades
-    to ``synced`` seeded with every current host-role device. Fail-closed:
+    ``local`` -> the FIRST host-role pairing already proves host-to-host
+    sync intent: the hub itself is never a row in devices.json, so a
+    single registered host device means two machines (hub + device) with
+    one user plane to converge. The policy upgrades to ``synced`` seeded
+    with every current host-role device. ``sync_hosts`` holds channel
+    device ids only — the hub is the fan-out point, never a member (the
+    hub-side sync workers key on the remote device ids). Fail-closed:
     errors log a warning and never fail the pairing.
     """
     try:
@@ -652,9 +656,11 @@ def _owner_sync_on_host_redeem(device_id: str) -> None:
         if policy == "synced":
             if device_id and device_id not in hosts:
                 update_fn(uid, sync_hosts=hosts + [device_id])
-        elif len(host_devs) >= 2:
-            # local + a second host device: host-to-host pairing implies
-            # sync intent — upgrade and seed with all host devices.
+        elif host_devs:
+            # local + at least one host-role device: the hub is the first
+            # machine, so the first pairing is already host-to-host —
+            # upgrade and seed with all host devices (which includes the
+            # just-minted one: minting precedes this hook).
             update_fn(uid, sync_policy="synced",
                       sync_hosts=sorted(set(host_devs)))
     except Exception as exc:  # noqa: BLE001 - sync wiring never blocks pairing

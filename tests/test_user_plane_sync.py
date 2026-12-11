@@ -253,6 +253,101 @@ class TestPublishGate(_Base):
         self.assertEqual(replay[0]["payload"]["cursor"], 3)
 
 
+class TestReplayRoleRecheck(_Base):
+    """Replay re-checks the CURRENT registry role: frames buffered while
+    a device was a host must never replay after a downgrade — ring
+    membership is permanent, roles are not."""
+
+    def _buffered_ring(self, dev):
+        """(did, control seqs) with op+user:op+user:ack+op in the ring."""
+        hub = channel.hub()
+        did = dev["device_id"]
+        hub.connect(did)
+        hub.publish(did, "op", {"n": 0})                    # seq 1
+        hub.publish(did, "user:op", {"user": "u1", "ops": [{"n": 1}]})  # 2
+        hub.publish(did, "user:ack", {"user": "u1", "cursor": 3})       # 3
+        hub.publish(did, "op", {"n": 4})                    # seq 4
+        return hub, did
+
+    def test_downgrade_to_client_strips_user_frames_from_replay(self):
+        dev = self._mint("host")
+        hub, did = self._buffered_ring(dev)
+        # positive control: as a host, replay delivers everything
+        _link, replay, resync = hub.connect(did, since=1)
+        self.assertFalse(resync)
+        self.assertEqual(
+            [m["kind"] for m in replay], ["user:op", "user:ack", "op"])
+        # downgrade host -> client: reconnect replay must be user-clean
+        devices.update_device(did, role="client")
+        _link, replay2, resync2 = hub.connect(did, since=1)
+        self.assertFalse(resync2)
+        self.assertEqual([m["kind"] for m in replay2], ["op"])
+        self.assertEqual(replay2[0]["payload"], {"n": 4})
+        # the ring itself is untouched — only the delivery is filtered
+        ring_kinds = [m["kind"] for _s, m in hub.link(did).chan.replay]
+        self.assertEqual(
+            ring_kinds, ["op", "user:op", "user:ack", "op"])
+
+    def test_downgrade_to_ws_member_strips_user_frames_from_replay(self):
+        dev = self._mint("host")
+        hub, did = self._buffered_ring(dev)
+        devices.update_device(did, role="ws_member", allowlist=["default"])
+        _link, replay, resync = hub.connect(did, since=1)
+        self.assertFalse(resync)
+        self.assertEqual([m["kind"] for m in replay], ["op"])
+        self.assertNotIn("user:op", [m["kind"] for m in replay])
+        self.assertNotIn("user:ack", [m["kind"] for m in replay])
+
+    def test_replay_since_public_api_filters_after_downgrade(self):
+        dev = self._mint("host")
+        hub, did = self._buffered_ring(dev)
+        link = hub.link(did)
+        before = hub.replay_since(link, 1)
+        self.assertEqual(
+            [m["kind"] for m in before], ["user:op", "user:ack", "op"])
+        devices.update_device(did, role="client")
+        after = hub.replay_since(link, 1)
+        self.assertEqual([m["kind"] for m in after], ["op"])
+
+    def test_reupgrade_to_host_restores_replay(self):
+        """The ring is preserved, not purged: a device regaining the
+        host role catches up on everything it missed — the downgrade
+        filter is a delivery-time decision, never a rewrite."""
+        dev = self._mint("host")
+        hub, did = self._buffered_ring(dev)
+        devices.update_device(did, role="client")
+        devices.update_device(did, role="host")
+        _link, replay, resync = hub.connect(did, since=1)
+        self.assertFalse(resync)
+        self.assertEqual(
+            [m["kind"] for m in replay], ["user:op", "user:ack", "op"])
+
+    def test_approval_frames_still_replay_after_downgrade(self):
+        """Deliberate asymmetry: approval frames fan out by workspace
+        membership (ws.allows_device), not by host role — a client
+        device is their primary consumer — so the replay re-check
+        applies ONLY to user-plane kinds."""
+        dev = self._mint("host")
+        hub, did = self._buffered_ring(dev)
+        hub.publish(did, "approval-req",
+                    {"id": "ap1", "ws": "default", "request": {}})
+        devices.update_device(did, role="client")
+        _link, replay, resync = hub.connect(did, since=1)
+        self.assertFalse(resync)
+        self.assertEqual(
+            [m["kind"] for m in replay], ["op", "approval-req"])
+
+    def test_unknown_device_gets_no_user_frames_on_replay(self):
+        """Fail-closed: a device row deleted outright is not host — any
+        residual ring content must not leak user-plane frames."""
+        dev = self._mint("host")
+        hub, did = self._buffered_ring(dev)
+        devices.revoke_device(did)
+        _link, replay, resync = hub.connect(did, since=1)
+        self.assertFalse(resync)
+        self.assertEqual([m["kind"] for m in replay], ["op"])
+
+
 class TestHttpIngress(_Base):
     """POST /v1/hub/send: user-plane frames 403 for non-host devices."""
 
@@ -381,26 +476,70 @@ class TestPairingOwnerPropagation(_Base):
         self.assertNotIn("owner_user", res)
         self.assertNotIn("owner_did", res)
 
-    def test_second_host_pairing_upgrades_sync_policy(self):
+    def test_first_host_pairing_activates_user_sync(self):
+        """The FIRST host-role pairing is already host-to-host: the hub
+        itself is never a row in devices.json, so one registered host
+        device means two machines (hub + device). Sync must activate
+        here — waiting for a second pairing strands the canonical
+        hub-plus-one-laptop setup forever."""
         res_a = self._redeem_remote("node-a")
         uid = res_a["owner_user"]
         host = Host.from_env()
-        # first pairing: policy stays local, nothing synced yet
         user = host.user(uid)
-        self.assertEqual(user.sync_policy, "local")
-        self.assertEqual(user.sync_hosts, ())
-        # second host device pairing implies sync intent
+        self.assertEqual(user.sync_policy, "synced")
+        self.assertEqual(user.sync_hosts, (res_a["device_id"],))
+        # second pairing joins the existing synced set
         res_b = self._redeem_remote("node-b")
         self.assertEqual(res_b["owner_user"], uid)
         user = host.user(uid)
         self.assertEqual(user.sync_policy, "synced")
         self.assertIn(res_a["device_id"], user.sync_hosts)
         self.assertIn(res_b["device_id"], user.sync_hosts)
-        # third pairing joins the existing synced set
+        # third pairing joins too, and nothing duplicates
         res_c = self._redeem_remote("node-c")
         user = host.user(uid)
-        self.assertIn(res_c["device_id"], user.sync_hosts)
         self.assertEqual(user.sync_policy, "synced")
+        self.assertIn(res_c["device_id"], user.sync_hosts)
+        self.assertEqual(len(user.sync_hosts), 3)
+        self.assertEqual(len(set(user.sync_hosts)), 3)
+
+    def test_sync_hosts_hold_only_remote_device_ids(self):
+        """sync_hosts is the hub fan-out allowlist keyed by channel
+        device id — the hub itself is never a member (klanker's hub-side
+        sync workers key on remote device ids)."""
+        res_a = self._redeem_remote("node-a")
+        host = Host.from_env()
+        user = host.user(res_a["owner_user"])
+        hub_host_id = str(host.host_id() or "")
+        for entry in user.sync_hosts:
+            self.assertNotEqual(entry, hub_host_id)
+            self.assertIn(entry, devices.load_devices())
+            self.assertEqual(
+                devices.load_devices()[entry].get("role"), "host")
+
+    def test_ws_member_pairing_does_not_activate_sync(self):
+        """A ws guest is not a user-plane peer: ws-mode redeems must
+        leave the owner policy local with an empty sync_hosts."""
+        owner = self._redeem_remote("owner")
+        uid = owner["owner_user"]
+        host = Host.from_env()
+        # reset to local so the ws pairing is the only possible activator
+        host.update_user(uid, sync_policy="local", sync_hosts=[])
+        ha.ws_invite_auth = lambda did, w: did == owner["device_id"]
+        ha.ws_grant_hook = lambda did, w, by: None
+        st, inv = self.srv.req(
+            "POST", "/v1/ws/invite", {"ws": "default"},
+            headers={"Authorization": f"Bearer {owner['token']}",
+                     "X-Device-Id": owner["device_id"]})
+        self.assertEqual(st, 200, inv)
+        st, res = self.srv.req(
+            "POST", "/v1/pair/redeem",
+            {"token": inv["token"], "label": "guest"})
+        self.assertEqual(st, 200)
+        self.assertEqual(res["mode"], "ws")
+        user = host.user(uid)
+        self.assertEqual(user.sync_policy, "local")
+        self.assertEqual(user.sync_hosts, ())
 
 
 class TestOwnerAdoption(_Base):
@@ -470,6 +609,129 @@ class TestOwnerAdoption(_Base):
         local = host.ensure_owner_user()
         cc._adopt_hub_owner(local.id, "did:example:same")
         self.assertEqual(host.user(local.id).did, "did:example:same")
+
+
+class TestUserStoreFreshness(_Base):
+    """_user_store_is_fresh: schema-init rows (attr/kind) are not content.
+
+    agents-store's connect() seeds the core vocabulary and klanker's
+    ensure_domains() registers sync attrs the moment a store.db is
+    opened — an initialized but otherwise empty store MUST still be
+    fresh, or owner-uid adoption can never happen and devices never
+    converge."""
+
+    def _init_store(self, user, extra_attrs=()):
+        import pytest
+
+        pytest.importorskip("agents_store")
+        from agents_store.db import connect
+
+        user.dir.mkdir(parents=True, exist_ok=True)
+        conn = connect(user.store_db, check_same_thread=False)
+        # klanker's ensure_domains() shape: sync attrs beyond the seed
+        for name in extra_attrs:
+            conn.execute(
+                "INSERT OR IGNORE INTO attr (name, value_type,"
+                " cardinality, doc) VALUES (?, 'text', 'one', ?)",
+                (name, "klanker sync domain"))
+        return conn  # agents-store conns run autocommit — nothing to flush
+
+    def test_initialized_schema_store_is_still_fresh(self):
+        import agents_relay.channel_client as cc
+
+        host = Host.from_env()
+        local = host.ensure_owner_user()
+        conn = self._init_store(
+            local, extra_attrs=("mem:text", "mem:file", "notif_pref:key"))
+        conn.close()
+        # schema metadata IS present — the old any-row check failed here
+        import sqlite3
+
+        ro = sqlite3.connect(str(local.store_db))
+        try:
+            attr_rows = ro.execute("SELECT COUNT(*) FROM attr").fetchone()[0]
+            kind_rows = ro.execute("SELECT COUNT(*) FROM kind").fetchone()[0]
+        finally:
+            ro.close()
+        self.assertGreater(attr_rows, 0)
+        self.assertGreater(kind_rows, 0)
+        self.assertTrue(cc._user_store_is_fresh(local))
+        # and adoption therefore converges the owner uid
+        cc._adopt_hub_owner("u_hubowner5", "")
+        self.assertEqual(host.owner_user_id(create=False), "u_hubowner5")
+
+    def _hlc_now(self):
+        import time
+
+        return f"{int(time.time() * 1000):013d}.00000.testnode"
+
+    def test_one_real_datom_makes_store_not_fresh(self):
+        import pytest
+
+        pytest.importorskip("agents_store")
+        from agents_store.ingest import ingest
+
+        import agents_relay.channel_client as cc
+
+        host = Host.from_env()
+        local = host.ensure_owner_user()
+        conn = self._init_store(local, extra_attrs=("mem:text",))
+        res = ingest(
+            conn, "nodeA", 1, self._hlc_now(),
+            [("mem:x", "mem:text", "real user content", True)],
+            local_node_id="testnode")
+        conn.close()
+        self.assertEqual(res.applied, 1)
+        self.assertFalse(cc._user_store_is_fresh(local))
+        with self.assertLogs("agents_relay.channel_client", level="WARNING"):
+            cc._adopt_hub_owner("u_hubowner6", "")
+        self.assertEqual(host.owner_user_id(create=False), local.id)
+
+    def test_bare_tx_row_makes_store_not_fresh(self):
+        """A tx row is user-caused even with zero datoms (ingest anchors
+        every replicated op in one) — schema init never writes tx."""
+        import sqlite3
+
+        import agents_relay.channel_client as cc
+
+        host = Host.from_env()
+        local = host.ensure_owner_user()
+        conn = self._init_store(local)
+        conn.close()
+        rw = sqlite3.connect(str(local.store_db))
+        try:
+            rw.execute("INSERT INTO tx (op) VALUES ('assert')")
+            rw.commit()
+        finally:
+            rw.close()
+        self.assertFalse(cc._user_store_is_fresh(local))
+
+    def test_attr_and_kind_rows_alone_do_not_block_adoption(self):
+        """Direct pin of the regression: rows ONLY in attr/kind (exactly
+        what schema init writes) must read as fresh."""
+        import sqlite3
+
+        import agents_relay.channel_client as cc
+
+        host = Host.from_env()
+        local = host.ensure_owner_user()
+        local.dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(local.store_db))
+        try:
+            conn.execute(
+                "CREATE TABLE attr (name TEXT PRIMARY KEY,"
+                " value_type TEXT, cardinality TEXT, doc TEXT)")
+            conn.execute(
+                "CREATE TABLE kind (name TEXT PRIMARY KEY,"
+                " required TEXT, optional TEXT, derivations TEXT)")
+            conn.execute(
+                "INSERT INTO attr VALUES ('mem:text','text','one','x')")
+            conn.execute(
+                "INSERT INTO kind VALUES ('note','[]','[]','[]')")
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertTrue(cc._user_store_is_fresh(local))
 
 
 class TestClientDispatch(_Base):
