@@ -567,7 +567,7 @@ def _ws_member_turn_denied(ctx: dict, body: dict) -> str:
 
 
 _PROVIDER_GUEST_KEYS = frozenset({
-    "id", "name", "label", "kind", "models", "default", "configured",
+    "id", "name", "label", "kind", "models", "model_names", "default", "configured",
 })
 
 

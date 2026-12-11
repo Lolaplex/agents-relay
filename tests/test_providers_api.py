@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from http.client import HTTPConnection
 from pathlib import Path
@@ -53,6 +54,29 @@ class _Server:
             return res.status, json.loads(raw)
         except json.JSONDecodeError:
             return res.status, {"error": raw.decode("utf-8", "replace")}
+
+
+class _FakeModelsResponse:
+    """Minimal urlopen stand-in: context manager with bounded chunked read."""
+
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+        self._pos = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self, n: int = -1) -> bytes:
+        if self._pos >= len(self._body):
+            return b""
+        if n is None or n < 0:
+            n = len(self._body) - self._pos
+        chunk = self._body[self._pos:self._pos + n]
+        self._pos += len(chunk)
+        return chunk
 
 
 class TestProviderWriteApi(unittest.TestCase):
@@ -357,7 +381,7 @@ class TestReadinessSemantics(_DiscoveryBase):
         self.assertEqual(orow["key_env"], "OPENROUTER_API_KEY")
 
     def test_secret_write_flips_readiness(self):
-        with patch("runner.providers.fetch_openai_compat_models", return_value=["m1"]):
+        with patch("agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["m1"]):
             status, data = self.srv.request(
                 "POST",
                 "/v1/providers/secret",
@@ -370,7 +394,7 @@ class TestReadinessSemantics(_DiscoveryBase):
         self.assertTrue(orow["key_configured"])
 
     def test_lmstudio_secret_key_allowed(self):
-        with patch("runner.providers.fetch_openai_compat_models", return_value=[]):
+        with patch("agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=[]):
             for key_env in ("LMSTUDIO_API_KEY", "OLLAMA_API_KEY"):
                 status, data = self.srv.request(
                     "POST",
@@ -505,7 +529,7 @@ class TestDiscoveryCache(_DiscoveryBase):
 
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             return_value=["alpha", "beta"],
         ) as fetch:
             entry = refresh_provider_models("disc.local", force=True)
@@ -525,11 +549,11 @@ class TestDiscoveryCache(_DiscoveryBase):
 
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models", return_value=["good"]
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["good"]
         ):
             refresh_provider_models("disc.local", force=True)
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             side_effect=RuntimeError("provider models request failed with HTTP 500"),
         ):
             entry = refresh_provider_models("disc.local", force=True)
@@ -548,7 +572,7 @@ class TestDiscoveryCache(_DiscoveryBase):
             {"name": "disc.local", "models": ["manual-1"], "auto_discover": True},
         )
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             side_effect=RuntimeError("provider models request failed"),
         ):
             from agents_relay.providers_api import refresh_provider_models
@@ -564,7 +588,7 @@ class TestDiscoveryCache(_DiscoveryBase):
 
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["m"]
         ):
             refresh_provider_models("disc.local", force=True)
         self.assertTrue(self._cache_file("disc.local").is_file())
@@ -580,7 +604,7 @@ class TestDiscoveryCache(_DiscoveryBase):
 
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["m"]
         ):
             refresh_provider_models("disc.local", force=True)
         status, _ = self.srv.request("DELETE", "/v1/providers/disc.local")
@@ -588,18 +612,32 @@ class TestDiscoveryCache(_DiscoveryBase):
         self.assertFalse(self._cache_file("disc.local").is_file())
 
     def test_error_backoff_and_stale_interval(self):
-        from agents_relay.providers_api import _cache_due
+        from agents_relay.providers_api import MODELS_CACHE_VERSION, _cache_due
 
         now = 1_000_000.0
         self.assertTrue(_cache_due({}, now))
-        fresh = {"ts": now - 100, "models": ["a"]}
+        fresh = {"version": MODELS_CACHE_VERSION, "ts": now - 100, "models": ["a"]}
         self.assertFalse(_cache_due(fresh, now))
-        stale = {"ts": now - 3700, "models": ["a"]}
+        stale = {"version": MODELS_CACHE_VERSION, "ts": now - 3700, "models": ["a"]}
         self.assertTrue(_cache_due(stale, now))
-        recent_err = {"ts": now - 3700, "models": ["a"], "error": "x", "error_ts": now - 100}
+        recent_err = {"version": MODELS_CACHE_VERSION, "ts": now - 3700, "models": ["a"], "error": "x", "error_ts": now - 100}
         self.assertFalse(_cache_due(recent_err, now))
-        old_err = {"ts": now - 3700, "models": ["a"], "error": "x", "error_ts": now - 1000}
+        old_err = {"version": MODELS_CACHE_VERSION, "ts": now - 3700, "models": ["a"], "error": "x", "error_ts": now - 1000}
         self.assertTrue(_cache_due(old_err, now))
+
+    def test_outdated_schema_version_is_due(self):
+        # v1 caches predate the names map: fresh timestamps do not save them
+        # from one upgrade refresh; current-version entries honor the interval.
+        from agents_relay.providers_api import MODELS_CACHE_VERSION, _cache_due
+
+        now = 1_000_000.0
+        self.assertEqual(MODELS_CACHE_VERSION, 2)
+        v1_fresh = {"version": 1, "ts": now - 100, "models": ["a"]}
+        self.assertTrue(_cache_due(v1_fresh, now))
+        versionless = {"ts": now - 100, "models": ["a"]}
+        self.assertTrue(_cache_due(versionless, now))
+        v2_fresh = {"version": 2, "ts": now - 100, "models": ["a"], "names": {"a": "A"}}
+        self.assertFalse(_cache_due(v2_fresh, now))
 
     def test_schedule_respects_backoff(self):
         from agents_relay.providers_api import (
@@ -610,13 +648,13 @@ class TestDiscoveryCache(_DiscoveryBase):
 
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             side_effect=RuntimeError("provider models request failed"),
         ):
             refresh_provider_models("disc.local", force=True)
         # Error is fresh: a non-forced schedule must not hit the network again.
         with patch(
-            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["m"]
         ) as fetch:
             scheduled = schedule_discovery(names=["disc.local"])
             wait_for_discovery(timeout=3.0)
@@ -624,7 +662,7 @@ class TestDiscoveryCache(_DiscoveryBase):
             self.assertFalse(fetch.called)
         # Forced refresh ignores the backoff.
         with patch(
-            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["m"]
         ) as fetch:
             scheduled = schedule_discovery(names=["disc.local"], force=True)
             wait_for_discovery(timeout=3.0)
@@ -633,7 +671,7 @@ class TestDiscoveryCache(_DiscoveryBase):
 
     def test_secret_post_triggers_discovery(self):
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             return_value=["or-model-1", "or-model-2"],
         ) as fetch:
             status, data = self.srv.request(
@@ -655,7 +693,7 @@ class TestDiscoveryCache(_DiscoveryBase):
         # ?refresh=1 forces a bounded synchronous refresh: the response
         # already carries the freshly discovered models.
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             return_value=["fresh-model"],
         ) as fetch:
             rows = self._providers("?refresh=1")
@@ -669,7 +707,7 @@ class TestDiscoveryCache(_DiscoveryBase):
         # openrouter requires a key none of the tests provide: plain GET must
         # never fan out unauthenticated network for it.
         with patch(
-            "runner.providers.fetch_openai_compat_models", return_value=[]
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=[]
         ) as fetch:
             self._providers()
             from agents_relay.providers_api import wait_for_discovery
@@ -678,6 +716,152 @@ class TestDiscoveryCache(_DiscoveryBase):
             for call in fetch.call_args_list:
                 manifest = call.args[0] if call.args else call[0][0]
                 self.assertNotEqual(manifest.get("name"), "openrouter")
+
+    def test_detailed_entries_carry_names_into_cache_and_rows(self):
+        from agents_relay.providers_api import refresh_provider_models
+
+        self._write_keyless()
+        entries = [
+            {"id": "alpha", "name": "Alpha Model"},
+            {"id": "beta", "name": ""},
+        ]
+        with patch(
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
+            return_value=entries,
+        ):
+            entry = refresh_provider_models("disc.local", force=True)
+        self.assertEqual(entry["models"], ["alpha", "beta"])
+        self.assertEqual(entry["names"], {"alpha": "Alpha Model"})
+        cache = json.loads(self._cache_file("disc.local").read_text("utf-8"))
+        self.assertEqual(cache["version"], 2)
+        self.assertEqual(cache["models"], ["alpha", "beta"])
+        self.assertEqual(cache["names"], {"alpha": "Alpha Model"})
+        rows = self._providers()
+        row = self._row(rows, "disc.local")
+        self.assertEqual(row["models"], ["alpha", "beta"])
+        self.assertEqual(row["model_names"], {"alpha": "Alpha Model"})
+
+    def test_manual_models_gain_no_names(self):
+        from agents_relay.providers_api import refresh_provider_models
+
+        self._write_keyless()
+        self.srv.request(
+            "POST",
+            "/v1/providers",
+            {"name": "disc.local", "models": ["manual-1"], "auto_discover": True},
+        )
+        with patch(
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
+            return_value=[{"id": "alpha", "name": "Alpha Model"}],
+        ):
+            refresh_provider_models("disc.local", force=True)
+        rows = self._providers()
+        row = self._row(rows, "disc.local")
+        self.assertEqual(row["models"], ["alpha", "manual-1"])
+        # Names key by exact discovered id only — manual entries never invent one.
+        self.assertEqual(row["model_names"], {"alpha": "Alpha Model"})
+
+    def test_error_preserves_names_with_last_good(self):
+        from agents_relay.providers_api import refresh_provider_models
+
+        self._write_keyless()
+        with patch(
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
+            return_value=[{"id": "good", "name": "Good Model"}],
+        ):
+            refresh_provider_models("disc.local", force=True)
+        with patch(
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
+            side_effect=RuntimeError("provider models request failed with HTTP 500"),
+        ):
+            entry = refresh_provider_models("disc.local", force=True)
+        self.assertEqual(entry["models"], ["good"])
+        self.assertEqual(entry["names"], {"good": "Good Model"})
+        rows = self._providers()
+        row = self._row(rows, "disc.local")
+        self.assertEqual(row["model_names"], {"good": "Good Model"})
+        self.assertIn("HTTP 500", row["models_error"])
+
+    def test_v1_cache_re_reads_with_names_on_refresh(self):
+        from agents_relay.providers_api import refresh_provider_models
+
+        self._write_keyless()
+        cache_path = self._cache_file("disc.local")
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(
+            json.dumps({
+                "version": 1,
+                "provider": "disc.local",
+                "base_url": "http://127.0.0.1:9/v1",
+                "ts": time.time(),
+                "models": ["alpha"],
+            }),
+            "utf-8",
+        )
+        with patch(
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
+            return_value=[{"id": "alpha", "name": "Alpha Model"}],
+        ) as fetch:
+            entry = refresh_provider_models("disc.local", force=False)
+        self.assertTrue(fetch.called, "v1 schema cache must be due despite a fresh ts")
+        self.assertEqual(entry["version"], 2)
+        self.assertEqual(entry["names"], {"alpha": "Alpha Model"})
+
+    def test_detailed_fetch_parses_openrouter_shape(self):
+        from agents_relay.providers_api import fetch_openai_compat_models_detailed
+
+        body = json.dumps({
+            "data": [
+                {"id": "anthropic/claude-haiku-4.5", "name": "Anthropic: Claude Haiku 4.5"},
+                {"id": "openai/gpt-5.2", "name": "OpenAI: GPT-5.2"},
+                {"id": "local/no-name"},
+                {"id": "anthropic/claude-haiku-4.5", "name": "duplicate dropped"},
+            ]
+        }).encode()
+        with patch("urllib.request.urlopen", return_value=_FakeModelsResponse(body)):
+            entries = fetch_openai_compat_models_detailed(
+                {"name": "openrouter", "url": "https://openrouter.ai/api/v1"}
+            )
+        self.assertEqual(
+            entries,
+            [
+                {"id": "anthropic/claude-haiku-4.5", "name": "Anthropic: Claude Haiku 4.5"},
+                {"id": "openai/gpt-5.2", "name": "OpenAI: GPT-5.2"},
+                {"id": "local/no-name", "name": ""},
+            ],
+        )
+
+    def test_detailed_fetch_sanitizes_names(self):
+        from agents_relay.providers_api import fetch_openai_compat_models_detailed
+
+        body = json.dumps({
+            "data": [
+                {"id": "x", "name": "  spaced\x00ctrl\n  "},
+                {"id": "y", "name": "n" * 200},
+                {"id": "z", "name": 42},
+            ]
+        }).encode()
+        with patch("urllib.request.urlopen", return_value=_FakeModelsResponse(body)):
+            entries = fetch_openai_compat_models_detailed(
+                {"name": "openrouter", "url": "https://openrouter.ai/api/v1"}
+            )
+        self.assertEqual(entries[0]["name"], "spacedctrl")
+        self.assertEqual(len(entries[1]["name"]), 120)
+        self.assertEqual(entries[2]["name"], "")
+
+    def test_detailed_fetch_rejects_bad_shapes(self):
+        from agents_relay.providers_api import fetch_openai_compat_models_detailed
+
+        row = {"name": "openrouter", "url": "https://openrouter.ai/api/v1"}
+        for body, needle in (
+            (b"not json", "not valid JSON"),
+            (json.dumps({"data": {}}).encode(), "missing data list"),
+            (json.dumps({"data": [{"name": "no id"}]}).encode(), "require string id"),
+        ):
+            with patch("urllib.request.urlopen", return_value=_FakeModelsResponse(body)):
+                with self.assertRaises(RuntimeError) as ctx:
+                    fetch_openai_compat_models_detailed(row)
+            self.assertIn(needle, str(ctx.exception))
 
 
 class TestProbeUpgrade(_DiscoveryBase):
@@ -696,7 +880,7 @@ class TestProbeUpgrade(_DiscoveryBase):
     def test_probe_success_reports_count(self):
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             return_value=["p1", "p2", "p3"],
         ):
             status, data = self.srv.request("GET", "/v1/providers/probe.local/probe")
@@ -708,7 +892,7 @@ class TestProbeUpgrade(_DiscoveryBase):
     def test_probe_auth_failure(self):
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             side_effect=RuntimeError("provider models request failed with HTTP 401"),
         ):
             status, data = self.srv.request("GET", "/v1/providers/probe.local/probe")
@@ -717,7 +901,7 @@ class TestProbeUpgrade(_DiscoveryBase):
     def test_probe_404_with_manual_models_is_configured(self):
         self._write_keyless(name="manual.local", models=["m-a"])
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             side_effect=RuntimeError("provider models request failed with HTTP 404"),
         ):
             status, data = self.srv.request("GET", "/v1/providers/manual.local/probe")
@@ -728,7 +912,7 @@ class TestProbeUpgrade(_DiscoveryBase):
     def test_probe_404_without_manual_models_is_error(self):
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             side_effect=RuntimeError("provider models request failed with HTTP 501"),
         ):
             status, data = self.srv.request("GET", "/v1/providers/probe.local/probe")
@@ -738,7 +922,7 @@ class TestProbeUpgrade(_DiscoveryBase):
     def test_probe_network_error(self):
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             side_effect=RuntimeError("provider models request failed"),
         ):
             status, data = self.srv.request("GET", "/v1/providers/probe.local/probe")
@@ -747,7 +931,7 @@ class TestProbeUpgrade(_DiscoveryBase):
     def test_probe_auto_discover_off_reports_manual_count(self):
         self._write_keyless(name="off.local", models=["x", "y"], auto=False)
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             side_effect=AssertionError("must not fetch when auto_discover is off"),
         ):
             status, data = self.srv.request("GET", "/v1/providers/off.local/probe")
@@ -759,7 +943,7 @@ class TestProbeUpgrade(_DiscoveryBase):
         # key_required false locals probe without a key instead of
         # reporting missing-key.
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             return_value=["lms-model"],
         ):
             status, data = self.srv.request("GET", "/v1/providers/lmstudio/probe")
@@ -809,7 +993,7 @@ class TestMemberDiscoverySuppression(unittest.TestCase):
 
     def test_member_refresh_triggers_no_fetch(self):
         with patch(
-            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["m"]
         ) as fetch:
             status, data = self._member_request("GET", "/v1/providers?refresh=1")
             self.assertEqual(status, 200, data)
@@ -820,7 +1004,7 @@ class TestMemberDiscoverySuppression(unittest.TestCase):
 
     def test_member_probe_denied(self):
         with patch(
-            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["m"]
         ) as fetch:
             status, _ = self._member_request("GET", "/v1/providers/lmstudio/probe")
             self.assertEqual(status, 403)

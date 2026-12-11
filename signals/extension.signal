@@ -1,0 +1,6 @@
+name: extension
+kind: inferred
+shape: categorical
+face: in
+membrane: false
+note: additive surface growth — new fields/capabilities extend the wire without changing existing consumer contracts; backward-compatible by construction

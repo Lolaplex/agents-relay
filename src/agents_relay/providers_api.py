@@ -14,10 +14,13 @@ same stars.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -219,6 +222,117 @@ def _effective_base_url(row: dict[str, Any]) -> str:
     ).strip().rstrip("/")
 
 
+# Discovery cache schema version. v1 caches carry only id strings; v2 adds a
+# ``names`` map with the human-readable titles OpenRouter-style endpoints
+# advertise. v1 entries are treated as due so they refresh once into v2.
+MODELS_CACHE_VERSION = 2
+
+# Mirrored from ``runner.providers`` — the harness fetch discards the ``name``
+# field, so the relay keeps its own detailed variant here rather than
+# re-fetching. Same URL/key resolution, byte caps and secret-free error shapes.
+MODELS_RESPONSE_MAX_BYTES = 4 * 1024 * 1024
+MODELS_MAX_COUNT = 1000
+MODEL_NAME_MAX_CHARS = 120
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _canonical_base_url(url: str) -> str:
+    base = str(url or "").rstrip("/")
+    suffix = "/chat/completions"
+    if base.endswith(suffix):
+        base = base[: -len(suffix)]
+    return base
+
+
+def _manifest_headers(row: dict[str, Any]) -> dict[str, str]:
+    """Optional static HTTP headers from a provider manifest (e.g. anthropic-version)."""
+    raw = row.get("headers")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            continue
+        name = k.strip()
+        val = v.strip()
+        if not name or not val or "\r" in name or "\n" in name or "\r" in val or "\n" in val:
+            continue
+        if name.lower() in ("authorization", "content-type", "host", "content-length"):
+            continue
+        out[name] = val
+    return out
+
+
+def _clean_model_name(value: Any) -> str:
+    """Bounded printable display name — network input, never trusted blindly."""
+    if not isinstance(value, str):
+        return ""
+    return _CONTROL_CHARS.sub("", value).strip()[:MODEL_NAME_MAX_CHARS]
+
+
+def fetch_openai_compat_models_detailed(
+    row: dict[str, Any], timeout: float = 8
+) -> list[dict[str, str]]:
+    """Fetch ``[{"id", "name"}]`` entries from an OpenAI-compatible ``GET /models``.
+
+    Mirror of ``runner.providers.fetch_openai_compat_models`` that keeps the
+    human-readable ``name`` OpenRouter advertises beside the id instead of
+    discarding it. ``name`` is empty when the endpoint does not send one.
+    Errors deliberately carry status/shape detail only — never response
+    bodies or credentials."""
+    base_url = _effective_base_url(row)
+    if not base_url:
+        raise RuntimeError("provider base URL required (url env or manifest url)")
+    url = f"{_canonical_base_url(base_url)}/models"
+    from agents_workspace import resolve_secret
+
+    key = resolve_secret(row.get("key_env") or "LLM_API_KEY") or str(
+        row.get("api_key") or ""
+    )
+    headers = _manifest_headers(row)
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    http_req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(http_req, timeout=timeout) as resp:
+            chunks = bytearray()
+            while len(chunks) <= MODELS_RESPONSE_MAX_BYTES:
+                chunk = resp.read(min(65536, MODELS_RESPONSE_MAX_BYTES + 1 - len(chunks)))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+            body = bytes(chunks)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"provider models request failed with HTTP {e.code}") from e
+    except (TimeoutError, urllib.error.URLError) as e:
+        raise RuntimeError("provider models request failed") from e
+    if len(body) > MODELS_RESPONSE_MAX_BYTES:
+        raise RuntimeError("provider models response exceeds 4 MiB cap")
+    try:
+        data = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise RuntimeError("provider models response is not valid JSON") from e
+    rows = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        raise RuntimeError("provider models response is not OpenAI shape: missing data list")
+    models: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for entry in rows:
+        model_id = entry.get("id") if isinstance(entry, dict) else None
+        if not isinstance(model_id, str):
+            raise RuntimeError(
+                "provider models response is not OpenAI shape: data entries require string id"
+            )
+        if model_id in seen:
+            continue
+        seen.add(model_id)
+        name = entry.get("name") if isinstance(entry, dict) else None
+        models.append({"id": model_id, "name": _clean_model_name(name)})
+        if len(models) >= MODELS_MAX_COUNT:
+            break
+    return models
+
+
 def read_models_cache(name: str, base_url: str) -> dict[str, Any]:
     """Cache entry for ``name`` — ignored entirely when the base URL changed."""
     path = provider_models_cache_path(name)
@@ -251,8 +365,16 @@ def merge_models(
 
 
 def _cache_due(cache: dict[str, Any], now: float) -> bool:
-    """True when the cache is missing/stale — 1h after success, 15min backoff after error."""
+    """True when the cache is missing/stale — 1h after success, 15min backoff
+    after error. Entries older than the current schema version (v1 lacks the
+    ``names`` map) are due once so they re-read with names where available."""
     if not cache:
+        return True
+    try:
+        version = int(cache.get("version") or 0)
+    except (TypeError, ValueError):
+        version = 0
+    if version < MODELS_CACHE_VERSION:
         return True
     ts = float(cache.get("ts") or 0)
     err_ts = float(cache.get("error_ts") or 0)
@@ -267,10 +389,29 @@ def _safe_models_error(exc: BaseException) -> str:
     return str(exc).strip()[:200] or "model discovery failed"
 
 
+def _normalize_discovered(models: list[Any] | None) -> tuple[list[str], dict[str, str]]:
+    """``(ids, names)`` from detailed ``{"id", "name"}`` entries; plain strings
+    normalize nameless so tests/hand-written fixtures can mock bare id lists."""
+    ids: list[str] = []
+    names: dict[str, str] = {}
+    for item in models or []:
+        if isinstance(item, dict):
+            mid = str(item.get("id") or "").strip()
+            nm = str(item.get("name") or "").strip()
+        else:
+            mid, nm = str(item).strip(), ""
+        if not mid:
+            continue
+        ids.append(mid)
+        if nm:
+            names[mid] = nm
+    return ids, names
+
+
 def _write_models_cache(
     name: str,
     base_url: str,
-    models: list[str] | None = None,
+    models: list[Any] | None = None,
     error: str = "",
 ) -> None:
     path = provider_models_cache_path(name)
@@ -283,7 +424,7 @@ def _write_models_cache(
     if error:
         # Preserve the last good list beside the error metadata.
         entry = {
-            "version": 1,
+            "version": MODELS_CACHE_VERSION,
             "provider": name,
             "base_url": base_url,
             "ts": float(existing.get("ts") or 0),
@@ -291,14 +432,22 @@ def _write_models_cache(
             "error": error[:200],
             "error_ts": now,
         }
+        existing_names = existing.get("names")
+        if isinstance(existing_names, dict) and existing_names:
+            entry["names"] = {
+                str(k): str(v) for k, v in existing_names.items() if str(v).strip()
+            }
     else:
+        ids, names = _normalize_discovered(models)
         entry = {
-            "version": 1,
+            "version": MODELS_CACHE_VERSION,
             "provider": name,
             "base_url": base_url,
             "ts": now,
-            "models": [str(m) for m in models or []],
+            "models": ids,
         }
+        if names:
+            entry["names"] = names
     write_json_atomic(path, entry)
 
 
@@ -346,9 +495,7 @@ def refresh_provider_models(name: str, force: bool = False) -> dict[str, Any]:
     if not force and not _cache_due(cache, time.time()):
         return cache
     try:
-        from runner.providers import fetch_openai_compat_models
-
-        models = fetch_openai_compat_models(row, timeout=8)
+        models = fetch_openai_compat_models_detailed(row, timeout=8)
     except Exception as exc:  # noqa: BLE001 - error detail is cache metadata
         _write_models_cache(name, base_url, error=_safe_models_error(exc))
     else:
@@ -487,6 +634,20 @@ def provider_rows(
                 row["models"] = merge_models(
                     cache.get("models") or [], manual, raw.get("model")
                 )
+                # Human-readable discovery titles keyed by exact model id —
+                # additive wire field, older clients ignore it. Keys outside
+                # the merged list (evicted upstream models) stay in the cache
+                # but never on the wire.
+                cache_names = cache.get("names")
+                if isinstance(cache_names, dict) and cache_names:
+                    merged_ids = set(row["models"])
+                    row_names = {
+                        str(k): str(v)
+                        for k, v in cache_names.items()
+                        if str(k) in merged_ids and str(v).strip()
+                    }
+                    if row_names:
+                        row["model_names"] = row_names
                 if cache.get("ts"):
                     row["models_ts"] = cache["ts"]
                 if cache.get("error"):
