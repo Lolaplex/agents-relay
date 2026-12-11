@@ -1,0 +1,6 @@
+name: contract
+kind: inferred
+shape: categorical
+face: in
+membrane: false
+note: wire-contract semantics — status codes, frame shapes and timeouts are part of the API contract; collapsing distinct failure classes breaks caller handling

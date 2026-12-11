@@ -587,7 +587,11 @@ def _proxy_via_channel(
         except ValueError:
             req["x_klanker_hop"] = 1
 
-    frames = hub().rpc_call(device_id, "http", {"req": req}, timeout_sec=600.0)
+    # Same streaming/non-streaming split as the direct proxy: a hanging
+    # non-stream RPC must not pin the caller for ten minutes, while SSE
+    # turn streams legitimately run that long.
+    rpc_timeout = 600.0 if any(rest.startswith(p) for p in _STREAM_PATHS) else 30.0
+    frames = hub().rpc_call(device_id, "http", {"req": req}, timeout_sec=rpc_timeout)
     first = next(frames, None)
     if first is None:
         handler._write_json({"ok": False, "error": "device returned empty rpc"}, 502)  # type: ignore[attr-defined]
@@ -595,6 +599,8 @@ def _proxy_via_channel(
     if "error" in first:
         if first["error"] in ("device offline", "device disconnected"):
             code = 503
+        elif first["error"] == "rpc timeout":
+            code = 504
         else:
             # Carry a real upstream status (403 deny etc.) — never
             # flatten authz failures into a transport 502.
