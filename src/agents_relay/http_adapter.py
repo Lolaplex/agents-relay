@@ -415,6 +415,66 @@ def _device_admin_denied(ctx: dict) -> bool:
     return ctx.get("kind") == "device" and ctx.get("role") != "ws_member"
 
 
+def _env_model_pick(config: RelayConfig) -> dict[str, Any]:
+    """Relay execution fallback mirrored for /v1/model reads.
+
+    ``TurnParams`` resolution ultimately falls back to ``config.loop_provider``
+    (with the configured-provider preference applied). The model slot reflects
+    only explicit model env — a blank model means the provider manifest decides
+    inside the harness, exactly as turn argv does.
+    """
+    provider = str(config.loop_provider or "").strip()
+    if not provider:
+        return {"provider": "", "model": "", "options": {}, "scope": "env"}
+    try:
+        from .turn import _prefer_configured_default
+
+        provider = _prefer_configured_default(provider)
+    except Exception:  # noqa: BLE001 - the unrewritten config provider is safer than a failed read
+        pass
+    model = ""
+    try:
+        from runner.providers import find_provider
+
+        manifest = find_provider(provider) or {}
+        model = os.environ.get(str(manifest.get("model_env") or "LLM_MODEL"), "").strip()
+    except Exception:  # noqa: BLE001 - model env is additive detail only
+        model = ""
+    return {"provider": provider, "model": model, "options": {}, "scope": "env"}
+
+
+def _resolved_model_pick(
+    config: RelayConfig,
+    ws: Any,
+    session: str,
+    user: str,
+) -> dict[str, Any]:
+    """Resolve /v1/model in the wire contract order.
+
+    session+user → legacy session → user recency → workspace → relay env.
+    """
+    from .providers_api import session_pick, user_pick
+
+    pick = session_pick(session, user) if session else user_pick(user)
+    if pick.get("provider"):
+        return dict(pick)
+    if ws is not None:
+        try:
+            from runner.model import selected
+
+            ws_pick = dict(selected(ws))
+            if str(ws_pick.get("provider") or "").strip():
+                return {
+                    "provider": str(ws_pick.get("provider") or ""),
+                    "model": str(ws_pick.get("model") or ""),
+                    "options": {},
+                    "scope": "workspace",
+                }
+        except Exception:  # noqa: BLE001 - corrupt ws config falls through to env
+            pass
+    return _env_model_pick(config)
+
+
 def _archive_error_status(exc: ValueError) -> int:
     msg = str(exc).lower()
     if "already exists" in msg:
@@ -3103,38 +3163,71 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(400, str(exc))
                 return
             from runner.model import ModelError, clear, use
+            from .providers_api import (
+                ProviderError,
+                clear_session_pick,
+                clear_user_pick,
+                resolve_pick_user,
+                set_session_pick,
+                set_user_pick,
+            )
 
             session = str(body.get("session") or query_params.get("session") or "").strip()
             try:
+                user = resolve_pick_user(str(body.get("user") or query_params.get("user") or ""))
                 if body.get("clear"):
                     if session:
-                        # Clear only the session override; the ws pick stays
-                        # the last-used seed for new chats.
-                        from .providers_api import clear_session_pick
-
-                        out = clear_session_pick(session)
+                        # Clear only this user's session override; user recency
+                        # and the ws pick remain fallbacks.
+                        clear_session_pick(session, user)
                     else:
-                        out = clear(workspace=ws)
+                        # A bare clear is the historical workspace clear. It
+                        # must clear this user's recency row too, otherwise the
+                        # user ledger would immediately outrank the cleared ws.
+                        clear(workspace=ws)
+                        clear_user_pick(user)
                 else:
                     provider = str(body.get("provider") or "").strip()
                     if not provider:
                         self.send_error(400, "provider is required")
                         return
                     model = str(body.get("model") or "").strip()
-                    out = use(provider, model, workspace=ws)
-                    if session:
-                        # Per-session override; the ws pick above stays the
-                        # last-used seed for new chats.
-                        from .providers_api import set_session_pick
+                    pick_kwargs: dict[str, Any] = {}
+                    if "options" in body:
+                        from .providers_api import clean_execution_options
 
-                        set_session_pick(session, provider, model)
+                        pick_kwargs["options"] = clean_execution_options(body.get("options"))
+                    # Legacy userless callers still update the historical
+                    # workspace last-used row. A user-scoped write must not
+                    # publish one person's execution pick into shared workspace
+                    # config; its exact/recency rows are the durable state.
+                    user_supplied = bool(str(body.get("user") or query_params.get("user") or "").strip())
+                    if user_supplied:
+                        from runner.providers import find_provider
+
+                        if find_provider(provider) is None:
+                            raise ModelError(f"no provider named '{provider}'", code=2)
+                    else:
+                        use(provider, model, workspace=ws)
+                    if session:
+                        set_session_pick(session, provider, model, user=user, **pick_kwargs)
+                    else:
+                        set_user_pick(user, provider, model, **pick_kwargs)
+            except ProviderError as exc:
+                self.send_error(exc.status, exc.message)
+                return
             except ModelError as exc:
                 self.send_error(400, str(exc))
                 return
             except Exception as exc:
                 self.send_error(500, f"model switch failed: {exc}")
                 return
-            self._write_json({"ok": True, **out}, 200)
+            try:
+                out = _resolved_model_pick(self._cfg(), ws, session, user)
+            except Exception as exc:
+                self.send_error(500, f"model switch failed: {exc}")
+                return
+            self._write_json({"ok": True, **out, "user": user}, 200)
             return
 
         if path.startswith("/v1/providers/agents/"):
@@ -5081,20 +5174,15 @@ class TurnHandler(BaseHTTPRequestHandler):
             try:
                 ws_ref = str(query_params.get("workspace") or "").strip()
                 ws = resolve_workspace_id(ws_ref) if ws_ref else None
-                from runner.model import selected
-                pick = dict(selected(ws))
-                scope = "workspace"
                 session = str(query_params.get("session") or "").strip()
-                if session:
-                    # Session pick wins over the workspace pick; the workspace
-                    # row stays the fallback for new chats.
-                    from .providers_api import session_pick
+                from .providers_api import ProviderError, provider_rows, resolve_pick_user
 
-                    sp = session_pick(session)
-                    if sp["provider"]:
-                        pick = sp
-                        scope = "session"
-                from .providers_api import provider_rows
+                try:
+                    user = resolve_pick_user(str(query_params.get("user") or ""))
+                except ProviderError as exc:
+                    self.send_error(exc.status, exc.message)
+                    return
+                pick = _resolved_model_pick(self._cfg(), ws, session, user)
                 rows = provider_rows(
                     self._cfg(),
                     refresh=str(query_params.get("refresh") or "") == "1")
@@ -5105,7 +5193,11 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(500, f"model unavailable: {exc}")
                 return
             self._write_json({"ok": True, "provider": pick.get("provider") or "",
-                              "model": pick.get("model") or "", "scope": scope,
+                              "model": pick.get("model") or "",
+                              "options": dict(pick.get("options") or {}),
+                              "scope": str(pick.get("scope") or "env"),
+                              "user": user,
+                              "ts": pick.get("ts") or 0,
                               "providers": rows}, 200)
             return
         if path == "/v1/remotes":

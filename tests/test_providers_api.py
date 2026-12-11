@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -259,11 +260,18 @@ class TestSessionPicksAndFavorites(unittest.TestCase):
         status, data = self.srv.request("GET", "/v1/model?workspace=qa&session=ses_b")
         self.assertEqual(data["provider"], "echo")
         self.assertEqual(data["model"], "m1")
-        # Pick file lives in the host clients dir.
+        # Pick file lives in the host clients dir as schema v2: the write
+        # above was keyed to the implicit owner user and mirrored into the
+        # cross-session recency ledger.
         picks = json.loads(
             (Path(self.tmp.name) / "clients" / "sessions.json").read_text("utf-8")
         )
-        self.assertEqual(picks["ses_a"]["provider"], "echo")
+        self.assertEqual(picks["version"], 2)
+        owner = data.get("user") or self.host.owner_user_id(create=False)
+        self.assertEqual(
+            picks["sessions"]["ses_a"]["users"][owner]["provider"], "echo"
+        )
+        self.assertEqual(picks["users"][owner]["provider"], "echo")
         # Clear with a session drops only the session override — the ws
         # last-used pick is untouched and shines through again.
         status, data = self.srv.request(
@@ -286,6 +294,413 @@ class TestSessionPicksAndFavorites(unittest.TestCase):
         )
         provider, model = _resolve_provider_and_model(params, _cfg())
         self.assertEqual((provider, model), ("echo", "picked-model"))
+
+    def test_user_scoped_session_pick_requires_user_id_and_reaches_turn(self):
+        from agents_relay.providers_api import session_pick, set_session_pick
+        from agents_relay.turn import TurnParams, _resolve_provider_and_model, build_loop_argv
+
+        uid = "u_aaaaaaaaaaaa"
+        set_session_pick(
+            "ses_user_turn",
+            "echo",
+            "picked-model",
+            user=uid,
+            options={"reasoning": "high"},
+        )
+        userless = session_pick("ses_user_turn")
+        self.assertEqual(userless["provider"], "")
+        self.assertEqual(userless["options"], {})
+        params = TurnParams(
+            channel="web", user="u", message="hi", session="ses_user_turn",
+            user_id=uid, provider="", model="", persona="", project="", workspace="qa",
+        )
+        provider, model = _resolve_provider_and_model(params, _cfg())
+        self.assertEqual((provider, model), ("echo", "picked-model"))
+        argv = build_loop_argv(params, _cfg(loop_cmd=(sys.executable, "-m", "runner.loop")))
+        self.assertIn("--reasoning", argv)
+        self.assertEqual(argv[argv.index("--reasoning") + 1], "high")
+
+        explicit = TurnParams(
+            channel="web", user="u", message="hi", session="ses_user_turn",
+            user_id=uid, provider="", model="", reasoning="low", workspace="qa",
+        )
+        argv = build_loop_argv(explicit, _cfg(loop_cmd=(sys.executable, "-m", "runner.loop")))
+        self.assertEqual(argv[argv.index("--reasoning") + 1], "low")
+
+        different_model = TurnParams(
+            channel="web", user="u", message="hi", session="ses_user_turn",
+            user_id=uid, provider="echo", model="manual-other", workspace="qa",
+        )
+        argv = build_loop_argv(different_model, _cfg(loop_cmd=(sys.executable, "-m", "runner.loop")))
+        self.assertNotIn("--reasoning", argv)
+
+        set_session_pick(
+            "ses_blank_model_pick", "echo", "", user=uid,
+            options={"reasoning": "high"},
+        )
+        manual_blank_pick = TurnParams(
+            channel="web", user="u", message="hi", session="ses_blank_model_pick",
+            user_id=uid, provider="echo", model="manual-other", workspace="qa",
+        )
+        argv = build_loop_argv(manual_blank_pick, _cfg(loop_cmd=(sys.executable, "-m", "runner.loop")))
+        self.assertNotIn("--reasoning", argv)
+        default_blank_pick = TurnParams(
+            channel="web", user="u", message="hi", session="ses_blank_model_pick",
+            user_id=uid, provider="", model="", workspace="qa",
+        )
+        argv = build_loop_argv(default_blank_pick, _cfg(loop_cmd=(sys.executable, "-m", "runner.loop")))
+        self.assertEqual(argv[argv.index("--reasoning") + 1], "high")
+
+        # Legacy/development trace ids are not user-plane ids. They must not
+        # borrow another user's row merely because it is currently alone.
+        legacy_id = TurnParams(
+            channel="web", user="u", message="hi", session="ses_user_turn",
+            user_id="web-user", provider="", model="", workspace="qa",
+        )
+        provider, model = _resolve_provider_and_model(legacy_id, _cfg())
+        self.assertEqual((provider, model), ("echo", ""))
+
+        set_session_pick("ses_user_turn", "echo", "other-model", user="u_bbbbbbbbbbbb")
+        self.assertEqual(session_pick("ses_user_turn")["provider"], "")
+
+        # The harness's existing canonical `--user-id` wire field selects the
+        # exact per-user pick; the userless form remains empty either way.
+        exact = TurnParams(
+            channel="web", user="u", message="hi", session="ses_user_turn",
+            user_id="u_bbbbbbbbbbbb", provider="", model="", workspace="qa",
+        )
+        provider, model = _resolve_provider_and_model(exact, _cfg())
+        self.assertEqual((provider, model), ("echo", "other-model"))
+
+    def test_stored_acp_options_reach_acp_turn_argv(self):
+        from agents_relay.providers_api import set_session_pick
+        from agents_relay.turn import TurnParams, build_loop_argv
+
+        set_session_pick(
+            "ses_acp_turn",
+            "acp.devin",
+            "adaptive",
+            user="u_aaaaaaaaaaaa",
+            options={"acp_mode": "smart", "thought_level": "deep", "speed": "fast"},
+        )
+        params = TurnParams(
+            channel="web", user="u", message="hi", session="ses_acp_turn",
+            user_id="u_aaaaaaaaaaaa", provider="", model="", workspace="qa",
+        )
+        with patch.dict(os.environ, {"AGENTS_ACP_CMD_DEVIN": "devin acp"}):
+            argv = build_loop_argv(params, _cfg(loop_cmd=(sys.executable, "-m", "runner.loop")))
+        for flag, value in (
+            ("--acp-mode", "smart"),
+            ("--thought-level", "deep"),
+            ("--speed", "fast"),
+        ):
+            self.assertIn(flag, argv)
+            self.assertEqual(argv[argv.index(flag) + 1], value)
+
+    def test_per_user_session_picks_options_and_recency(self):
+        uid_a = "u_aaaaaaaaaaaa"
+        uid_b = "u_bbbbbbbbbbbb"
+        self.host.user(uid_a).init(display_name="A")
+        self.host.user(uid_b).init(display_name="B")
+
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {
+                "provider": "echo", "model": "model-a", "workspace": "qa",
+                "session": "ses_shared", "user": uid_a,
+                "options": {"reasoning": "high", "thought_level": "deep"},
+            },
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["user"], uid_a)
+        self.assertEqual(data["scope"], "session_user")
+        self.assertEqual(data["options"], {"reasoning": "high", "thought_level": "deep"})
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {
+                "provider": "echo", "model": "model-b", "workspace": "qa",
+                "session": "ses_shared", "user": uid_b,
+                "options": {"reasoning": "low"},
+            },
+        )
+        self.assertEqual(status, 200, data)
+        from runner.model import selected
+
+        self.assertEqual(selected(workspace=self.ws), {"provider": "", "model": ""})
+
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_shared&user={uid_a}"
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual((data["provider"], data["model"]), ("echo", "model-a"))
+        self.assertEqual(data["scope"], "session_user")
+        self.assertEqual(data["options"]["reasoning"], "high")
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_shared&user={uid_b}"
+        )
+        self.assertEqual((data["provider"], data["model"]), ("echo", "model-b"))
+        self.assertEqual(data["options"], {"reasoning": "low"})
+
+        # The next pick by A becomes the cross-session most-recent row for A
+        # only; B's ledger is untouched.
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {
+                "provider": "echo", "model": "model-a2", "workspace": "qa",
+                "session": "ses_other", "user": uid_a,
+                "options": {"acp_mode": "smart", "speed": "fast"},
+            },
+        )
+        self.assertEqual(status, 200, data)
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_new&user={uid_a}"
+        )
+        self.assertEqual(data["scope"], "user")
+        self.assertEqual(data["model"], "model-a2")
+        self.assertEqual(data["options"], {"acp_mode": "smart", "speed": "fast"})
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_new&user={uid_b}"
+        )
+        self.assertEqual(data["scope"], "user")
+        self.assertEqual(data["model"], "model-b")
+
+        picks = json.loads(
+            (Path(self.tmp.name) / "clients" / "sessions.json").read_text("utf-8")
+        )
+        self.assertEqual(picks["version"], 2)
+        self.assertEqual(
+            picks["sessions"]["ses_shared"]["users"][uid_a]["options"]["reasoning"],
+            "high",
+        )
+        self.assertEqual(picks["users"][uid_a]["model"], "model-a2")
+        self.assertEqual(picks["users"][uid_b]["model"], "model-b")
+
+    def test_pick_user_validation_and_replication_tolerant_ids(self):
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {"provider": "echo", "model": "m", "workspace": "qa", "user": "bob"},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("unknown user", str(data.get("error") or data))
+        status, data = self.srv.request(
+            "GET", "/v1/model?workspace=qa&user=bob"
+        )
+        self.assertEqual(status, 400)
+
+        # User-store replication is asynchronous. A well-formed u_* id is a
+        # valid host-local partition even before that user directory exists.
+        uid = "u_cccccccccccc"
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {"provider": "echo", "model": "replica-m", "workspace": "qa", "user": uid},
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["user"], uid)
+        self.assertEqual(data["model"], "replica-m")
+
+    def test_user_recency_crosses_sessions_and_workspaces_on_one_host(self):
+        uid = "u_aaaaaaaaaaaa"
+        self.host.user(uid).init()
+        other = self.host.create("other", env=os.environ)
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {
+                "provider": "echo", "model": "qa-model", "workspace": "qa",
+                "session": "ses_qa", "user": uid,
+            },
+        )
+        self.assertEqual(status, 200, data)
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_new&user={uid}"
+        )
+        self.assertEqual(data["scope"], "user")
+        self.assertEqual(data["model"], "qa-model")
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace={other.id}&session=ses_new&user={uid}"
+        )
+        # Recency is user/host execution state, not workspace config: the
+        # latest user selection follows the user even when the other workspace
+        # has no pick of its own.
+        self.assertEqual(data["scope"], "user")
+        self.assertEqual(data["model"], "qa-model")
+
+    def test_legacy_session_pick_outranks_user_recency(self):
+        uid = "u_aaaaaaaaaaaa"
+        self.host.user(uid).init()
+        path = Path(self.tmp.name) / "clients" / "sessions.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "ses_legacy": {"provider": "echo", "model": "legacy-model", "ts": 1}
+        }), encoding="utf-8")
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {
+                "provider": "echo", "model": "user-model", "workspace": "qa",
+                "session": "ses_other", "user": uid,
+            },
+        )
+        self.assertEqual(status, 200, data)
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_legacy&user={uid}"
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["scope"], "session")
+        self.assertEqual(data["model"], "legacy-model")
+        # Once the user picks inside that session, session+user outranks both
+        # the migrated legacy row and the recency ledger.
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {
+                "provider": "echo", "model": "explicit-model", "workspace": "qa",
+                "session": "ses_legacy", "user": uid,
+            },
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["scope"], "session_user")
+        self.assertEqual(data["model"], "explicit-model")
+
+        # v1 files were keyed directly by arbitrary session ids. Even the
+        # collision-grade id "sessions" stays a legacy session row unless the
+        # numeric schema marker says v2.
+        path.write_text(json.dumps({
+            "sessions": {"provider": "echo", "model": "collision-model", "ts": 1}
+        }), encoding="utf-8")
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=sessions&user={uid}"
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["scope"], "session")
+        self.assertEqual(data["model"], "collision-model")
+
+    def test_workspace_then_env_fallback_provenance(self):
+        uid = "u_aaaaaaaaaaaa"
+        self.host.user(uid).init()
+        from runner.model import clear, use
+
+        use("echo", "ws-model", workspace=self.ws)
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_new&user={uid}"
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["scope"], "workspace")
+        self.assertEqual(data["model"], "ws-model")
+        self.assertEqual(data["options"], {})
+        clear(workspace=self.ws)
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_new&user={uid}"
+        )
+        self.assertEqual(data["scope"], "env")
+        self.assertEqual(data["provider"], "echo")
+        self.assertEqual(data["model"], "")
+
+    def test_options_validation_and_legacy_absent_semantics(self):
+        uid = "u_aaaaaaaaaaaa"
+        self.host.user(uid).init()
+        for bad in (
+            {"reasoning": "turbo"},
+            {"mode": "smart"},
+            {"acp_mode": "bad mode"},
+        ):
+            status, data = self.srv.request(
+                "POST",
+                "/v1/model",
+                {
+                    "provider": "echo", "model": "m", "workspace": "qa",
+                    "session": "ses_opts", "user": uid, "options": bad,
+                },
+            )
+            self.assertEqual(status, 400, (bad, data))
+
+        status, data = self.srv.request("POST", "/v1/model", {
+            "provider": "nope.nothing", "workspace": "qa", "user": uid,
+        })
+        self.assertEqual(status, 400, data)
+        self.assertIn("no provider", str(data))
+
+        body = {
+            "provider": "echo", "model": "m", "workspace": "qa",
+            "session": "ses_opts", "user": uid,
+            "options": {"reasoning": "high"},
+        }
+        status, data = self.srv.request("POST", "/v1/model", body)
+        self.assertEqual(status, 200, data)
+        # A legacy client that omits options and rewrites the exact same pick
+        # does not erase newer execution options.
+        body.pop("options")
+        status, data = self.srv.request("POST", "/v1/model", body)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["options"], {"reasoning": "high"})
+        # Changing the model without an options object starts clean; ACP knobs
+        # must never leak across distinct selections.
+        body["model"] = "m2"
+        status, data = self.srv.request("POST", "/v1/model", body)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["options"], {})
+
+        for bad_user in ("u_", "u_../bad", "u_bad..dots", "not-a-user"):
+            bad = dict(body)
+            bad["user"] = bad_user
+            status, data = self.srv.request("POST", "/v1/model", bad)
+            self.assertEqual(status, 400, data)
+
+        # A legacy rewrite in a different session inherits the user's recency
+        # options for that exact same selection instead of erasing them.
+        body = {
+            "provider": "echo", "model": "carry", "workspace": "qa",
+            "session": "ses_opts_a", "user": uid,
+            "options": {"reasoning": "high"},
+        }
+        status, data = self.srv.request("POST", "/v1/model", body)
+        self.assertEqual(status, 200, data)
+        body.pop("options")
+        body["session"] = "ses_opts_b"
+        status, data = self.srv.request("POST", "/v1/model", body)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["options"], {"reasoning": "high"})
+
+    def test_clear_session_keeps_recency_bare_clear_drops_recency(self):
+        uid = "u_aaaaaaaaaaaa"
+        self.host.user(uid).init()
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {
+                "provider": "echo", "model": "m", "workspace": "qa",
+                "session": "ses_clear", "user": uid,
+                "options": {"reasoning": "medium"},
+            },
+        )
+        self.assertEqual(status, 200, data)
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {"clear": True, "session": "ses_clear", "user": uid, "workspace": "qa"},
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["scope"], "user")
+        self.assertEqual(data["model"], "m")
+        self.assertEqual(data["options"], {"reasoning": "medium"})
+        status, data = self.srv.request(
+            "POST", "/v1/model", {"clear": True, "workspace": "qa", "user": uid}
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["scope"], "env")
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_clear&user={uid}"
+        )
+        self.assertEqual(data["scope"], "env")
+        picks = json.loads(
+            (Path(self.tmp.name) / "clients" / "sessions.json").read_text("utf-8")
+        )
+        self.assertNotIn(uid, picks["users"])
 
     def test_favorites_toggle_and_replace(self):
         status, data = self.srv.request("GET", "/v1/favorites")

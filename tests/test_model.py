@@ -75,7 +75,11 @@ class TestModelEndpoint(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertIn("providers", data)
         self.assertTrue(any(p["name"] == "echo" for p in data["providers"]))
-        self.assertEqual(data["provider"], "")
+        # No user/session/workspace pick means the relay's execution env is
+        # still the effective fallback, not a phantom empty selection.
+        self.assertEqual(data["provider"], "echo")
+        self.assertEqual(data["scope"], "env")
+        self.assertEqual(data["options"], {})
 
     def test_post_model_switch_and_clear(self):
         status, data = self.srv.request(
@@ -90,7 +94,10 @@ class TestModelEndpoint(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         status, data = self.srv.request("GET", "/v1/model?workspace=qa")
-        self.assertEqual(data["provider"], "")
+        # Clearing removes the override; the env/configured execution fallback
+        # remains the honest effective pick.
+        self.assertEqual(data["provider"], "echo")
+        self.assertEqual(data["scope"], "env")
 
     def test_post_unknown_provider_400(self):
         status, _ = self.srv.request(
@@ -100,17 +107,26 @@ class TestModelEndpoint(unittest.TestCase):
 
     def test_post_model_accepts_workspace_query_param(self):
         status, data = self.srv.request(
-            "POST", "/v1/model?workspace=qa", {"provider": "echo"}
+            "POST", "/v1/model?workspace=qa", {"provider": "echo", "model": "picked"}
         )
         self.assertEqual(status, 200)
         self.assertEqual(data["provider"], "echo")
+        self.assertEqual(data["model"], "picked")
         status, data = self.srv.request("GET", "/v1/model?workspace=qa")
         self.assertEqual(data["provider"], "echo")
-        # The pick must not leak into another workspace's config.
+        self.assertEqual(data["model"], "picked")
+        # The workspace config must not leak into another workspace. The
+        # effective read can still resolve the owner's host-local user recency
+        # there — that is intentional per-user execution state, not ws config.
         other = self.host.create("other", env=os.environ)
         status, data = self.srv.request("GET", f"/v1/model?workspace={other.id}")
         self.assertEqual(status, 200, f"unexpected response: {data}")
-        self.assertEqual(data["provider"], "")
+        self.assertEqual(data["provider"], "echo")
+        self.assertEqual(data["model"], "picked")
+        self.assertEqual(data["scope"], "user")
+        from runner.model import selected
+
+        self.assertEqual(selected(other)["model"], "")
 
     def test_model_requires_auth(self):
         conn = HTTPConnection(self.srv.host, self.srv.port, timeout=10)
