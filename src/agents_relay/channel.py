@@ -54,9 +54,10 @@ def envelope(kind: str, payload: dict[str, Any], *, ch: str = "", seq: int = 0,
 # apply them idempotently by approval id, and a device offline at
 # decision time must still learn the terminal state on reconnect or its
 # wait_for_decision blocks until timeout (klanker#148).
-# user:op/user:ack DO replay — reconnect catch-up needs them — but the
-# publish() role gate below guarantees they can never enter a wrong
-# device's replay ring in the first place.
+# user:op/user:ack DO replay — reconnect catch-up needs them. The
+# publish() role gate keeps them out of a wrong device's ring at write
+# time, and the replay-time role re-check (below) covers what publish
+# cannot: roles are mutable while ring membership is permanent.
 _REPLAYED_KINDS = frozenset({"hello", "presence", "op", "ack",
                              "ws:announce", "ws:revoke",
                              "approval-req", "approval-res",
@@ -228,7 +229,7 @@ class ChannelHub:
                 replay = []
                 resync = False
             self._links[device_id] = link
-        return link, replay, resync
+        return link, _filter_replay_for_role(device_id, replay), resync
 
     def link_for(self, device_id: str, since: int = 0) -> DeviceLink:
         """Back-compat attach for callers that only want the link —
@@ -330,9 +331,13 @@ class ChannelHub:
 
     def replay_since(self, link: DeviceLink, since: int) -> list[dict[str, Any]]:
         """Envelopes newer than ``since``. Empty list + ``resync`` marker
-        upstream when the cursor fell behind the ring."""
+        upstream when the cursor fell behind the ring. User-plane frames
+        are re-checked against the device's CURRENT registry role — a
+        downgraded device never receives them, however they entered the
+        ring."""
         with self._lock:
-            return [m for s, m in link.replay if s > since]
+            msgs = [m for s, m in link.replay if s > since]
+        return _filter_replay_for_role(link.device_id, msgs)
 
     def oldest_seq(self, link: DeviceLink) -> int:
         with self._lock:
@@ -574,6 +579,31 @@ def _device_is_host(device_id: str) -> bool:
         return str(meta.get("role") or "") == "host"
     except Exception:  # noqa: BLE001 - registry read fails closed
         return False
+
+
+def _filter_replay_for_role(device_id: str,
+                            msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Re-check the CURRENT registry role at replay time for user-plane
+    frames.
+
+    The publish() gate keeps ``user:op``/``user:ack`` out of a non-host
+    device's ring at write time, but ring membership is permanent while
+    roles are mutable: frames buffered while the device WAS a host must
+    not become replayable after a downgrade to client/ws_member. A
+    non-host device never receives user-plane frames — live or replayed.
+    Fail-closed exactly like the publish gate. Other replayed kinds are
+    deliberately not role-filtered here: approval frames fan out by
+    workspace membership (``ws.allows_device``), not by host role — a
+    client device is their primary consumer — so a host-role downgrade
+    says nothing about them.
+    """
+    if not msgs:
+        return msgs
+    if not any(m.get("kind") in USER_KINDS for m in msgs):
+        return msgs
+    if _device_is_host(device_id):
+        return msgs
+    return [m for m in msgs if m.get("kind") not in USER_KINDS]
 
 
 def _approval_res_allowed(device_id: str, payload: dict[str, Any]) -> bool:
