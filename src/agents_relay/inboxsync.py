@@ -116,14 +116,54 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _is_link_or_reparse(path) -> bool:
+    """True for symlinks/junctions/reparse points without following them.
+
+    Windows directory junctions are reparse points, NOT symlinks:
+    ``Path.is_symlink()`` is blind to them while globbing descends into
+    them, so a junctioned persona or inbox directory would leak
+    out-of-tree task files into syncable inbox datoms (klanker#312)."""
+    import os
+    import stat as _stat
+
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if _stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _scan_blocked(path: Path, root: Path) -> bool:
+    """True when the leaf or any directory component below ``root`` is a
+    link/reparse point — the file does not really live in the tree."""
+    if _is_link_or_reparse(path):
+        return True
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return True
+    cur = root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        if _is_link_or_reparse(cur):
+            return True
+    return False
+
+
 def _local_inbox_rows(ws, index: dict[str, set[str]]) -> dict[str, dict]:
     """Local inbox files keyed by their stable sync entity."""
     rows: dict[str, dict] = {}
     root = Path(ws.personas)
-    if not root.is_dir():
+    if not root.is_dir() or _is_link_or_reparse(root):
         return rows
     for path in sorted(root.glob("*/inbox/*.json")):
-        if path.is_symlink() or not path.is_file():
+        if _scan_blocked(path, root) or not path.is_file():
             continue
         owner = _valid_part(path.parent.parent.name)
         task_id = _valid_part(path.stem)

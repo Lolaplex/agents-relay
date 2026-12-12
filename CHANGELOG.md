@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `inboxsync._local_inbox_rows` no longer follows junctions/reparse points (klanker#312): persona inbox globbing descended into Windows directory junctions (`mklink /J`, no admin rights needed) because the leaf `is_symlink()` check is blind to reparse points — a junctioned persona or `inbox` directory would leak out-of-tree task files into syncable `inbox:*` datoms. Leaf and every directory component below the personas root are now lstat/reparse-checked.
+
 ### Added
 - Synced-session channel surfacing: `storeproj._meta_from` reads the `session:channel` datom, `list_sessions`/`get_session` fill `channel` on synced rows so foreign sessions (telegram/discord/…) are distinguishable and sortable per workspace.
 - `GET /v1/workspaces/<ws>/hosts` member rows now emit `host_id` (the device's agents-workspace `Host` id) alongside `device_id`, so downstream pickers and origin/provenance labels can bind sessions and workspaces recorded under the legacy `host_<hex>` scheme to the paired machine's label instead of rendering raw hex. The caller's self row only carries `host_id` when its identity is an actual host.

@@ -572,3 +572,43 @@ def test_inbox_tombstone_suppresses_synced_and_stale_local_rows(server, ws):
     resp = srv.request("GET", "/v1/workspaces/demo/inbox")
     assert resp.status == 200
     assert _json(resp)["personas"]["default"]["total"] == 0
+
+
+def _mklink_junction(link: Path, target: Path) -> None:
+    import subprocess
+    import sys
+
+    if sys.platform != "win32":
+        try:
+            link.symlink_to(target, target_is_directory=True)
+            return
+        except OSError:
+            pytest.skip("cannot create directory link on this host")
+    rc = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True)
+    if rc.returncode != 0:
+        pytest.skip(f"mklink /J unavailable: {rc.stdout!r} {rc.stderr!r}")
+
+
+def test_junctioned_inbox_dirs_never_leak_into_sync_rows(ws):
+    """klanker#312: globbing descends into Windows junctions (reparse
+    points, not symlinks) — a junctioned inbox dir must never contribute
+    out-of-tree task files to the syncable union."""
+    from types import SimpleNamespace
+
+    from agents_relay.inboxsync import _local_inbox_rows
+
+    personas = Path(ws.personas)
+    outside = ws.dir / "outside-inbox"
+    secret_inbox = outside / "persona1" / "inbox"
+    secret_inbox.mkdir(parents=True)
+    (secret_inbox / "evil.json").write_text(json.dumps({
+        "id": "evil", "title": "out-of-tree", "status": "open",
+    }), encoding="utf-8")
+    persona = personas / "persona1"
+    persona.mkdir(parents=True, exist_ok=True)
+    _mklink_junction(persona / "inbox", secret_inbox)
+
+    rows = _local_inbox_rows(ws, {})
+    assert rows == {}
