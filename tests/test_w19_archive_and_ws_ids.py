@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import threading
 import time
-from datetime import datetime, timezone
 from http.client import HTTPConnection
 from pathlib import Path
 
@@ -239,11 +239,19 @@ def test_persona_archive_restore_conflict_and_purge(srv: _Server) -> None:
     _create_ws(srv, "persona-ws", "Persona Workspace")
     _create_persona(srv, "persona-ws", "ops")
     archive_id = _archive_persona(srv, "persona-ws", "ops")
+    assert archive_id == "ops"
 
     status, data = srv.request(
         "GET", "/v1/personas?workspace=persona-ws", headers=_admin())
     assert status == 200
     assert "ops" not in {r["id"] for r in data["personas"]}
+
+    # Archive reserves the persona id. Silently replacing it would make a
+    # later restore ambiguous across hosts, so creation conflicts loudly.
+    status, _ = srv.request(
+        "POST", "/v1/workspaces/persona-ws/personas",
+        {"id": "ops", "name": "Replacement"}, headers=_admin())
+    assert status == 409
 
     status, data = srv.request(
         "POST",
@@ -257,13 +265,6 @@ def test_persona_archive_restore_conflict_and_purge(srv: _Server) -> None:
     assert "ops" in {r["id"] for r in data["personas"]}
 
     archive_id = _archive_persona(srv, "persona-ws", "ops")
-    _create_persona(srv, "persona-ws", "ops")
-    status, _ = srv.request(
-        "POST",
-        f"/v1/workspaces/persona-ws/personas/archived/{archive_id}/restore",
-        headers=_admin())
-    assert status == 409
-
     status, data = srv.request(
         "DELETE",
         f"/v1/workspaces/persona-ws/personas/archived/{archive_id}",
@@ -281,7 +282,27 @@ def test_persona_archive_restore_conflict_and_purge(srv: _Server) -> None:
 
 
 
-def test_persona_restore_clears_synced_delete_tombstone(srv: _Server) -> None:
+def test_persona_archive_write_failure_is_a_loud_500(
+        srv: _Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    _create_ws(srv, "loud-ws", "Loud Workspace")
+    _create_persona(srv, "loud-ws", "ops")
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("store write exploded")
+
+    monkeypatch.setattr(workspaces_api, "delete_persona", boom)
+    status, _ = srv.request(
+        "DELETE", "/v1/workspaces/loud-ws/personas/ops", headers=_admin())
+    assert status == 500
+    status, data = srv.request(
+        "GET", "/v1/personas?workspace=loud-ws", headers=_admin())
+    assert status == 200, data
+    assert "ops" in {r["id"] for r in data["personas"]}
+
+
+def test_legacy_trash_restore_clears_synced_delete_tombstone(
+        srv: _Server) -> None:
+    """Pre-feature archives keep their host-local .trash compatibility path."""
     pytest.importorskip("agents_store")
     from agents_store.db import connect
     from agents_store.ingest import ingest
@@ -304,7 +325,15 @@ def test_persona_restore_clears_synced_delete_tombstone(srv: _Server) -> None:
     finally:
         conn.close()
 
-    archive_id = _archive_persona(srv, "synced-ws", "ops")
+    archive_id = "ops-20260101T000000"
+    legacy = ws.personas / ".trash" / archive_id
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(ws.personas / "ops"), str(legacy))
+    status, data = srv.request(
+        "GET", "/v1/workspaces/synced-ws/personas/archived", headers=_admin())
+    assert status == 200
+    assert archive_id in {r["archive_id"] for r in data["personas"]}
+
     status, data = srv.request(
         "POST",
         f"/v1/workspaces/synced-ws/personas/archived/{archive_id}/restore",
@@ -320,25 +349,57 @@ def test_persona_restore_clears_synced_delete_tombstone(srv: _Server) -> None:
     assert "ops" in {r["id"] for r in data["personas"]}
 
 
-def test_same_second_persona_archives_never_nest(
-        monkeypatch: pytest.MonkeyPatch) -> None:
+def test_legacy_trash_restore_conflicts_with_active_replacement(
+        srv: _Server) -> None:
+    row = _create_ws(srv, "legacy-conflict", "Legacy Conflict")
+    _create_persona(srv, "legacy-conflict", "ops")
+    ws = Host.from_env().workspace(row["id"])
+    archive_id = "ops-20260101T010000"
+    legacy = ws.personas / ".trash" / archive_id
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(ws.personas / "ops"), str(legacy))
+    _create_persona(srv, "legacy-conflict", "ops")
+
+    status, _ = srv.request(
+        "POST",
+        f"/v1/workspaces/legacy-conflict/personas/archived/{archive_id}/restore",
+        headers=_admin())
+    assert status == 409
+    assert (legacy / "persona.json").is_file()
+
+
+def test_legacy_trash_restore_without_store_db_still_restores_files() -> None:
+    """A pre-feature host-local archive must not become hostage to a store
+    that never existed on that relay install."""
+    ws = Host.from_env().create("storeless-legacy")
+    workspaces_api.create_persona(ws, "ops", {"name": "Operations", "role": "ops"})
+    archive_id = "ops-20260102T030405"
+    legacy = ws.personas / ".trash" / archive_id
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(ws.personas / "ops"), str(legacy))
+    store_db = Path(ws.dir) / "store.db"
+    if store_db.exists():
+        store_db.unlink()
+
+    row = workspaces_api.restore_persona(ws, archive_id)
+
+    assert row["name"] == "Operations"
+    assert (ws.personas / "ops" / "persona.json").is_file()
+
+
+def test_repeated_persona_archive_stays_datom_only() -> None:
     ws = Host.from_env().create("repeat-ws")
     workspaces_api.create_persona(ws, "ops", {"name": "Operations"})
+    assert workspaces_api.delete_persona(ws, "ops") == "archived"
+    assert not (ws.personas / ".trash").exists()
+    assert [r["archive_id"] for r in workspaces_api.list_archived_personas(ws)] == ["ops"]
 
-    class FixedDatetime:
-        @classmethod
-        def now(cls, tz=None):
-            return datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
-
-    monkeypatch.setattr(workspaces_api, "datetime", FixedDatetime)
-    first = workspaces_api.delete_persona(ws, "ops")
-    assert first is not None
-    workspaces_api.create_persona(ws, "ops", {"name": "Operations"})
-    second = workspaces_api.delete_persona(ws, "ops")
-    assert second is not None
-    assert second.name != first.name
-    assert second.parent == Path(ws.personas) / ".trash"
-    assert (second / "persona.json").is_file()
+    workspaces_api.restore_persona(ws, "ops")
+    assert workspaces_api.delete_persona(ws, "ops") == "archived"
+    assert not (ws.personas / ".trash").exists()
+    rows = workspaces_api.list_archived_personas(ws)
+    assert [r["archive_id"] for r in rows] == ["ops"]
+    assert (ws.personas / "ops" / "persona.json").is_file()
 
 
 @pytest.mark.parametrize("bad", ["../default", "a%2Fb", "%2e%2e"])

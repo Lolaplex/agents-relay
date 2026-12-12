@@ -2865,6 +2865,9 @@ class TurnHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self.send_error(_archive_error_status(exc), str(exc))
                 return
+            except Exception as exc:  # noqa: BLE001 - lifecycle writes are loud
+                self.send_error(500, f"persona restore failed: {exc}")
+                return
             pid = str(row.get("id") or "")
             _emit_relay_event(
                 "persona.changed", {"action": "restore", "persona": pid},
@@ -3784,7 +3787,11 @@ class TurnHandler(BaseHTTPRequestHandler):
             if not pid or not valid_id(pid):
                 self.send_error(400, "persona id is required (ids only)")
                 return
-            row = create_persona(ws, pid, body)
+            try:
+                row = create_persona(ws, pid, body)
+            except ValueError as exc:
+                self.send_error(_archive_error_status(exc), str(exc))
+                return
             _emit_relay_event("persona.changed", {"action": "create", "persona": pid}, workspace=ws.id)
             self._write_json({"ok": True, "persona": row}, 201)
             return
@@ -6093,6 +6100,9 @@ class TurnHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self.send_error(_archive_error_status(exc), str(exc))
                 return
+            except Exception as exc:  # noqa: BLE001 - lifecycle writes are loud
+                self.send_error(500, f"persona purge failed: {exc}")
+                return
             _emit_relay_event(
                 "persona.changed",
                 {"action": "purge", "archive_id": archive_id},
@@ -6120,8 +6130,12 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             from .workspaces import delete_persona
 
-            out = delete_persona(
-                ws, pid, hard=str(query_params.get("hard") or "") == "1")
+            try:
+                out = delete_persona(
+                    ws, pid, hard=str(query_params.get("hard") or "") == "1")
+            except Exception as exc:  # noqa: BLE001 - lifecycle writes are loud
+                self.send_error(500, f"persona delete failed: {exc}")
+                return
             if out is None:
                 self.send_error(404, "unknown persona")
                 return

@@ -10,11 +10,11 @@ from agents_store.ingest import ingest  # noqa: E402
 from agents_workspace import Host  # noqa: E402
 
 from agents_relay.storeproj import (  # noqa: E402
-    synced_dead, synced_messages, synced_personas, synced_sessions,
-    tombstone_session, union_events)
+    PersonaProjectionError, synced_dead, synced_messages, synced_personas,
+    synced_sessions, tombstone_session, union_events)
 from agents_relay.workspaces import (  # noqa: E402
     create_persona, delete_persona, delete_session, get_persona, get_session,
-    list_personas, list_sessions)
+    list_archived_personas, list_personas, list_sessions, restore_persona)
 
 ATTRS = {
     "msg:session": ("text", "one"),
@@ -47,6 +47,7 @@ ATTRS = {
     "persona:prompt": ("text", "one"),
     "persona:model": ("text", "one"),
     "persona:provider": ("text", "one"),
+    "persona:archived": ("bool", "one"),
     "persona:deleted": ("bool", "one"),
 }
 
@@ -97,7 +98,7 @@ def _bind(conn, sid, *, host="hostA", branch="feat/x", wip=True, seq=99):
 
 
 def _persona(conn, pid, *, seq, name="", role="", prompt="", model="",
-             provider="", deleted=False, doc=None):
+             provider="", archived=False, deleted=False, doc=None):
     e = f"persona:{pid}"
     datoms = [(e, "persona:id", pid, True)]
     if doc is not None:
@@ -108,6 +109,8 @@ def _persona(conn, pid, *, seq, name="", role="", prompt="", model="",
             ("persona:provider", provider)):
         if value:
             datoms.append((e, attr, value, True))
+    if archived:
+        datoms.append((e, "persona:archived", "true", True))
     if deleted:
         datoms.append((e, "persona:deleted", "true", True))
     ingest(conn, f"proj@hostA:persona:{pid}", seq,
@@ -201,29 +204,69 @@ def test_edit_synced_persona_seeds_local_override(ws, store_db):
     assert disk == row
 
 
-def test_synced_only_persona_delete_writes_tombstone(ws, store_db):
+def test_synced_only_persona_archive_hides_and_restores(ws, store_db):
     _persona(store_db, "ops", seq=1, name="Ops")
     # Chat/job bookkeeping may create the persona directory without ever
-    # creating persona.json. The synced persona deletes via the
-    # persona:deleted tombstone alone — the directory (and its session
-    # data) is left on disk, same contract as delete_session.
+    # creating persona.json. Archive state lives only in the datom; host-
+    # local session bookkeeping is not touched.
     (ws.personas / "ops" / "sessions").mkdir(parents=True)
-    assert delete_persona(ws, "ops") == "tombstoned"
-    assert "ops" in synced_personas(ws)["dead"]
+    assert delete_persona(ws, "ops") == "archived"
+    assert "ops" in synced_personas(ws)["archived"]
+    assert "ops" not in synced_personas(ws)["dead"]
     assert all(r["id"] != "ops" for r in list_personas(ws))
     assert get_persona(ws, "ops") is None
+    assert (ws.personas / "ops" / "sessions").is_dir()
+
+    row = next(r for r in list_archived_personas(ws) if r["id"] == "ops")
+    assert row["archive_id"] == "ops"
+    assert row["name"] == "Ops"
+    restored = restore_persona(ws, "ops")
+    assert restored["id"] == "ops"
+    assert restored["name"] == "Ops"
+    assert any(r["id"] == "ops" for r in list_personas(ws))
+    assert list_archived_personas(ws) == []
 
 
-def test_disk_persona_delete_also_tombstones(ws, store_db):
-    # A synced persona:<pid> projection on a peer must not resurrect the
-    # locally deleted manifest — the delete writes persona:deleted too.
+def test_disk_persona_archive_leaves_files_and_uses_datom(ws, store_db):
+    (ws.personas / "ops").mkdir(parents=True)
+    manifest = ws.personas / "ops" / "persona.json"
+    manifest.write_text(
+        json.dumps({"id": "ops", "name": "Ops"}) + "\n", encoding="utf-8")
+    assert delete_persona(ws, "ops") == "archived"
+    assert manifest.is_file(), "soft archive must not move files into .trash"
+    assert not (ws.personas / ".trash").exists()
+    assert "ops" in synced_personas(ws)["archived"]
+    assert all(r["id"] != "ops" for r in list_personas(ws))
+
+
+def test_hard_delete_still_writes_persona_tombstone(ws, store_db):
+    (ws.personas / "ops").mkdir(parents=True)
+    manifest = ws.personas / "ops" / "persona.json"
+    manifest.write_text(
+        json.dumps({"id": "ops", "name": "Ops"}) + "\n", encoding="utf-8")
+    assert delete_persona(ws, "ops", hard=True) == ws.personas / "ops"
+    assert not manifest.exists()
+    assert "ops" in synced_personas(ws)["dead"]
+    assert all(r["id"] != "ops" for r in list_personas(ws))
+
+
+def test_archive_write_failure_is_loud_and_leaves_persona_active(
+        ws, store_db, monkeypatch):
     (ws.personas / "ops").mkdir(parents=True)
     (ws.personas / "ops" / "persona.json").write_text(
         json.dumps({"id": "ops", "name": "Ops"}) + "\n", encoding="utf-8")
-    out = delete_persona(ws, "ops")
-    assert out is not None and out != "tombstoned"
-    assert "ops" in synced_personas(ws)["dead"]
-    assert all(r["id"] != "ops" for r in list_personas(ws))
+
+    import agents_store.ingest as ingest_mod
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("ingest exploded")
+
+    monkeypatch.setattr(ingest_mod, "ingest", boom)
+    with pytest.raises(PersonaProjectionError, match="persona archive"):
+        delete_persona(ws, "ops")
+    assert (ws.personas / "ops" / "persona.json").is_file()
+    assert any(r["id"] == "ops" for r in list_personas(ws))
+    assert "ops" not in synced_personas(ws)["archived"]
 
 
 def test_synced_persona_prompt_reaches_loop_argv(ws, store_db):

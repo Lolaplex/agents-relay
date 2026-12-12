@@ -536,6 +536,62 @@ class TestWorkspaceRoutes(unittest.TestCase):
         )
         self.assertNotIn("allowed_kinds", ops_disk)
 
+    def test_create_persona_materializes_real_klanker_n_name(self):
+        from agents_relay.workspaces import create_persona
+
+        ws = Host.from_env().create("demo")
+        row = create_persona(ws, "ops", {})
+        self.assertEqual(row["name"], "Klanker #2")  # default already exists
+        on_disk = json.loads(
+            (ws.personas / "ops" / "persona.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(on_disk["name"], "Klanker #2")
+
+        resp = self.srv.request(
+            "POST", "/v1/workspaces/demo/personas", {"id": "blank", "name": ""})
+        self.assertEqual(resp.status, 201)
+        body = json.loads(resp.read().decode())
+        self.assertEqual(body["persona"]["name"], "Klanker #3")
+
+    def test_materialized_name_counts_archived_and_tombstoned_personas(self):
+        from agents_relay.workspaces import (
+            create_persona, delete_persona, materialized_persona_name,
+            purge_archived_persona)
+
+        ws = Host.from_env().create("demo")
+        create_persona(ws, "alpha", {"name": "Alpha"})
+        create_persona(ws, "beta", {"name": "Beta"})
+        # Three personas total (default + two named): the next empty-name
+        # create is #4, matching the user-facing counting rule.
+        row = create_persona(ws, "newcomer", {"name": "  "})
+        self.assertEqual(row["name"], "Klanker #4")
+
+        self.assertEqual(delete_persona(ws, "newcomer"), "archived")
+        self.assertEqual(materialized_persona_name(ws), "Klanker #5")
+        purge_archived_persona(ws, "newcomer")
+        self.assertEqual(
+            materialized_persona_name(ws), "Klanker #5",
+            "the deleted entity's durable tombstone still counts")
+        row = create_persona(ws, "after-delete", {})
+        self.assertEqual(row["name"], "Klanker #5")
+
+    def test_materialized_name_counts_synced_only_archived_persona(self):
+        from agents_relay.storeproj import archive_persona_datom
+        from agents_relay.workspaces import materialized_persona_name
+
+        ws = Host.from_env().create("demo")
+        archive_persona_datom(ws, "ghost")
+        # default + synced-only archived ghost => the next persona is #3.
+        self.assertEqual(materialized_persona_name(ws), "Klanker #3")
+
+    def test_materialized_name_never_reuses_visible_klanker_label(self):
+        from agents_relay.workspaces import create_persona, materialized_persona_name
+
+        ws = Host.from_env().create("demo")
+        create_persona(ws, "manual", {"name": "Klanker #3"})
+        # default + manual => count+1 is 3, but that display label is taken.
+        self.assertEqual(materialized_persona_name(ws), "Klanker #4")
+
     def test_upsert_persona_updates_existing_manifest_and_preserves_empty_post(self):
         ws = Host.from_env().create("demo")
         resp1 = self.srv.request(

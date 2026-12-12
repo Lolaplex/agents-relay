@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
-import secrets
 import shutil
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -450,13 +450,13 @@ ws_policy_changed_fn = None
 
 
 def _synced_persona_state(ws: Workspace) -> dict:
-    """Live/tombstoned persona projection; absent store/deps mean empty."""
+    """Persona projection; absent store/deps mean an empty lifecycle view."""
     try:
         from .storeproj import synced_personas
 
         return synced_personas(ws)
     except Exception:
-        return {"live": {}, "dead": set()}
+        return {"live": {}, "archived": {}, "dead": set(), "all": {}}
 
 
 def _synced_persona_row(persona_id: str, attrs: dict) -> dict:
@@ -530,6 +530,106 @@ _SYNCED_WIN_CLEAR_FIELDS = frozenset(
 )
 
 
+def _iter_active_persona_manifests(ws: Workspace):
+    """Yield ``(persona_id, manifest, data, mtime_ms)`` for local manifests."""
+    root = Path(ws.personas)
+    if not root.is_dir():
+        return
+    for entry in sorted(root.iterdir()):
+        manifest = entry / "persona.json"
+        if not (entry.is_dir() and manifest.is_file()):
+            continue
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            mtime_ms = manifest.stat().st_mtime * 1000.0
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            yield entry.name, manifest, data, mtime_ms
+
+
+def _iter_legacy_archived_personas(ws: Workspace):
+    """Yield ``(archive_dir, metadata)`` for pre-datom ``.trash`` archives."""
+    trash = Path(ws.personas) / ".trash"
+    if not trash.is_dir():
+        return
+    for entry in sorted(trash.iterdir()):
+        try:
+            _valid_archive_id(entry.name)
+        except ValueError:
+            continue
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        manifest = entry / "persona.json"
+        if manifest.is_file():
+            yield entry, _read_json_object(manifest)
+
+
+def _synced_persona_names(attrs: dict) -> set[str]:
+    """Every display-name shape carried by one synced persona projection."""
+    names: set[str] = set()
+    direct = str(attrs.get("name") or "").strip()
+    if direct:
+        names.add(direct)
+    try:
+        doc = json.loads(str(attrs.get("json") or ""))
+    except json.JSONDecodeError:
+        doc = None
+    if isinstance(doc, dict):
+        embedded = str(doc.get("name") or "").strip()
+        if embedded:
+            names.add(embedded)
+    return names
+
+
+def _persona_lifecycle_catalog(ws: Workspace) -> tuple[set[str], set[str]]:
+    """``(ids, names)`` for every persona incarnation the host can know.
+
+    Active manifests, synced live/archived rows, hard-delete tombstone
+    entities (their content datoms remain in the log), and legacy ``.trash``
+    manifests all count. The tombstone entity is the durable evidence that
+    a hard-deleted persona existed; pre-store hard deletes are unknowable
+    and cannot be reconstructed honestly.
+    """
+    ids: set[str] = set()
+    names: set[str] = set()
+    for pid, _manifest, data, _mtime_ms in _iter_active_persona_manifests(ws):
+        ids.add(pid)
+        name = str(data.get("name") or "").strip()
+        if name:
+            names.add(name)
+    synced = _synced_persona_state(ws)
+    for pid, attrs in (synced.get("all") or {}).items():
+        if pid:
+            ids.add(str(pid))
+            names.update(_synced_persona_names(attrs or {}))
+    for target, meta in _iter_legacy_archived_personas(ws):
+        pid = str(meta.get("id") or _strip_archive_stamp(target.name))
+        if pid:
+            ids.add(pid)
+        name = str(meta.get("name") or "").strip()
+        if name:
+            names.add(name)
+    return ids, names
+
+
+def materialized_persona_name(ws: Workspace) -> str:
+    """Next real ``Klanker #N`` name for a newly created unnamed persona.
+
+    N starts at the count of every distinct persona identity known in the
+    workspace plus one — active, archived, and hard-delete-tombstoned rows
+    alike. If that label is already taken (a user may type the same pattern
+    manually), N advances until it is free; a materialized name must never
+    deliberately collide with a visible existing name.
+    """
+    ids, names = _persona_lifecycle_catalog(ws)
+    taken = {name.strip().lower() for name in names if name.strip()}
+    n = len(ids) + 1
+    while f"klanker #{n}" in taken:
+        n += 1
+    return f"Klanker #{n}"
+
+
 def _merge_persona_row(
     persona_id: str,
     disk_row: dict | None,
@@ -571,9 +671,10 @@ def list_personas(ws: Workspace) -> list[dict]:
     """Local persona manifests unioned with live synced ``persona:*`` rows.
 
     Newer synced state wins portable fields by LWW; equal/unknown timestamps
-    keep disk as the local override. ``persona:deleted`` synced tombstones
-    suppress both disk and projected rows. Synced-only rows carry
-    ``synced: True`` so clients can distinguish them from local manifests.
+    keep disk as the local override. ``persona:deleted`` tombstones and
+    restorable ``persona:archived`` lifecycle marks suppress both disk and
+    projected rows here. Synced-only rows carry ``synced: True`` so clients
+    can distinguish them from local manifests.
     """
     root = Path(ws.personas)
     disk_rows = []
@@ -592,11 +693,12 @@ def list_personas(ws: Workspace) -> list[dict]:
                 disk_rows.append((data, mtime_ms))
     synced = _synced_persona_state(ws)
     dead = synced.get("dead") or set()
+    archived = synced.get("archived") or {}
     live = synced.get("live") or {}
     disk_by_id: dict[str, tuple[dict, float]] = {}
     for row, mtime_ms in disk_rows:
         pid = str(row.get("id") or "")
-        if pid and pid not in dead:
+        if pid and pid not in dead and pid not in archived:
             disk_by_id[pid] = (row, mtime_ms)
     rows = []
     for pid, (disk_row, mtime_ms) in disk_by_id.items():
@@ -627,6 +729,8 @@ def get_persona(ws: Workspace, persona_id: str) -> dict | None:
     synced = _synced_persona_state(ws)
     if persona_id in (synced.get("dead") or set()):
         return None
+    if persona_id in (synced.get("archived") or {}):
+        return None
     attrs = (synced.get("live") or {}).get(persona_id)
     if disk_row is None and attrs is None:
         return None
@@ -636,9 +740,27 @@ def get_persona(ws: Workspace, persona_id: str) -> dict | None:
     return row
 
 
+_PERSONA_CREATE_LOCK = threading.RLock()
+
+
 def create_persona(ws: Workspace, persona_id: str, body: dict | None = None) -> dict:
-    """Mint or update an equal persona: <ws>/personas/<id>/persona.json."""
+    """Mint or update an equal persona; serialize name materialization."""
+    with _PERSONA_CREATE_LOCK:
+        return _create_persona(ws, persona_id, body)
+
+
+def _create_persona(ws: Workspace, persona_id: str, body: dict | None = None) -> dict:
+    """Mint or update an equal persona: <ws>/personas/<id>/persona.json.
+
+    A truly new persona whose name is absent/blank receives a real
+    ``Klanker #N`` name here, not a client-side stand-in. Updates to an
+    existing persona never rewrite its name implicitly.
+    """
     _valid_id(persona_id)
+    synced_state = _synced_persona_state(ws)
+    if persona_id in (synced_state.get("archived") or {}):
+        raise ValueError(
+            f"persona id already exists in the archive: {persona_id!r}")
     pdir = Path(ws.personas) / persona_id
     manifest = pdir / "persona.json"
     raw = body if isinstance(body, dict) else {}
@@ -660,7 +782,8 @@ def create_persona(ws: Workspace, persona_id: str, body: dict | None = None) -> 
         return existing
     # A synced-only persona becomes a local override on first edit. Seed
     # the override from the synced row so a partial update does not erase
-    # the peer's other portable manifest fields.
+    # the peer's other portable manifest fields. Because it already exists,
+    # this path is an edit/materialization, never a new-persona rename.
     data: dict = {}
     synced = get_persona(ws, persona_id)
     if synced is not None:
@@ -668,6 +791,8 @@ def create_persona(ws: Workspace, persona_id: str, body: dict | None = None) -> 
         data.update((k, v) for k, v in synced.items()
                     if k in keep and k != "id")
     data.update(updates)
+    if synced is None and not str(data.get("name") or "").strip():
+        data["name"] = materialized_persona_name(ws)
     data["id"] = persona_id
     pdir.mkdir(parents=True, exist_ok=True)
     manifest.write_text(
@@ -677,52 +802,56 @@ def create_persona(ws: Workspace, persona_id: str, body: dict | None = None) -> 
 
 
 def delete_persona(ws: Workspace, persona_id: str, *, hard: bool = False) -> Path | str | None:
-    """Archive ``<ws>/personas/<id>`` to ``personas/.trash/<id>-<utc>`` (default)
-    or remove it entirely (``hard=True``) AND tombstone the synced
-    ``persona:deleted`` projection — otherwise a store.db copy resurrects
-    the persona on every peer (agents-relay#45). Synced-only personas
-    (no local manifest dir) delete via the tombstone alone. Returns the
-    archive path, the removed dir, or ``"tombstoned"`` for a synced-only
-    delete; None when the persona does not exist."""
+    """Archive or hard-delete one persona through synced lifecycle datoms.
+
+    Archive (the default) writes ``persona:archived='true'`` and leaves the
+    local manifest in place: visibility is datom-derived, so every peer can
+    list and restore the same archived persona. Hard delete writes the
+    ``persona:deleted`` tombstone first and then removes host-local files.
+    Both lifecycle writes are loud — a store/ingest failure raises instead
+    of pretending the lifecycle change happened. ``None`` means no active
+    (or, for hard delete, archived) persona with this id exists.
+    """
     _valid_id(persona_id)
     pdir = Path(ws.personas) / persona_id
-    on_disk = (pdir / "persona.json").is_file()
-    if not on_disk:
+    has_manifest = (pdir / "persona.json").is_file()
+    try:
         from .storeproj import synced_personas
 
-        try:
-            known = persona_id in (synced_personas(ws).get("live") or {})
-        except Exception:  # noqa: BLE001 - store unreadable: disk verdict
-            known = False
-        if not known:
-            return None
-        from .storeproj import tombstone_persona
+        synced = synced_personas(ws)
+    except Exception:  # noqa: BLE001 - read projection stays best-effort
+        synced = {"live": {}, "archived": {}, "dead": set(), "all": {}}
+    live = synced.get("live") or {}
+    archived = synced.get("archived") or {}
+    dead = synced.get("dead") or set()
+    is_archived = persona_id in archived
+    is_dead = persona_id in dead
+    active_known = not is_dead and not is_archived and (
+        has_manifest or persona_id in live)
 
-        try:
-            tombstone_persona(ws, persona_id)
-        except Exception:  # noqa: BLE001 - tombstone best-effort on top
-            pass
+    if not hard:
+        if not active_known:
+            return None
+        from .storeproj import archive_persona_datom
+
+        archive_persona_datom(ws, persona_id)
         invalidate_workspace_read_cache()
-        return "tombstoned"
-    if hard:
-        shutil.rmtree(pdir)
-        dst = pdir
-    else:
-        trash = Path(ws.personas) / ".trash"
-        trash.mkdir(exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        dst = trash / f"{persona_id}-{stamp}"
-        while dst.exists() or dst.is_symlink():
-            dst = trash / f"{persona_id}-{stamp}-{secrets.token_hex(2)}"
-        shutil.move(str(pdir), str(dst))
+        return "archived"
+
+    hard_known = not is_dead and (
+        is_archived or persona_id in live or has_manifest)
+    if not hard_known:
+        return None
     from .storeproj import tombstone_persona
 
-    try:
-        tombstone_persona(ws, persona_id)
-    except Exception:  # noqa: BLE001 - tombstone best-effort on top
-        pass
+    tombstone_persona(ws, persona_id)
+    if pdir.exists():
+        shutil.rmtree(pdir)
+        out: Path | str = pdir
+    else:
+        out = "tombstoned"
     invalidate_workspace_read_cache()
-    return dst
+    return out
 
 def _persona_archive_row(target: Path, meta: dict) -> dict:
     pid = str(meta.get("id") or _strip_archive_stamp(target.name))
@@ -735,23 +864,60 @@ def _persona_archive_row(target: Path, meta: dict) -> dict:
     }
 
 
+def _iso_ms(value) -> str:
+    ms = _timestamp_ms(value)
+    if not ms:
+        return ""
+    return datetime.fromtimestamp(ms / 1000.0, timezone.utc).isoformat()
+
+
+def _synced_archive_row(ws: Workspace, persona_id: str, attrs: dict) -> dict:
+    """Archive-panel row for the datom lifecycle state on any host."""
+    disk_row = None
+    disk_mtime_ms = 0.0
+    manifest = Path(ws.personas) / persona_id / "persona.json"
+    if manifest.is_file():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            disk_mtime_ms = manifest.stat().st_mtime * 1000.0
+        except (OSError, json.JSONDecodeError):
+            data = None
+        if isinstance(data, dict):
+            data.setdefault("id", persona_id)
+            disk_row = data
+    merged = _merge_persona_row(persona_id, disk_row, attrs, disk_mtime_ms)
+    return {
+        # The persona id is the stable archive handle for datom archives.
+        # Legacy filesystem rows keep their timestamped .trash directory
+        # name, so the two never collide in normal operation.
+        "archive_id": persona_id,
+        "id": persona_id,
+        "name": str(merged.get("name") or persona_id),
+        "role": str(merged.get("role") or ""),
+        "archived_at": _iso_ms(
+            attrs.get("_archived_ms") or attrs.get("_updated_ms") or ""),
+    }
+
+
 def list_archived_personas(ws: Workspace) -> list[dict]:
-    """Archived persona manifests under ``<ws>/personas/.trash``."""
-    trash = Path(ws.personas) / ".trash"
+    """Synced datom archives plus legacy host-local ``.trash`` archives.
+
+    The canonical archive view is ``persona:archived='true'`` from
+    store.db, so a peer sees the same rows as the archiving host. Legacy
+    filesystem rows remain visible only on the host that owns ``.trash`` —
+    the pre-feature compatibility path, not the sync model.
+    """
     rows = []
-    if trash.is_dir():
-        for entry in sorted(trash.iterdir()):
-            try:
-                _valid_archive_id(entry.name)
-            except ValueError:
-                continue
-            if entry.is_symlink() or not entry.is_dir():
-                continue
-            manifest = entry / "persona.json"
-            if not manifest.is_file():
-                continue
-            rows.append(_persona_archive_row(
-                entry, _read_json_object(manifest)))
+    seen: set[str] = set()
+    synced = _synced_persona_state(ws)
+    for pid, attrs in sorted((synced.get("archived") or {}).items()):
+        row = _synced_archive_row(ws, str(pid), attrs)
+        rows.append(row)
+        seen.add(row["archive_id"])
+    for entry, meta in _iter_legacy_archived_personas(ws):
+        row = _persona_archive_row(entry, meta)
+        if row["archive_id"] not in seen:
+            rows.append(row)
     return _sort_archive_rows(rows)
 
 
@@ -763,8 +929,33 @@ def _persona_archive_target(ws: Workspace, archive_id: str) -> Path:
 
 
 def restore_persona(ws: Workspace, archive_id: str) -> dict:
-    """Move one archived persona back and clear its synced tombstone."""
+    """Restore a datom archive on any host, or a legacy ``.trash`` row locally.
+
+    Datom restore is only the retraction of ``persona:archived`` — persona
+    content already rides in the synced projection, so no host-local
+    filesystem move determines visibility. Legacy rows still move their
+    archived directory back and clear the old ``persona:deleted`` mark.
+    Lifecycle write failures propagate loudly to the route.
+    """
     clean = _valid_archive_id(archive_id)
+    synced = _synced_persona_state(ws)
+    archived_attrs = (synced.get("archived") or {}).get(clean)
+    if archived_attrs is not None:
+        pid = _valid_id(clean)
+        from .storeproj import clear_persona_archive
+
+        clear_persona_archive(ws, pid)
+        invalidate_workspace_read_cache()
+        try:
+            row = get_persona(ws, pid)
+        except ValueError:
+            row = None
+        if row is not None:
+            return row
+        row = _synced_persona_row(pid, archived_attrs)
+        row.pop("archived", None)
+        return row
+
     target = _persona_archive_target(ws, clean)
     meta = _read_json_object(target / "persona.json")
     pid = str(meta.get("id") or _strip_archive_stamp(clean))
@@ -778,12 +969,19 @@ def restore_persona(ws: Workspace, archive_id: str) -> dict:
         os.utime(manifest, None)
     except OSError:
         pass
-    try:
-        from .storeproj import clear_persona_tombstone
+    from .storeproj import clear_persona_tombstone
 
+    try:
         clear_persona_tombstone(ws, pid)
-    except Exception:  # noqa: BLE001 - restore must never fail on sync state
-        pass
+    except Exception:
+        # The datom is authoritative. If it cannot be retracted, put the
+        # legacy files back so the operator can retry the same archive row
+        # instead of inheriting a half-restored filesystem state.
+        try:
+            shutil.move(str(dest), str(target))
+        except OSError:
+            pass
+        raise
     invalidate_workspace_read_cache()
     try:
         row = get_persona(ws, pid)
@@ -796,9 +994,33 @@ def restore_persona(ws: Workspace, archive_id: str) -> dict:
 
 
 def purge_archived_persona(ws: Workspace, archive_id: str) -> str:
-    """Permanently remove one archived persona directory."""
+    """Permanently delete one archived persona and tombstone it loudly.
+
+    Datom archives may have their manifest still in place; remove that
+    host-local copy when present, but the authoritative irreversible act
+    is the synced ``persona:deleted`` tombstone. Legacy ``.trash`` rows
+    receive the same tombstone before their directory is removed — older
+    archives otherwise carried only host-local evidence.
+    """
     clean = _valid_archive_id(archive_id)
+    synced = _synced_persona_state(ws)
+    if clean in (synced.get("archived") or {}):
+        pid = _valid_id(clean)
+        from .storeproj import tombstone_persona
+
+        tombstone_persona(ws, pid)
+        pdir = Path(ws.personas) / pid
+        if pdir.exists():
+            shutil.rmtree(pdir)
+        invalidate_workspace_read_cache()
+        return clean
+
     target = _persona_archive_target(ws, clean)
+    meta = _read_json_object(target / "persona.json")
+    pid = _valid_id(str(meta.get("id") or _strip_archive_stamp(clean)))
+    from .storeproj import tombstone_persona
+
+    tombstone_persona(ws, pid)
     shutil.rmtree(target)
     invalidate_workspace_read_cache()
     return clean
