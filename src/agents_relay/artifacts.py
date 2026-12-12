@@ -14,10 +14,11 @@ inline.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 SAFE_INLINE_MIMES = frozenset({
     "image/png", "image/jpeg", "image/webp", "image/gif",
@@ -27,6 +28,50 @@ SAFE_INLINE_MIMES = frozenset({
 })
 
 ARTIFACT_ID_RE = re.compile(r"^art_[0-9a-f]{16}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class ArtifactFetchError(RuntimeError):
+    """A registered artifact-byte fetch failed loudly.
+
+    ``code`` is the stable machine-readable cause surfaced to the caller
+    (for example ``blob_missing_everywhere`` or ``blob_digest_mismatch``).
+    """
+
+    def __init__(self, code: str, message: str, *, status: int = 503):
+        self.code = str(code or "artifact_fetch_failed")
+        self.status = int(status or 503)
+        super().__init__(str(message or self.code))
+
+
+# Klanker wires this at serve time.  The hook returns a local verified file
+# path for artifact bytes that are indexed here but produced on a peer.  It
+# must never silently substitute bytes: incorrect digest handling lives in
+# this module, while transport/membership failures raise ArtifactFetchError.
+artifact_fetch_fn: Callable[[Any, str, str], Any] | None = None
+
+
+def set_artifact_fetch_hook(fn: Callable[[Any, str, str], Any] | None):
+    """Register (or clear) the host-owned missing-artifact-byte fetcher."""
+    global artifact_fetch_fn
+    artifact_fetch_fn = fn
+    return fn
+
+
+def _error_reason(exc: BaseException) -> str:
+    """Short exception reason without host-local filenames or secrets."""
+    if isinstance(exc, OSError):
+        return str(exc.strerror or exc.__class__.__name__)
+    return exc.__class__.__name__
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
 
 _META_KEYS = (
     "id", "name", "mime", "kind", "size", "sha256",
@@ -34,7 +79,7 @@ _META_KEYS = (
 )
 
 
-def _read_index(ws) -> dict[str, Any]:
+def _read_file_index(ws) -> dict[str, Any]:
     index_path = Path(ws.dir) / "artifacts" / "index.json"
     try:
         data = json.loads(index_path.read_text(encoding="utf-8"))
@@ -42,6 +87,66 @@ def _read_index(ws) -> dict[str, Any]:
         return {}
     rows = data.get("artifacts") if isinstance(data, dict) else None
     return rows if isinstance(rows, dict) else {}
+
+
+def _decode_row_json(raw: Any) -> dict[str, Any] | None:
+    try:
+        row = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, json.JSONDecodeError):
+        return None
+    # Defensive compatibility with an accidentally double-encoded row.
+    if isinstance(row, str):
+        try:
+            row = json.loads(row)
+        except (TypeError, json.JSONDecodeError):
+            return None
+    return row if isinstance(row, dict) else None
+
+
+def _read_store_index(ws) -> dict[str, Any]:
+    """Synced ``artifact:row`` datoms, when this peer has a store projection.
+
+    ``agents_store`` remains an optional relay dependency: absent package,
+    absent database, or a malformed row degrades to no synced rows.  The
+    local file index stays authoritative for rows it also carries.
+    """
+    try:
+        from .storeproj import _connect
+    except Exception:  # noqa: BLE001 - optional projection unavailable
+        return {}
+    conn = _connect(ws)
+    if conn is None:
+        return {}
+    out: dict[str, Any] = {}
+    try:
+        rows = conn.execute(
+            "SELECT e, v FROM v_current WHERE a = 'artifact:row'")
+        for entity, raw in rows:
+            row = _decode_row_json(raw)
+            if row is None:
+                continue
+            artifact_id = str(row.get("id") or "").strip()
+            if not artifact_id and str(entity).startswith("artifact:"):
+                artifact_id = str(entity)[len("artifact:"):]
+            if not ARTIFACT_ID_RE.match(artifact_id):
+                continue
+            copied = dict(row)
+            copied.pop("id", None)
+            out[artifact_id] = copied
+    except Exception:  # noqa: BLE001 - old schema / unreadable optional db
+        return {}
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+def _read_index(ws) -> dict[str, Any]:
+    rows = _read_store_index(ws)
+    rows.update(_read_file_index(ws))
+    return rows
 
 
 def _public_meta(ws, artifact_id: str, row: dict) -> dict:
@@ -81,9 +186,66 @@ def resolve_workspace_artifact(ws, artifact_id: str):
             return None
     except ValueError:
         return None
-    if not resolved.is_file():
+    sha = str(row.get("sha256") or "").strip().lower()
+    if resolved.is_file():
+        # When the index carries a full content address, serving is digest
+        # verified even for already-local bytes.  Rows without sha256 keep
+        # the legacy artifact-store behavior; fetched bytes below always
+        # require one.
+        if _SHA256_RE.fullmatch(sha):
+            try:
+                actual = _sha256_file(resolved)
+            except OSError as exc:
+                raise ArtifactFetchError(
+                    "blob_unreadable",
+                    "artifact bytes became unreadable before verification: "
+                    f"{_error_reason(exc)}") from exc
+            if actual != sha:
+                raise ArtifactFetchError(
+                    "blob_digest_mismatch",
+                    f"artifact bytes digest mismatch: expected {sha}, got {actual}",
+                    status=422)
+        return row, resolved
+
+    # Indexed-but-absent bytes are the normal state on a non-producing
+    # ws-share peer.  The host can register a content-addressed fetcher;
+    # without one this remains an ordinary unknown/missing artifact.  With
+    # one, transport and digest failures are loud named errors — never an
+    # empty or substituted download.
+    sha = str(row.get("sha256") or "").strip().lower()
+    if artifact_fetch_fn is None or not _SHA256_RE.fullmatch(sha):
         return None
-    return row, resolved
+    try:
+        fetched = artifact_fetch_fn(ws, artifact_id, sha)
+    except ArtifactFetchError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - hook contract violation is loud
+        raise ArtifactFetchError(
+            "artifact_fetch_failed",
+            f"artifact fetch hook failed: {_error_reason(exc)}") from exc
+    if fetched is None:
+        return None
+    try:
+        fetched_path = Path(fetched).resolve()
+    except (OSError, TypeError, ValueError) as exc:
+        raise ArtifactFetchError(
+            "artifact_fetch_failed", "artifact fetch hook returned no readable path") from exc
+    if not fetched_path.is_file():
+        raise ArtifactFetchError(
+            "artifact_fetch_failed", "artifact fetch hook returned no readable file")
+    try:
+        actual = _sha256_file(fetched_path)
+    except OSError as exc:
+        raise ArtifactFetchError(
+            "blob_unreadable",
+            "artifact bytes became unreadable before verification: "
+            f"{_error_reason(exc)}") from exc
+    if actual != sha:
+        raise ArtifactFetchError(
+            "blob_digest_mismatch",
+            f"artifact bytes digest mismatch: expected {sha}, got {actual}",
+            status=422)
+    return row, fetched_path
 
 
 def list_workspace_artifacts(ws, *, session: str = "", run: str = "") -> list[dict]:

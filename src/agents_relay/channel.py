@@ -412,9 +412,16 @@ class ChannelHub:
                     (device_id, str(msg.get("id") or "")))
                 if q is not None:
                     try:
-                        q.put_nowait(payload)
+                        # RPC frames are ephemeral: a silent drop corrupts a
+                        # streamed response because there is no replay leg.
+                        # Apply short backpressure to the posting device; if
+                        # the caller truly abandoned the call the frame can
+                        # only then be dropped, loudly logged hub-side.
+                        q.put(payload, timeout=30.0)
                     except queue.Full:
-                        pass
+                        log.warning(
+                            "rpc-res queue full for %s/%s — dropping frame",
+                            device_id, str(msg.get("id") or ""))
             elif kind == "hello":
                 # Owner identity is host-fleet control state.  Unlike
                 # ordinary presence/hello noise it must never be influenced

@@ -1331,6 +1331,11 @@ session_host_switch_fn = None  # fn(ws, sid, host, force) -> dict
 # fn(ws_id) -> payload dict|None that fetches + caches the hub's own
 # /hosts map over the live ChannelClient; None = link down.
 spoke_hosts_fn = None
+# Content-addressed blob fetch (klanker#278): klanker wires
+# fn(ws, digest, local_only=False, requester_device="") -> result dict.
+# The relay owns authentication and byte serving; klanker owns lookup,
+# fan-out, digest verification, and cache placement.
+blob_fetch_fn = None
 
 
 def _ws_hosts_payload(ws, ctx: dict, spoke_hosts_fn=None) -> dict:
@@ -5545,6 +5550,163 @@ class TurnHandler(BaseHTTPRequestHandler):
             self._write_json(
                 {"ok": True, "workspace": ws.id, **team_inbox(ws)}, 200)
             return
+        # GET /v1/workspaces/<ws>/blobs/<digest> — authenticated byte
+        # serving for the fetch-on-demand content lane (klanker#278).
+        # This is a machine route for host processes and turn sandboxes;
+        # digest validation, membership ACLs, and served-byte hashing are
+        # enforced here even though klanker owns the lookup/cache hook.
+        if (len(parts) == 6 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "blobs"):
+            ws_ref = parts[3]
+            digest = parts[5].strip().lower()
+            if not valid_id(ws_ref):
+                self.send_error(400, f"invalid workspace id: {ws_ref!r}")
+                return
+            if not re.fullmatch(r"[0-9a-f]{12,64}", digest):
+                self.send_error(400, "invalid blob digest")
+                return
+            from .workspaces import get_workspace
+
+            try:
+                ws = get_workspace(ws_ref)
+            except KeyError:
+                self.send_error(404, "unknown workspace")
+                return
+
+            ctx = _auth_context(self)
+            approved = False
+            auth_header = (self.headers.get("Authorization") or "").strip()
+            bearer = (auth_header[7:].strip()
+                      if auth_header.lower().startswith("bearer ") else "")
+            if bearer:
+                try:
+                    from .approvals import verify_approval_token
+
+                    approved = verify_approval_token(
+                        bearer, workspace=ws_ref) is not None
+                except Exception:  # noqa: BLE001 - token verification fails closed
+                    approved = False
+            if not ctx.get("kind") and not approved:
+                self.send_error(401, "unauthorized")
+                return
+            if ctx.get("kind") == "device":
+                try:
+                    admitted = bool(ws.allows_device(str(ctx.get("device_id") or "")))
+                except Exception:  # noqa: BLE001 - membership resolution fails closed
+                    admitted = False
+                if not admitted:
+                    self.send_error(403, "device not admitted to workspace")
+                    return
+
+            fn = getattr(self.server, "blob_fetch_fn", None) or blob_fetch_fn
+            if fn is None:
+                self._write_json({
+                    "ok": False,
+                    "error": "blob_fetch_unavailable",
+                    "message": "no blob fetch hook is registered on this host",
+                    "digest": digest,
+                }, 503)
+                return
+            local_only = str(query_params.get("local") or "").strip().lower() in (
+                "1", "true", "yes")
+            try:
+                result = fn(
+                    ws,
+                    digest,
+                    local_only=local_only,
+                    requester_device=str(ctx.get("device_id") or ""),
+                )
+            except Exception as exc:  # noqa: BLE001 - hook failure is a named API error
+                self._write_json({
+                    "ok": False,
+                    "error": "blob_fetch_failed",
+                    "message": exc.__class__.__name__,
+                    "digest": digest,
+                }, 503)
+                return
+            if not isinstance(result, dict) or not result.get("ok"):
+                row = result if isinstance(result, dict) else {}
+                try:
+                    status = int(row.get("status") or 503)
+                except (TypeError, ValueError):
+                    status = 503
+                if status < 400 or status > 599:
+                    status = 503
+                self._write_json({
+                    "ok": False,
+                    "error": str(row.get("error") or "blob_unavailable"),
+                    "message": str(row.get("message") or "blob unavailable"),
+                    "digest": digest,
+                }, status)
+                return
+            try:
+                file_path = Path(str(result.get("path") or "")).resolve()
+                size = file_path.stat().st_size
+                if not file_path.is_file():
+                    raise OSError("not a file")
+            except (OSError, TypeError, ValueError):
+                self._write_json({
+                    "ok": False,
+                    "error": "blob_fetch_failed",
+                    "message": "blob hook returned no readable file",
+                    "digest": digest,
+                }, 503)
+                return
+            import hashlib
+
+            actual = hashlib.sha256()
+            try:
+                with file_path.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                        actual.update(chunk)
+            except OSError:
+                self._write_json({
+                    "ok": False,
+                    "error": "blob_fetch_failed",
+                    "message": "blob hook returned no readable file",
+                    "digest": digest,
+                }, 503)
+                return
+            full_sha = str(result.get("sha256") or "").strip().lower()
+            answers_query = (full_sha == digest if len(digest) == 64
+                             else full_sha.startswith(digest))
+            if (not re.fullmatch(r"[0-9a-f]{64}", full_sha) or not answers_query
+                    or actual.hexdigest() != full_sha):
+                self._write_json({
+                    "ok": False,
+                    "error": "blob_digest_mismatch",
+                    "message": "served bytes do not match the requested digest",
+                    "digest": digest,
+                }, 502)
+                return
+            try:
+                fh = file_path.open("rb")
+            except OSError:
+                self._write_json({
+                    "ok": False,
+                    "error": "blob_fetch_failed",
+                    "message": "blob hook returned no readable file",
+                    "digest": digest,
+                }, 503)
+                return
+            with fh:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(size))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Blob-Sha256", full_sha)
+                self.send_header(
+                    "X-Blob-Cache", "hit" if result.get("cache_hit") else "miss")
+                self.end_headers()
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+            return
         # GET /v1/workspaces/<ws>/artifacts[/<id>[/meta]] — workspace-scoped
         # artifact serving (klanker#218, wave 25-05). Same auth boundary as
         # every other /v1/workspaces/<ws>/* read: bearer secret, web cookie
@@ -5559,6 +5721,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(400, f"invalid workspace id: {ws_ref!r}")
                 return
             from .artifacts import (
+                ArtifactFetchError,
                 artifact_public_meta,
                 list_workspace_artifacts,
                 resolve_workspace_artifact,
@@ -5590,7 +5753,16 @@ class TurnHandler(BaseHTTPRequestHandler):
                     return
                 self._write_json({"ok": True, "artifact": meta}, 200)
                 return
-            resolved = resolve_workspace_artifact(ws, artifact_id)
+            try:
+                resolved = resolve_workspace_artifact(ws, artifact_id)
+            except ArtifactFetchError as exc:
+                self._write_json({
+                    "ok": False,
+                    "error": exc.code,
+                    "message": str(exc),
+                    "artifact": artifact_id,
+                }, exc.status)
+                return
             if resolved is None:
                 self.send_error(404, "unknown artifact")
                 return
