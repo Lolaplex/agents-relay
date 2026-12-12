@@ -382,12 +382,28 @@ def redeem_device(hub_url: str, credential: str, *, label: str = "",
     local_host_id, local_label = _local_host_identity()
     eff_label = label.strip() or local_label
     eff_host_id = client_host_id.strip() or local_host_id
+    body_out = {"token": credential.strip(),
+                "code": credential.strip(),
+                "label": eff_label,
+                "client_host_id": eff_host_id}
+    # DID wave D2 (#330): pairing v2 — present this device's did:key plus
+    # a signature over the pair credential. The pair code becomes owner
+    # approval of THIS key; without the private key an intercepted code
+    # cannot redeem. Key generation is idempotent and host-only (D1).
+    try:
+        from .devicekeys import (
+            ensure_device_key, pair_proof_message, sign_device)
+
+        device_did = ensure_device_key()
+        if device_did:
+            body_out["pubkey"] = device_did
+            body_out["pair_sig"] = sign_device(
+                pair_proof_message(credential.strip(), device_did))
+    except Exception as exc:  # noqa: BLE001 - keyless legacy redeem (grace)
+        log.warning("device key unavailable, redeeming legacy v1: %s", exc)
     req = urllib.request.Request(
         f"{base}/v1/pair/redeem",
-        data=json.dumps({"token": credential.strip(),
-                         "code": credential.strip(),
-                         "label": eff_label,
-                         "client_host_id": eff_host_id}).encode(),
+        data=json.dumps(body_out).encode(),
         headers=headers,
         method="POST",
     )
@@ -862,6 +878,8 @@ class ChannelClient:
         self.on_hello = None  # fn(payload) — reconnect catch-up trigger
         self.on_approval = None  # fn(kind, payload) — approval mirror/decision
         self.on_revoked = None  # fn() — fires once on hub-side revocation
+        self._nonce = ""
+        self._nonce_at = 0.0
 
     def _persist_seq(self, force: bool = False) -> None:
         """Flush the resume cursor so a restart replays only the tail."""
@@ -879,12 +897,66 @@ class ChannelClient:
 
     # -- wire -----------------------------------------------------------
 
+    def _keyauth_headers(self) -> dict[str, str]:
+        """DID wave D2 (#330): nonce + signature proof of the device key.
+
+        Best-effort during the grace window — a pre-D2 hub without
+        /v1/hub/keyauth answers 404 and the client falls back to the
+        legacy bearer-only connect (loud deprecation hub-side)."""
+        try:
+            from .devicekeys import (
+                ensure_device_key, keyauth_message, sign_device)
+        except Exception:  # noqa: BLE001 - agents-keys missing: grace
+            return {}
+        try:
+            did = ensure_device_key()
+        except Exception:  # noqa: BLE001
+            return {}
+        if not did:
+            return {}
+        now = time.monotonic()
+        # getattr: test doubles occasionally bypass __init__.
+        nonce = getattr(self, "_nonce", "")
+        nonce_at = float(getattr(self, "_nonce_at", 0.0) or 0.0)
+        if not nonce or (now - nonce_at) > 90.0:
+            try:
+                req = urllib.request.Request(
+                    f"{self.hub_url}/v1/hub/keyauth",
+                    data=json.dumps(
+                        {"device_id": self.device_id}).encode(),
+                    headers={"Content-Type": "application/json",
+                             "User-Agent": "agents-relay/device"},
+                    method="POST")
+                resp = urllib.request.urlopen(req, timeout=10)
+                try:
+                    body = json.loads(resp.read())
+                finally:
+                    resp.close()
+                if body.get("ok") and body.get("nonce"):
+                    self._nonce = str(body["nonce"])
+                    self._nonce_at = now
+            except Exception:  # noqa: BLE001 - old hub or offline: grace
+                return {}
+        nonce = getattr(self, "_nonce", "")
+        if not nonce:
+            return {}
+        try:
+            sig = sign_device(keyauth_message(self.device_id, nonce))
+        except Exception:  # noqa: BLE001
+            return {}
+        return {
+            "X-Device-Nonce": nonce,
+            "X-Device-Sig": sig,
+            "X-Device-Pubkey": did,
+        }
+
     def _headers(self) -> dict[str, str]:
         tok = hub_token(self.hub_id)
         return {
             "Authorization": f"Bearer {tok}",
             "X-Device-Id": self.device_id,
             "User-Agent": "agents-relay/device",
+            **self._keyauth_headers(),
         }
 
     def _mark_revoked(self) -> None:

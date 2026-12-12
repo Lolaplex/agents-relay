@@ -363,6 +363,7 @@ def _proxy_allowed(ctx: dict, rid: str = "", rest: str = "",
 _WS_MEMBER_ALWAYS = frozenset({
     "/v1/hub/stream", "/v1/hub/send", "/v1/hub/lease", "/v1/hub/leases",
     "/v1/auth/status", "/health", "/v1/pair/redeem", "/v1/providers",
+    "/v1/hub/keyauth",
 })
 _WS_MEMBER_TURN = frozenset({
     "/v1/turn", "/v1/chat/stream", "/v1/stream",
@@ -734,24 +735,102 @@ def _owner_sync_on_host_redeem(device_id: str) -> None:
         log.warning("owner sync_hosts update failed (pairing continues): %s", exc)
 
 
+_KEYAUTH_GRACE_WARNED: set = set()
+
+
+def _check_device_keyauth(handler: BaseHTTPRequestHandler, did: str) -> str:
+    """DID wave D2 (#330) challenge-response: X-Device-Nonce + X-Device-Sig
+    prove possession of the registered device key. Returns the key-authed
+    device_id or ''. A legacy row with no registered key yet ADOPTS the
+    presented pubkey on first proof (migration mint, loud in the log)."""
+    nonce = (handler.headers.get("X-Device-Nonce") or "").strip()
+    sig = (handler.headers.get("X-Device-Sig") or "").strip()
+    if not did or not nonce or not sig:
+        return ""
+    from .devicekeys import (
+        check_nonce, keyauth_message, verify_did_signature)
+    from .devices import apply_device_key, load_devices
+
+    meta = load_devices().get(did)
+    if meta is None or not check_nonce(did, nonce):
+        return ""
+    registered = str(meta.get("pubkey_did") or "")
+    message = keyauth_message(did, nonce)
+    if registered:
+        if verify_did_signature(registered, message, sig):
+            return did
+        log.warning(
+            "keyauth REFUSED for %s: signature does not match the "
+            "registered device key", did)
+        return ""
+    # Migration path: legacy bearer-paired row without key material. The
+    # presented pubkey must be the signing key; adoption additionally
+    # requires the bearer credential to check out (done by the caller —
+    # keyauth alone never adopts onto an unauthenticated device row).
+    presented = (handler.headers.get("X-Device-Pubkey") or "").strip()
+    if presented.startswith("did:key:z") and verify_did_signature(
+            presented, message, sig):
+        return f"adopt:{presented}"
+    return ""
+
+
 def _check_device(handler: BaseHTTPRequestHandler) -> str:
-    """Device-channel auth: Bearer device_token + X-Device-Id (agents-relay#40).
+    """Device-channel auth: Bearer device_token + X-Device-Id (agents-relay#40),
+    or DID key proof (X-Device-Nonce + X-Device-Sig, agents-relay#330).
 
     Returns the authenticated device_id or ''. The relay master secret also
-    passes (operator/admin path)."""
+    passes (operator/admin path). Grace parallel operation: bearer-only
+    devices keep working during the migration window with loud deprecation
+    warnings; a valid key proof alone also authenticates."""
     auth_header = (handler.headers.get("Authorization") or "").strip()
     bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    from .channel import device_id_from_headers
+    from .devices import device_id_for_token, verify_device
+
+    did_hdr = device_id_from_headers(handler)
+    key_proof = _check_device_keyauth(handler, did_hdr)
+    adopt_did = ""
+    if key_proof.startswith("adopt:"):
+        adopt_did = key_proof[len("adopt:"):]
+        key_proof = ""
+    bearer_did = ""
     if bearer:
         expected = getattr(handler, "relay_secret", "") or ""
         if expected and hmac.compare_digest(bearer.encode("utf-8"), expected.encode("utf-8")):
             return "__admin__"
-        from .channel import device_id_from_headers
-        from .devices import device_id_for_token, verify_device
+        if did_hdr and verify_device(did_hdr, bearer):
+            bearer_did = did_hdr
+        else:
+            bearer_did = device_id_for_token(bearer)
+    if adopt_did and bearer_did and bearer_did == did_hdr:
+        # Migration mint: bearer proves device ownership, the signature
+        # proves key possession — adopt the key onto the row, loud.
+        from .devices import apply_device_key
 
-        did = device_id_from_headers(handler)
-        if did and verify_device(did, bearer):
-            return did
-        return device_id_for_token(bearer)
+        apply_device_key(did_hdr, adopt_did)
+        return did_hdr
+    if key_proof:
+        return key_proof
+    if bearer_did:
+        from .devices import load_devices
+
+        meta = load_devices().get(bearer_did) or {}
+        has_key = bool(meta.get("pubkey_did") or "")
+        if bearer_did not in _KEYAUTH_GRACE_WARNED:
+            _KEYAUTH_GRACE_WARNED.add(bearer_did)
+            if has_key:
+                log.warning(
+                    "DEPRECATED bearer-only channel auth for device %s — a "
+                    "device key is registered; key proof will be required "
+                    "after the grace window (cutover is a later DID card)",
+                    bearer_did)
+            else:
+                log.warning(
+                    "DEPRECATED bearer-only channel auth for legacy device "
+                    "%s — no device key registered yet; the next keyauth-"
+                    "capable connect adopts one (DID wave D1/D2 grace)",
+                    bearer_did)
+        return bearer_did
     return ""
 
 
@@ -2329,6 +2408,42 @@ class TurnHandler(BaseHTTPRequestHandler):
             if status_tag != "ok" or entry is None:
                 self._write_json({"ok": False, "error": "invalid or expired pairing code"}, 401)
                 return
+            # DID wave D2 (agents-relay#330): pairing v2 — the joining
+            # device presents its did:key pubkey plus a signature over
+            # the pair credential. An intercepted pair code without the
+            # matching private key is worthless: the proof is verified
+            # before any credential is minted. Redeems without a pubkey
+            # are the legacy v1 path — still accepted during the grace
+            # window, but loud.
+            presented_did = str(body.get("pubkey") or "").strip()
+            pair_sig = str(body.get("pair_sig") or "").strip()
+            if entry["mode"] in ("remote", "ws"):
+                if presented_did:
+                    if not presented_did.startswith("did:key:z"):
+                        self._write_json(
+                            {"ok": False, "error": "pubkey must be a did:key"}, 400)
+                        return
+                    from .devicekeys import (
+                        pair_proof_message, verify_did_signature)
+
+                    if not pair_sig or not verify_did_signature(
+                            presented_did,
+                            pair_proof_message(cred, presented_did),
+                            pair_sig):
+                        log.warning(
+                            "pair redeem REFUSED: key proof invalid for %s "
+                            "(code knowledge without the private key is worthless)",
+                            self.address_string())
+                        self._write_json(
+                            {"ok": False,
+                             "error": "invalid device key proof"}, 403)
+                        return
+                else:
+                    log.warning(
+                        "DEPRECATED pair redeem v1 (no device pubkey) from %s — "
+                        "bearer-only device credentials are in the grace window; "
+                        "upgrade the joining device for key identity",
+                        self.address_string())
             cfg = self._cfg()
             if entry["mode"] == "web":
                 if not web_enabled(cfg):
@@ -2391,6 +2506,10 @@ class TurnHandler(BaseHTTPRequestHandler):
                         # identity; older rows minted before client_host_id
                         # are healed in place without rotating credentials.
                         update_device(did, label=label, host_id=device_host_id)
+                        if presented_did:
+                            from .devices import apply_device_key
+
+                            apply_device_key(did, presented_did)
                         ws_grant_hook(did, ws_id, granted_by)
                         from .devices import add_allowlist
 
@@ -2455,6 +2574,13 @@ class TurnHandler(BaseHTTPRequestHandler):
                             {"ok": False,
                              "error": "device credential no longer valid"}, 403)
                         return
+                    if presented_did:
+                        # Re-pair key rotation: the fresh owner-minted pair
+                        # code is the approval; apply_device_key marks any
+                        # replaced key revoked-in-registry (D2, #330).
+                        from .devices import apply_device_key
+
+                        apply_device_key(did, presented_did)
                     if (updated.get("role") or current_role) == "host":
                         _owner_sync_on_host_redeem(did)
                     self._write_json(
@@ -2487,6 +2613,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                     host_id=device_host_id,
                     role="ws_member" if entry["mode"] == "ws" else "host",
                     allowlist=[ws_id] if entry["mode"] == "ws" else None,
+                    pubkey_did=presented_did,
                 )
             except Exception as exc:  # noqa: BLE001
                 self._write_json(
@@ -2553,6 +2680,30 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             _emit_relay_event("remote.changed", {"action": "upsert", "id": row.get("id", "")})
             self._write_json({"ok": True, "remote": row}, 200)
+            return
+        if path == "/v1/hub/keyauth":
+            # DID wave D2 (#330): mint a short-lived in-memory nonce
+            # challenge for a device. Grants nothing by itself — the
+            # device signs the nonce and presents the proof on channel
+            # connect/send. Unauthenticated like /v1/pair/redeem.
+            body = self._read_json()
+            if body is None:
+                return
+            device_id = str(body.get("device_id") or "").strip()
+            if not device_id:
+                self._write_json(
+                    {"ok": False, "error": "device_id required"}, 400)
+                return
+            from .devices import load_devices
+            from .devicekeys import mint_nonce
+
+            if device_id not in load_devices():
+                # No oracle: unknown devices get a well-formed refusal,
+                # never a usable nonce tied to nothing.
+                self._write_json(
+                    {"ok": False, "error": "unknown device"}, 404)
+                return
+            self._write_json({"ok": True, **mint_nonce(device_id)}, 200)
             return
         if path == "/v1/hub/send":
             # Upstream batch from a connected device (agents-relay#40).
@@ -6463,6 +6614,15 @@ def serve_http(
     handler.config = effective_cfg
     server.relay_url = bound_url  # type: ignore[attr-defined]
     server.relay_url_explicit = bool(config.relay_url)  # type: ignore[attr-defined]
+    # DID wave D1 (agents-relay#329): the serving host idempotently owns
+    # an ed25519 device key from first serve boot — host-only under
+    # <host>/keys/, never auto-rotated, loud on first mint. Never fatal.
+    try:
+        from .devicekeys import ensure_device_key
+
+        ensure_device_key()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("device key ensure failed (DID grace continues): %s", exc)
     boot_env = dict(os.environ)
     if on_bound is not None:
         on_bound()
