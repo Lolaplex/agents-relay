@@ -191,7 +191,8 @@ HTTP secret headers supported: `X-Relay-Secret`, `Relay-Secret`, `X-Gateway-Secr
 | `/v1/ws/invite` | POST | Mint a ws-scoped invite code (device-token auth + owner check) |
 | `/v1/hub/stream` | GET | Per-device SSE downlink (`?since=` resume) |
 | `/v1/hub/send` | POST | Batched upstream envelopes |
-| `/v1/hub/devices`, `/v1/hub/devices/<id>` | GET, DELETE | List / revoke paired devices |
+| `/v1/hub/devices`, `/v1/hub/devices/<id>` | GET, DELETE | List / revoke paired devices (operator-only) |
+| `/v1/hub/devices/<id>/role` | GET | One device role only (`{"role": ...}`, 404 unknown); paired-device tokens including `ws_member` may read this narrow proof |
 | `/v1/hub/lease`, `/v1/hub/leases` | POST, GET | Session run-lock acquire/renew/release + snapshot (one live run per ws+session) |
 | `/v1/hub/connect`, `/v1/hub/links`, `/v1/hub/links/<id>` | POST, GET, DELETE | Live hub-link management (admin-only, klanker hooks) |
 | `/v1/workspaces/<ws>/hosts` | GET | Member presence + active leases for the host picker |

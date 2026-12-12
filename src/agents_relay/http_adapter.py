@@ -533,6 +533,13 @@ def _ws_member_gate(ctx: dict, method: str, path: str,
         return "remote proxy is denied to workspace guests"
     if path.startswith("/v1/remotes"):
         return "remote proxy is denied to workspace guests"
+    # Device-role lookup is deliberately visible to ws_member tokens too:
+    # it returns exactly {"role": ...} for one already-addressed device,
+    # with no registry metadata beyond what share behavior already reveals.
+    if (method == "GET" and len(parts) == 6 and parts[1] == "v1"
+            and parts[2] == "hub" and parts[3] == "devices"
+            and parts[4] and parts[5] == "role"):
+        return ""
     if path.startswith("/v1/approvals"):
         return ""
     if path.startswith("/v1/notifications"):
@@ -5247,6 +5254,30 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(401, "unauthorized")
                 return
             self._write_json(_hub_peers_payload(), 200)
+            return
+        device_role_parts = path.split("/")
+        if (len(device_role_parts) == 6 and device_role_parts[1] == "v1"
+                and device_role_parts[2] == "hub"
+                and device_role_parts[3] == "devices"
+                and device_role_parts[4]
+                and device_role_parts[5] == "role"):
+            # Narrow workspace-share role proof (klanker#284): unlike the
+            # full registry list, any paired device token may read
+            # this one field. ws_member tokens are allowed too — the
+            # answer carries only the role string, never label/host_id,
+            # allowlist, presence, or token material, and role is already
+            # inferable from whether fleet-share behavior admits a device.
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            from .devices import load_devices
+
+            meta = load_devices().get(device_role_parts[4])
+            if meta is None:
+                self.send_error(404, "unknown device")
+                return
+            self._write_json(
+                {"role": str(meta.get("role") or "host")}, 200)
             return
         if path == "/v1/hub/devices":
             if not _check_secret(self, self.relay_secret, query_params,

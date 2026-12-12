@@ -419,6 +419,36 @@ class TestChannelWire(unittest.TestCase):
             headers={"Authorization": "Bearer expected"})
         self.assertEqual(st, 401)
 
+    def test_device_role_endpoint_is_narrow_and_device_accessible(self):
+        """Paired devices may resolve one role without reading the admin
+        device list. ws_member tokens may call it too: the answer is only
+        the role string (no label/host/allowlist/token metadata), which a
+        workspace guest can already infer from share behavior."""
+        res = self._redeem_device()
+        client = devices.mint_device(device_id="clientdev", role="client")
+        guest = devices.mint_device(
+            device_id="guestdev", role="ws_member", allowlist=["ws-a"])
+
+        for token in (res["token"], guest["device_token"]):
+            st, body = self.srv.req(
+                "GET", f"/v1/hub/devices/{client['device_id']}/role",
+                headers={"Authorization": f"Bearer {token}"})
+            self.assertEqual(st, 200)
+            self.assertEqual(body, {"role": "client"})
+
+        st, body = self.srv.req(
+            "GET", f"/v1/hub/devices/{res['device_id']}/role",
+            headers={"Authorization": "Bearer expected"})
+        self.assertEqual(st, 200)
+        self.assertEqual(body, {"role": "host"})
+        st, _ = self.srv.req(
+            "GET", "/v1/hub/devices/neverpaired/role",
+            headers={"Authorization": f"Bearer {res['token']}"})
+        self.assertEqual(st, 404)
+        st, _ = self.srv.req(
+            "GET", f"/v1/hub/devices/{res['device_id']}/role")
+        self.assertEqual(st, 401)
+
     def test_devices_list_and_revoke(self):
         res = self._redeem_device()
         did = res["device_id"]
