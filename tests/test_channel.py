@@ -752,22 +752,40 @@ class TestChannelE2E(unittest.TestCase):
 
     def test_ws_share_frames_route_to_handler(self):
         """ws:announce/ws:revoke upstream frames reach the ws handler
-        (klanker#145 ws-share control plane)."""
+        (klanker#145 ws-share control plane). The relay is payload-opaque:
+        klanker#276 metadata keys must pass through unfiltered."""
         hub = channel.hub()
         got = []
+        metadata = {
+            "ws": "w1", "owner": "dX",
+            "default_host": "dX",
+            "repos": [{"slug": "org/app", "url": "git@h:org/app.git",
+                       "checkout_mode": "worktree"}],
+            "execution": {"owner": "dX", "failover": "standby",
+                          "lease_sec": 90},
+            "default_persona": "builder",
+            "isolation": "container",
+        }
         hub.set_ws_handler(lambda did, k, p: got.append((did, k, p)))
         try:
             hub.handle_upstream("dX", [
-                {"kind": "ws:announce",
-                 "payload": {"ws": "w1", "owner": "dX"}},
+                {"kind": "ws:announce", "payload": dict(metadata)},
                 {"kind": "ws:revoke", "payload": {"ws": "w1"}},
             ])
         finally:
             hub.set_ws_handler(None)
         self.assertEqual(got, [
-            ("dX", "ws:announce", {"ws": "w1", "owner": "dX"}),
+            ("dX", "ws:announce", metadata),
             ("dX", "ws:revoke", {"ws": "w1"}),
         ])
+        # Downstream fan-out is equally opaque: no key allowlist sits in
+        # the relay envelope path.
+        link = hub.link_for("dY")
+        self.assertGreaterEqual(
+            hub.publish("dY", "ws:announce", dict(metadata)), 0)
+        downstream = link.queue.get_nowait()
+        self.assertEqual(downstream["kind"], "ws:announce")
+        self.assertEqual(downstream["payload"], metadata)
 
     def test_e2e_presence_list(self):
         did = self._connect_client()
