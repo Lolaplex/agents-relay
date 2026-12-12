@@ -177,43 +177,189 @@ def _stamp_owner_did(host, user, did: str) -> None:
         log.warning("owner did stamping failed: %s", exc)
 
 
-def _adopt_hub_owner(hub_uid: str, hub_did: str) -> None:
-    """Adopt the hub's owner user id locally after a host-role redeem.
+_OWNER_ADOPT_LOCK = threading.Lock()
 
-    Only a fresh/empty local owner store is switched over (no memory
-    content, no store.db ops); a store with real content keeps its local
-    uid with a loud warning — merging is future work. Everything here is
-    best-effort: pairing must never fail because adoption did."""
+
+def local_owner_hello_payload() -> dict[str, object]:
+    """Self-reported owner identity for one channel ``hello`` frame.
+
+    ``owner_fresh`` uses the exact fail-closed freshness semantics of
+    :func:`_user_store_is_fresh`.  When the local host cannot be resolved the
+    payload deliberately carries an empty uid (the peer ignores it) and a
+    non-fresh flag rather than guessing."""
+    blank: dict[str, object] = {
+        "owner_user": "", "owner_did": "", "owner_fresh": False}
+    try:
+        from agents_workspace import Host
+
+        host = Host.from_env()
+        ensure_fn = getattr(host, "ensure_owner_user", None)
+        if not callable(ensure_fn):
+            return blank
+        user = ensure_fn()
+        uid = str(getattr(user, "id", "") or "").strip()
+        if not uid:
+            return blank
+        return {
+            "owner_user": uid,
+            "owner_did": str(getattr(user, "did", "") or "").strip(),
+            "owner_fresh": bool(_user_store_is_fresh(user)),
+        }
+    except Exception as exc:  # noqa: BLE001 - hello must never kill the channel
+        log.warning("local owner hello payload unavailable: %s", exc)
+        return blank
+
+
+def _adopt_owner_identity(
+    peer_uid: str,
+    peer_did: str,
+    *,
+    peer_fresh: bool | None,
+    spoke_side: bool,
+    peer_label: str = "peer",
+) -> dict[str, object]:
+    """Direction-neutral owner-user convergence primitive.
+
+    The caller supplies the peer's self-reported freshness.  Rules:
+
+    - same uid: no move; stamp a missing DID only;
+    - exactly one side content-bearing: the empty side adopts the content
+      side's uid (in either direction);
+    - neither side content-bearing: only the spoke side adopts the hub uid;
+    - two different content-bearing uids: no automatic write, ``conflict``.
+
+    ``peer_fresh=None`` is the legacy pair-time shape (the redeem response
+    predates freshness signalling).  It is treated as potentially
+    content-bearing for permission to adopt, but never as proof of a
+    both-content conflict.  The function never raises: pairing/channel
+    liveness is more important than identity metadata.
+    """
+    peer_uid = str(peer_uid or "").strip()
+    peer_did = str(peer_did or "").strip()
+    result: dict[str, object] = {
+        "action": "ignored",
+        "reason": "no-peer-owner",
+        "local_uid": "",
+        "peer_uid": peer_uid,
+        "adopted_uid": "",
+        "local_fresh": None,
+        "peer_fresh": peer_fresh,
+        "spoke_side": bool(spoke_side),
+    }
+    if not peer_uid:
+        return result
     try:
         from agents_workspace import Host
     except ImportError:
-        return
-    try:
-        host = Host.from_env()
-        ensure_fn = getattr(host, "ensure_owner_user", None)
-        set_owner_fn = getattr(host, "set_owner_user", None)
-        if not (callable(ensure_fn) and callable(set_owner_fn)):
-            return
-        local = ensure_fn()
-        local_uid = str(getattr(local, "id", "") or "").strip()
-        if not local_uid:
-            return
-        if local_uid == hub_uid:
-            _stamp_owner_did(host, local, hub_did)
-            return
-        if not _user_store_is_fresh(local):
-            log.warning(
-                "hub owner user %s differs from local owner %s and the local "
-                "user store has content — keeping local uid (no merge; "
-                "conflict resolution is future work)", hub_uid, local_uid)
-            return
-        set_owner_fn(hub_uid)
-        adopted = ensure_fn()  # resolves + lazily initializes the hub uid
-        _stamp_owner_did(host, adopted, hub_did)
-        log.info("adopted hub owner user %s (local %s was fresh)",
-                 hub_uid, local_uid)
-    except Exception as exc:  # noqa: BLE001 - adoption never fails pairing
-        log.warning("owner user adoption failed (pairing continues): %s", exc)
+        result["reason"] = "workspace-unavailable"
+        return result
+    with _OWNER_ADOPT_LOCK:
+        try:
+            host = Host.from_env()
+            ensure_fn = getattr(host, "ensure_owner_user", None)
+            set_owner_fn = getattr(host, "set_owner_user", None)
+            if not (callable(ensure_fn) and callable(set_owner_fn)):
+                result["reason"] = "owner-api-unavailable"
+                return result
+            local = ensure_fn()
+            local_uid = str(getattr(local, "id", "") or "").strip()
+            result["local_uid"] = local_uid
+            if not local_uid:
+                result["reason"] = "no-local-owner"
+                return result
+            if local_uid == peer_uid:
+                _stamp_owner_did(host, local, peer_did)
+                result.update({"action": "none", "reason": "same-owner"})
+                return result
+
+            local_fresh = bool(_user_store_is_fresh(local))
+            result["local_fresh"] = local_fresh
+            should_adopt = False
+            adopt_reason = ""
+            if local_fresh:
+                if peer_fresh is False or peer_fresh is None:
+                    should_adopt = True
+                    adopt_reason = "adopt-content-peer"
+                elif spoke_side:
+                    should_adopt = True
+                    adopt_reason = "both-empty-spoke-adopts"
+                else:
+                    result.update({
+                        "action": "none",
+                        "reason": "both-empty-hub-waits",
+                    })
+            elif peer_fresh is True:
+                result.update({
+                    "action": "none",
+                    "reason": "peer-empty-peer-adopts",
+                })
+            elif peer_fresh is False:
+                result.update({
+                    "action": "conflict",
+                    "reason": "both-content-conflict",
+                })
+                log.warning(
+                    "owner user conflict: %s owner %s differs from local "
+                    "owner %s and both user stores have content — keeping "
+                    "local uid (no automatic merge)", peer_label, peer_uid,
+                    local_uid)
+            else:  # legacy pair-time shape: peer freshness unknown
+                result.update({
+                    "action": "none",
+                    "reason": "peer-fresh-unknown",
+                })
+                log.warning(
+                    "%s owner user %s differs from local owner %s and the "
+                    "local user store has content — keeping local uid "
+                    "(no merge; freshness unknown until channel hello)",
+                    peer_label, peer_uid, local_uid)
+
+            if not should_adopt:
+                return result
+            try:
+                set_owner_fn(peer_uid)
+                adopted = ensure_fn()  # resolves + lazily initializes the uid
+            except Exception as exc:  # noqa: BLE001 - invalid peer ids fail closed
+                result.update({
+                    "action": "ignored",
+                    "reason": f"adoption-error: {exc}",
+                })
+                log.warning(
+                    "owner user adoption from %s failed (identity unchanged): %s",
+                    peer_label, exc)
+                return result
+            _stamp_owner_did(host, adopted, peer_did)
+            result.update({
+                "action": "adopted",
+                "reason": adopt_reason,
+                "adopted_uid": peer_uid,
+            })
+            log.info(
+                "adopted %s owner user %s (local %s was fresh; rule=%s)",
+                peer_label, peer_uid, local_uid, adopt_reason)
+            return result
+        except Exception as exc:  # noqa: BLE001 - adoption never fails pairing/channel
+            result.update({
+                "action": "ignored",
+                "reason": f"error: {exc}",
+            })
+            log.warning("owner user adoption failed (channel continues): %s", exc)
+            return result
+
+
+def _adopt_hub_owner(hub_uid: str, hub_did: str) -> None:
+    """Legacy pair-time owner adoption hook.
+
+    Redeem responses do not carry freshness, so this delegates with
+    ``peer_fresh=None``: fresh local stores still converge exactly as they
+    did before channel hellos, while content-bearing local stores keep their
+    uid and wait for the every-connect hello exchange to classify the peer.
+    """
+    _adopt_owner_identity(
+        hub_uid, hub_did,
+        peer_fresh=None,
+        spoke_side=True,
+        peer_label="hub")
 
 
 def redeem_device(hub_url: str, credential: str, *, label: str = "",
@@ -312,10 +458,14 @@ def connect_hub(hub_url: str, credential: str, *, label: str = "",
         or urllib.parse.urlparse(base).hostname
         or hub_id
     )
+    device_role = str(
+        res.get("role")
+        or ("ws_member" if res.get("mode") == "ws" else "host"))
     rows[hub_id] = {
         "hub_url": base,
         "device_id": device_id,
         "label": resolved_hub_label,
+        "role": device_role,
         "last_seq": int(prev_row.get("last_seq") or 0),
         "connected_at": int(time.time()),
     }
@@ -667,6 +817,10 @@ class ChannelClient:
         self.hub_id = hub_id
         self.hub_url = row["hub_url"]
         self.device_id = row["device_id"]
+        # Rows written before role bookkeeping are owner-fleet host links;
+        # fail open for those legacy rows, while newly minted ws_member
+        # invite links never volunteer owner-plane identity upstream.
+        self.device_role = str(row.get("role") or "host")
         self.last_seq = int(row.get("last_seq") or 0)
         self.cfg = config or RelayConfig.from_env()
         self._outbox: "queue.Queue[dict]" = queue.Queue(maxsize=512)
@@ -797,6 +951,16 @@ class ChannelClient:
         # Read timeout > server heartbeat (25s): a half-open TCP would
         # otherwise block read1 forever and look "connected" while dead.
         resp = urllib.request.urlopen(req, timeout=90)
+        # One upstream identity hello per successful (re)connect.  This is
+        # deliberately after urlopen() succeeds: failed connects must not
+        # queue repeated control frames into the retry backlog.  ws_member
+        # invite links are workspace guests and never volunteer owner-plane
+        # identity; legacy rows without a role default to host above.
+        if self.device_role == "host":
+            try:
+                self.send("hello", local_owner_hello_payload())
+            except Exception as exc:  # noqa: BLE001 - control hello never kills the stream
+                log.warning("upstream owner hello enqueue failed: %s", exc)
         buf = b""
         try:
             while not self._stop.is_set():

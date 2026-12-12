@@ -423,6 +423,29 @@ class TestHttpIngress(_Base):
         finally:
             channel.hub().set_user_op_handler(None)
 
+    def test_ws_member_hello_over_http_never_reaches_owner_handler(self):
+        """hello is outside USER_KINDS, so HTTP ingress does not 403 the
+        batch; the authoritative role gate inside handle_upstream must drop
+        it before klanker's convergence hook."""
+        guest = self._mint("ws_member", allowlist=["default"])
+        got = []
+        channel.hub().set_hello_handler(lambda did, p: got.append((did, p)))
+        try:
+            st, body = self.srv.req(
+                "POST", "/v1/hub/send",
+                {"msgs": [
+                    {"kind": "presence", "payload": {"ok": True}},
+                    {"kind": "hello", "payload": {
+                        "owner_user": "u_spoof", "owner_did": "",
+                        "owner_fresh": False}},
+                ]},
+                headers=_auth(guest))
+            self.assertEqual(st, 200)
+            self.assertEqual(body["malformed"], 1)
+            self.assertEqual(got, [])
+        finally:
+            channel.hub().set_hello_handler(None)
+
 
 class TestPairingOwnerPropagation(_Base):
     """Redeem responses carry owner_user/owner_did for host pairings only."""
@@ -732,6 +755,213 @@ class TestUserStoreFreshness(_Base):
         finally:
             conn.close()
         self.assertTrue(cc._user_store_is_fresh(local))
+
+
+class TestOwnerHelloWire(_Base):
+    """Owner-identity hello routing: host-role control plane only."""
+
+    def test_upstream_hello_routes_to_registered_handler_for_host_device(self):
+        hub = channel.hub()
+        host_dev = self._mint("host")
+        got = []
+        hub.set_hello_handler(lambda did, p: got.append((did, p)))
+        payload = {"owner_user": "u_owner", "owner_did": "did:example:o",
+                   "owner_fresh": False}
+        out = hub.handle_upstream(host_dev["device_id"], [
+            {"kind": "hello", "payload": payload},
+        ])
+        self.assertEqual(out["malformed"], 0)
+        self.assertEqual(got, [(host_dev["device_id"], payload)])
+
+    def test_upstream_hello_from_non_host_is_ignored(self):
+        hub = channel.hub()
+        got = []
+        hub.set_hello_handler(lambda did, p: got.append((did, p)))
+        for dev in (
+                self._mint("client"),
+                self._mint("ws_member", allowlist=["default"])):
+            out = hub.handle_upstream(dev["device_id"], [
+                {"kind": "hello", "payload": {
+                    "owner_user": "u_spoof", "owner_did": "",
+                    "owner_fresh": False}},
+            ])
+            self.assertEqual(out["malformed"], 1)
+        out = hub.handle_upstream("dev-ghost", [
+            {"kind": "hello", "payload": {
+                "owner_user": "u_spoof", "owner_did": "",
+                "owner_fresh": False}},
+        ])
+        self.assertEqual(out["malformed"], 1)
+        self.assertEqual(got, [])
+
+    def test_upstream_hello_without_handler_is_inert_but_valid(self):
+        """Older/minimal hub integrations may ignore hello; the frame itself
+        is well-formed control traffic and must not poison a batch."""
+        hub = channel.hub()
+        host_dev = self._mint("host")
+        out = hub.handle_upstream(host_dev["device_id"], [
+            {"kind": "hello", "payload": {"owner_user": "u_owner"}},
+        ])
+        self.assertEqual(out["malformed"], 0)
+        self.assertEqual(out["acked"], 0)
+
+    def test_read_stream_enqueues_one_upstream_hello_per_successful_connect(self):
+        import agents_relay.channel_client as cc
+
+        _store_hubs({"hub1": {
+            "hub_url": "http://hub.example",
+            "device_id": "dev-host",
+            "label": "test",
+            "role": "host",
+            "last_seq": 0,
+            "connected_at": 1,
+        }})
+
+        class _ClosedStream:
+            def read1(self, _n):
+                return b""
+
+            def close(self):
+                pass
+
+        client = ChannelClient("hub1", config=_cfg())
+        with patch.object(cc.urllib.request, "urlopen",
+                          side_effect=lambda *a, **kw: _ClosedStream()):
+            list(client._read_stream())
+            list(client._read_stream())
+        got = []
+        while not client._outbox.empty():
+            got.append(client._outbox.get_nowait())
+        self.assertEqual([m["kind"] for m in got], ["hello", "hello"])
+        for msg in got:
+            self.assertIn("owner_user", msg["payload"])
+            self.assertIn("owner_fresh", msg["payload"])
+
+    def test_read_stream_enqueues_no_owner_hello_for_ws_member_link(self):
+        import agents_relay.channel_client as cc
+
+        _store_hubs({"hub1": {
+            "hub_url": "http://hub.example",
+            "device_id": "dev-guest",
+            "label": "test",
+            "role": "ws_member",
+            "last_seq": 0,
+            "connected_at": 1,
+        }})
+
+        class _ClosedStream:
+            def read1(self, _n):
+                return b""
+
+            def close(self):
+                pass
+
+        client = ChannelClient("hub1", config=_cfg())
+        with patch.object(cc.urllib.request, "urlopen",
+                          side_effect=lambda *a, **kw: _ClosedStream()):
+            list(client._read_stream())
+        self.assertTrue(client._outbox.empty())
+
+    def test_connect_hub_persists_ws_member_role_for_hello_suppression(self):
+        """The spoke-side credential kind is the only local evidence that a
+        link is a workspace guest; losing it would volunteer owner identity
+        upstream on every reconnect."""
+        import agents_relay.channel_client as cc
+
+        _store_hubs({})
+        fake_redeem = lambda *a, **kw: {
+            "ok": True, "mode": "ws", "host_id": "hubx",
+            "device_id": "dev-guest", "token": "", "ws": "default"}
+        with patch.object(cc, "redeem_device", fake_redeem):
+            row = cc.connect_hub("http://hub.example", "PAIRCODE")
+        self.assertEqual(row["role"], "ws_member")
+        self.assertEqual(cc._load_hubs()["hubx"]["role"], "ws_member")
+
+
+class TestOwnerHelloOverHttp(_Base):
+    """Loopback wire shape: downstream owner fields + once-per-connect upstream hello."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.srv = _Srv(_cfg())
+        self.client = None
+
+    def tearDown(self) -> None:
+        if self.client is not None:
+            self.client.stop()
+        self.srv.close()
+        super().tearDown()
+
+    def _start_client(self, dev, on_hello):
+        did = dev["device_id"]
+        _store_hubs({"hub1": {
+            "hub_url": f"http://{self.srv.host}:{self.srv.port}",
+            "device_id": did,
+            "label": "test",
+            "role": str(dev.get("role") or "host"),
+            "last_seq": 0,
+            "connected_at": int(time.time()),
+        }})
+        write_secret(_secret_key("hub1"), dev["device_token"], scope="host")
+        self.client = ChannelClient("hub1", config=_cfg(relay_port=self.srv.port))
+        self.client.on_hello = on_hello
+        t = threading.Thread(target=self.client.run_forever, daemon=True)
+        t.start()
+        return did
+
+    @staticmethod
+    def _wait_for(predicate, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_host_hello_roundtrip_owner_fields_and_single_upstream_hello(self):
+        # Resolve the owner before the simultaneous downstream/upstream
+        # hello paths run; this loopback shares one Host dir between the
+        # hub and device sides, so lazy first-mint would otherwise race.
+        Host.from_env().ensure_owner_user()
+        host_dev = self._mint("host")
+        downstream, upstream = [], []
+        channel.hub().set_hello_handler(
+            lambda did, p: upstream.append((did, p)))
+        did = self._start_client(host_dev, downstream.append)
+
+        self.assertTrue(self._wait_for(lambda: bool(downstream)))
+        self.assertTrue(self._wait_for(lambda: bool(upstream)))
+        time.sleep(0.25)
+        self.assertEqual(len(upstream), 1)
+        self.assertEqual(upstream[0][0], did)
+
+        down = downstream[0]
+        up = upstream[0][1]
+        for payload in (down, up):
+            self.assertIn("owner_user", payload)
+            self.assertIn("owner_did", payload)
+            self.assertIn("owner_fresh", payload)
+            self.assertIsInstance(payload["owner_user"], str)
+            self.assertIsInstance(payload["owner_did"], str)
+            self.assertIsInstance(payload["owner_fresh"], bool)
+        owner = Host.from_env().owner_user_id(create=False)
+        self.assertEqual(down["owner_user"], owner)
+        self.assertEqual(up["owner_user"], owner)
+
+    def test_ws_member_downstream_hello_omits_owner_identity_and_upstream_is_ignored(self):
+        guest = self._mint("ws_member", allowlist=["default"])
+        downstream, upstream = [], []
+        channel.hub().set_hello_handler(
+            lambda did, p: upstream.append((did, p)))
+        self._start_client(guest, downstream.append)
+
+        self.assertTrue(self._wait_for(lambda: bool(downstream)))
+        time.sleep(0.35)
+        self.assertEqual(upstream, [])
+        down = downstream[0]
+        self.assertNotIn("owner_user", down)
+        self.assertNotIn("owner_did", down)
+        self.assertNotIn("owner_fresh", down)
 
 
 class TestClientDispatch(_Base):
