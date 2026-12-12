@@ -181,6 +181,7 @@ class ChannelHub:
         self._ws_handler = None
         self._connect_handler = None
         self._approval_handler = None
+        self._hello_handler = None
         self._presence: dict[str, dict[str, Any]] = {}
 
     # -- link lifecycle -------------------------------------------------
@@ -380,6 +381,16 @@ class ChannelHub:
         device named in ``payload["device"]`` — the hub just routes."""
         self._approval_handler = fn
 
+    def set_hello_handler(self, fn) -> None:
+        """fn(device_id, payload) receives upstream host-device ``hello``.
+
+        Owner-identity convergence is application policy (klanker), not
+        relay routing policy.  The relay only authenticates the frame's
+        host-role boundary and delivers it to this optional hook; without a
+        hook the control frame is inert, preserving old-hub behavior.
+        """
+        self._hello_handler = fn
+
     def handle_upstream(self, device_id: str, msgs: list[dict[str, Any]]) -> dict[str, Any]:
         """Device POSTed envelopes: route rpc-res to pending calls, ack ops,
         forward ops to other devices (allowlist-filtered upstream)."""
@@ -404,6 +415,24 @@ class ChannelHub:
                         q.put_nowait(payload)
                     except queue.Full:
                         pass
+            elif kind == "hello":
+                # Owner identity is host-fleet control state.  Unlike
+                # ordinary presence/hello noise it must never be influenced
+                # by ws_member guests, client devices, unknown rows, or an
+                # unreadable registry.  The HTTP ingress does not reject
+                # hello batches (hello is not a user-plane data frame), so
+                # this is the authoritative upstream gate.
+                if not _device_is_host(device_id):
+                    log.warning(
+                        "upstream hello from non-host device %s — ignored",
+                        device_id)
+                    malformed += 1
+                    continue
+                if self._hello_handler is not None:
+                    try:
+                        self._hello_handler(device_id, payload)
+                    except Exception:  # noqa: BLE001 - app policy must not kill transport
+                        log.exception("channel hello handler failed")
             elif kind == "op":
                 acked += 1
                 if self._op_handler is not None:
@@ -581,6 +610,25 @@ def _device_is_host(device_id: str) -> bool:
         return False
 
 
+def _owner_hello_fields(device_id: str) -> dict[str, Any]:
+    """Owner identity additive fields for a downstream host-device hello.
+
+    ws_member/client devices receive the original minimal hello shape: the
+    owner user id/DID is owner-fleet control identity, not workspace-guest
+    metadata.  Resolution errors fail closed to an empty uid rather than
+    blocking the channel stream.
+    """
+    if not _device_is_host(device_id):
+        return {}
+    try:
+        from .channel_client import local_owner_hello_payload
+
+        return dict(local_owner_hello_payload())
+    except Exception as exc:  # noqa: BLE001 - hello transport must survive metadata failure
+        log.warning("owner hello fields unavailable: %s", exc)
+        return {"owner_user": "", "owner_did": "", "owner_fresh": False}
+
+
 def _filter_replay_for_role(device_id: str,
                             msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Re-check the CURRENT registry role at replay time for user-plane
@@ -711,9 +759,11 @@ def handle_hub_stream(handler: BaseHTTPRequestHandler, device_id: str,
             for msg in replay:
                 handler.wfile.write(_fmt_sse(msg))
             handler.wfile.flush()
-        handler.wfile.write(_fmt_sse(envelope(
-            "hello", {"device_id": device_id, "generation": link.generation,
-                      "seq": link.seq})))
+        hello_payload = {"device_id": device_id,
+                         "generation": link.generation,
+                         "seq": link.seq}
+        hello_payload.update(_owner_hello_fields(device_id))
+        handler.wfile.write(_fmt_sse(envelope("hello", hello_payload)))
         handler.wfile.flush()
         _emit_device_event("device.connected", device_id,
                            {"device_id": device_id})
