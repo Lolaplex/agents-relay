@@ -767,6 +767,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     config = RelayConfig.from_env()
+    # DID wave D1 (agents-relay#329): every host idempotently owns an
+    # ed25519 device key from first serve boot — host-only under
+    # <host>/keys/, never auto-rotated, loud on first mint.
+    try:
+        from .devicekeys import ensure_device_key
+
+        ensure_device_key()
+    except Exception as exc:  # noqa: BLE001 - key must never block serving
+        log.warning("device key ensure failed (DID grace continues): %s", exc)
     server = serve_http(config)
     bound_url = str(getattr(server, "relay_url", "") or "").strip()
     if bound_url:

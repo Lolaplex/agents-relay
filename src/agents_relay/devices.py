@@ -58,7 +58,9 @@ _cache: dict = {"key": "", "mtime_ns": -2, "rows": {}}
 def _copy_rows(rows: dict) -> dict:
     """Deep copy — the allowlist list must never be shared by reference."""
     return {
-        k: {**v, "allowlist": list(v.get("allowlist") or [])}
+        k: {**v,
+            "allowlist": list(v.get("allowlist") or []),
+            "revoked_keys": list(v.get("revoked_keys") or [])}
         for k, v in rows.items()
     }
 
@@ -99,6 +101,10 @@ def load_devices() -> dict:
                     "created_at": meta.get("created_at") or 0,
                     "last_seen": meta.get("last_seen") or 0,
                     "allowlist": list(meta.get("allowlist") or []),
+                    # DID wave D1 (#329): tolerant reads — rows minted
+                    # before key identity simply carry no key material.
+                    "pubkey_did": str(meta.get("pubkey_did") or ""),
+                    "revoked_keys": list(meta.get("revoked_keys") or []),
                 }
         _cache["mtime_ns"] = mtime
         _cache["rows"] = out
@@ -114,9 +120,57 @@ def _store(rows: dict) -> None:
     _cache["rows"] = {}
 
 
+def apply_device_key(device_id: str, pubkey_did: str) -> str:
+    """DID wave D1/D2 key registry transitions for ``pubkey_did``.
+
+    Returns ``"adopted"`` (first key for a legacy row), ``"rotated"``
+    (a different key replaced the registered one — the old did is
+    appended to ``revoked_keys``, field-only marking; enforcement is D4),
+    ``"unchanged"``, or ``""`` when nothing was applied. Loud in the log
+    on every transition. Owner approval for a rotation is the pair-code
+    redeem the caller just completed — this helper never judges policy.
+    """
+    import logging
+
+    did = (device_id or "").strip()
+    new_key = (pubkey_did or "").strip()
+    if not did or not new_key or not new_key.startswith("did:key:z"):
+        return ""
+    log = logging.getLogger("agents_relay.devices")
+    with _LOCK:
+        rows = load_devices()
+        meta = rows.get(did)
+        if meta is None:
+            return ""
+        current = str(meta.get("pubkey_did") or "")
+        if current == new_key:
+            return "unchanged"
+        if not current:
+            meta["pubkey_did"] = new_key
+            rows[did] = meta
+            _store(rows)
+            log.warning(
+                "DEVICE KEY ADOPTED for %s: did %s now pins this device "
+                "identity (migration from bearer-only credentials)", did, new_key)
+            return "adopted"
+        revoked = list(meta.get("revoked_keys") or [])
+        if current not in revoked:
+            revoked.append(current)
+        meta["pubkey_did"] = new_key
+        meta["revoked_keys"] = revoked
+        rows[did] = meta
+        _store(rows)
+        log.warning(
+            "DEVICE KEY ROTATED for %s: did %s replaces %s — old key marked "
+            "revoked in registry (owner-approved re-pair; enforcement is D4)",
+            did, new_key, current)
+        return "rotated"
+
+
 def mint_device(device_id: str = "", *, label: str = "", host_id: str = "",
                 role: str = "host",
-                allowlist: list[str] | None = None) -> dict:
+                allowlist: list[str] | None = None,
+                pubkey_did: str = "") -> dict:
     """Mint a device row + vault token. Re-minting the same id rotates the
     token (re-pair flow) and keeps label/role/allowlist unless overridden.
 
@@ -145,8 +199,13 @@ def mint_device(device_id: str = "", *, label: str = "", host_id: str = "",
         "created_at": prev.get("created_at") or int(time.time()),
         "last_seen": 0,
             "allowlist": allowlist if allowlist is not None else prev.get("allowlist", []),
+            "pubkey_did": str(prev.get("pubkey_did") or ""),
+            "revoked_keys": list(prev.get("revoked_keys") or []),
         }
         _store(rows)
+    if pubkey_did:
+        apply_device_key(did, pubkey_did)
+        rows = load_devices()
     return {"device_id": did, "device_token": token,
             "label": rows[did]["label"], "role": rows[did]["role"],
             "created_at": rows[did]["created_at"]}
@@ -260,6 +319,9 @@ def list_public() -> list[dict]:
          # ws-share pills need the allowlist client-side (agents-relay#45)
          "allowlist": list(m.get("allowlist") or []),
          "created_at": m["created_at"], "last_seen": m["last_seen"],
+         # Public key material is safe to disclose — never the private key.
+         "pubkey_did": str(m.get("pubkey_did") or ""),
+         "has_revoked_keys": bool(m.get("revoked_keys") or []),
          "has_token": bool(_read_secret(did))}
         for did, m in sorted(load_devices().items())
     ]
