@@ -1063,14 +1063,25 @@ def _workspace_text(chat_id: int, arg: str) -> str:
             return str(exc)
         return f"workspace {target} archived ({out.name})"
     if head == "new":
-        new_id, _, new_label = label.partition(" ")
+        # Universal minting (board #263): the text after "new" is the
+        # workspace LABEL — free-form, never the id; the id is minted.
+        new_label = label.strip()
         try:
-            created = create_workspace(label=new_label.strip(), ws_id=new_id.strip())
+            created = create_workspace(label=new_label)
         except Exception as exc:
             return f"create failed: {exc}"
         _set_chat_pref(chat_id, "ws", created.id)
         _set_chat_pref(chat_id, "persona", "")
-        return f"workspace: {created.id} (created)\npersona: {created.default_persona or 'default'}"
+        label_line = (
+            f"label: {created.label}\n"
+            if created.label and created.label != created.id
+            else ""
+        )
+        return (
+            f"workspace: {created.id} (created)\n"
+            f"{label_line}"
+            f"persona: {created.default_persona or 'default'}"
+        )
     if head == "serve":
         _set_chat_pref(chat_id, "ws", "")
         _set_chat_pref(chat_id, "persona", "")

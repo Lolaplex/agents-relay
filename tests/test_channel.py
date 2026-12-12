@@ -870,6 +870,16 @@ class TestWsMemberScope(unittest.TestCase):
         st, _ = self.srv.req("GET", "/v1/personas?workspace=ws-a",
                              headers=self.auth)
         self.assertEqual(st, 403)
+        # Model picks are persistent owner-plane execution state, not a guest
+        # surface. Guests may still send explicit per-turn provider/model fields
+        # subject to the stricter turn gate, but they never mutate pick memory.
+        st, _ = self.srv.req("GET", "/v1/model?workspace=ws-a",
+                             headers=self.auth)
+        self.assertEqual(st, 403)
+        st, _ = self.srv.req(
+            "POST", "/v1/remote/dev-other/v1/model",
+            {"workspace": "ws-a", "provider": "echo"}, headers=self.auth)
+        self.assertEqual(st, 403)
         # approval decisions are operator-only
         st, _ = self.srv.req("POST", "/v1/approvals/a1", {"allow": True},
                              headers=self.auth)
@@ -889,11 +899,18 @@ class TestWsMemberScope(unittest.TestCase):
         cfg = _cfg(relay_port=self.srv.port)
         for denied in ("/v1/remote/dev-x/v1/pair/create",
                        "/v1/approvals/a1",
-                       "/v1/pair/redeem?x=1",
-                       "/v1/model"):
+                       "/v1/pair/redeem?x=1"):
             frames = list(_rpc_http(
                 {"req": {"method": "GET", "path": denied}}, cfg))
             self.assertEqual(frames[0].get("status"), 403, denied)
+        # /v1/model is intentionally outside the target-side pivot denylist:
+        # remote pick reads/writes must reach the execution host. It still runs
+        # through the normal loopback relay auth path rather than a special
+        # unauthenticated channel shortcut.
+        with patch("agents_relay.client._resolve_loopback_secret", return_value="expected"):
+            frames = list(_rpc_http(
+                {"req": {"method": "GET", "path": "/v1/model"}}, cfg))
+        self.assertEqual(frames[0].get("status"), 200, frames)
 
     def test_rpc_http_keeps_query_after_normalization(self):
         from agents_relay.channel_client import _rpc_http

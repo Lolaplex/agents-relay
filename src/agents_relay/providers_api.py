@@ -6,18 +6,21 @@ defaults, ``AGENTS_PROVIDERS_DIR``, env-dropped ACP manifests) are
 ``source=env`` and read-only through this API — env-managed rows must be
 changed on the host, never silently shadowed by a file.
 
-Session picks live in ``<host>/clients/sessions.json`` — the web mirror of
-the telegram per-chat model pref. Favorites live in
+Session/user picks live in ``<host>/clients/sessions.json`` — host-local
+execution state, never synced workspace config. Favorites live in
 ``<host>/clients/favorites.json`` so every surface on this host sees the
 same stars.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -219,6 +222,117 @@ def _effective_base_url(row: dict[str, Any]) -> str:
     ).strip().rstrip("/")
 
 
+# Discovery cache schema version. v1 caches carry only id strings; v2 adds a
+# ``names`` map with the human-readable titles OpenRouter-style endpoints
+# advertise. v1 entries are treated as due so they refresh once into v2.
+MODELS_CACHE_VERSION = 2
+
+# Mirrored from ``runner.providers`` — the harness fetch discards the ``name``
+# field, so the relay keeps its own detailed variant here rather than
+# re-fetching. Same URL/key resolution, byte caps and secret-free error shapes.
+MODELS_RESPONSE_MAX_BYTES = 4 * 1024 * 1024
+MODELS_MAX_COUNT = 1000
+MODEL_NAME_MAX_CHARS = 120
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _canonical_base_url(url: str) -> str:
+    base = str(url or "").rstrip("/")
+    suffix = "/chat/completions"
+    if base.endswith(suffix):
+        base = base[: -len(suffix)]
+    return base
+
+
+def _manifest_headers(row: dict[str, Any]) -> dict[str, str]:
+    """Optional static HTTP headers from a provider manifest (e.g. anthropic-version)."""
+    raw = row.get("headers")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            continue
+        name = k.strip()
+        val = v.strip()
+        if not name or not val or "\r" in name or "\n" in name or "\r" in val or "\n" in val:
+            continue
+        if name.lower() in ("authorization", "content-type", "host", "content-length"):
+            continue
+        out[name] = val
+    return out
+
+
+def _clean_model_name(value: Any) -> str:
+    """Bounded printable display name — network input, never trusted blindly."""
+    if not isinstance(value, str):
+        return ""
+    return _CONTROL_CHARS.sub("", value).strip()[:MODEL_NAME_MAX_CHARS]
+
+
+def fetch_openai_compat_models_detailed(
+    row: dict[str, Any], timeout: float = 8
+) -> list[dict[str, str]]:
+    """Fetch ``[{"id", "name"}]`` entries from an OpenAI-compatible ``GET /models``.
+
+    Mirror of ``runner.providers.fetch_openai_compat_models`` that keeps the
+    human-readable ``name`` OpenRouter advertises beside the id instead of
+    discarding it. ``name`` is empty when the endpoint does not send one.
+    Errors deliberately carry status/shape detail only — never response
+    bodies or credentials."""
+    base_url = _effective_base_url(row)
+    if not base_url:
+        raise RuntimeError("provider base URL required (url env or manifest url)")
+    url = f"{_canonical_base_url(base_url)}/models"
+    from agents_workspace import resolve_secret
+
+    key = resolve_secret(row.get("key_env") or "LLM_API_KEY") or str(
+        row.get("api_key") or ""
+    )
+    headers = _manifest_headers(row)
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    http_req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(http_req, timeout=timeout) as resp:
+            chunks = bytearray()
+            while len(chunks) <= MODELS_RESPONSE_MAX_BYTES:
+                chunk = resp.read(min(65536, MODELS_RESPONSE_MAX_BYTES + 1 - len(chunks)))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+            body = bytes(chunks)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"provider models request failed with HTTP {e.code}") from e
+    except (TimeoutError, urllib.error.URLError) as e:
+        raise RuntimeError("provider models request failed") from e
+    if len(body) > MODELS_RESPONSE_MAX_BYTES:
+        raise RuntimeError("provider models response exceeds 4 MiB cap")
+    try:
+        data = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise RuntimeError("provider models response is not valid JSON") from e
+    rows = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        raise RuntimeError("provider models response is not OpenAI shape: missing data list")
+    models: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for entry in rows:
+        model_id = entry.get("id") if isinstance(entry, dict) else None
+        if not isinstance(model_id, str):
+            raise RuntimeError(
+                "provider models response is not OpenAI shape: data entries require string id"
+            )
+        if model_id in seen:
+            continue
+        seen.add(model_id)
+        name = entry.get("name") if isinstance(entry, dict) else None
+        models.append({"id": model_id, "name": _clean_model_name(name)})
+        if len(models) >= MODELS_MAX_COUNT:
+            break
+    return models
+
+
 def read_models_cache(name: str, base_url: str) -> dict[str, Any]:
     """Cache entry for ``name`` — ignored entirely when the base URL changed."""
     path = provider_models_cache_path(name)
@@ -251,8 +365,16 @@ def merge_models(
 
 
 def _cache_due(cache: dict[str, Any], now: float) -> bool:
-    """True when the cache is missing/stale — 1h after success, 15min backoff after error."""
+    """True when the cache is missing/stale — 1h after success, 15min backoff
+    after error. Entries older than the current schema version (v1 lacks the
+    ``names`` map) are due once so they re-read with names where available."""
     if not cache:
+        return True
+    try:
+        version = int(cache.get("version") or 0)
+    except (TypeError, ValueError):
+        version = 0
+    if version < MODELS_CACHE_VERSION:
         return True
     ts = float(cache.get("ts") or 0)
     err_ts = float(cache.get("error_ts") or 0)
@@ -267,10 +389,29 @@ def _safe_models_error(exc: BaseException) -> str:
     return str(exc).strip()[:200] or "model discovery failed"
 
 
+def _normalize_discovered(models: list[Any] | None) -> tuple[list[str], dict[str, str]]:
+    """``(ids, names)`` from detailed ``{"id", "name"}`` entries; plain strings
+    normalize nameless so tests/hand-written fixtures can mock bare id lists."""
+    ids: list[str] = []
+    names: dict[str, str] = {}
+    for item in models or []:
+        if isinstance(item, dict):
+            mid = str(item.get("id") or "").strip()
+            nm = str(item.get("name") or "").strip()
+        else:
+            mid, nm = str(item).strip(), ""
+        if not mid:
+            continue
+        ids.append(mid)
+        if nm:
+            names[mid] = nm
+    return ids, names
+
+
 def _write_models_cache(
     name: str,
     base_url: str,
-    models: list[str] | None = None,
+    models: list[Any] | None = None,
     error: str = "",
 ) -> None:
     path = provider_models_cache_path(name)
@@ -283,7 +424,7 @@ def _write_models_cache(
     if error:
         # Preserve the last good list beside the error metadata.
         entry = {
-            "version": 1,
+            "version": MODELS_CACHE_VERSION,
             "provider": name,
             "base_url": base_url,
             "ts": float(existing.get("ts") or 0),
@@ -291,14 +432,22 @@ def _write_models_cache(
             "error": error[:200],
             "error_ts": now,
         }
+        existing_names = existing.get("names")
+        if isinstance(existing_names, dict) and existing_names:
+            entry["names"] = {
+                str(k): str(v) for k, v in existing_names.items() if str(v).strip()
+            }
     else:
+        ids, names = _normalize_discovered(models)
         entry = {
-            "version": 1,
+            "version": MODELS_CACHE_VERSION,
             "provider": name,
             "base_url": base_url,
             "ts": now,
-            "models": [str(m) for m in models or []],
+            "models": ids,
         }
+        if names:
+            entry["names"] = names
     write_json_atomic(path, entry)
 
 
@@ -346,9 +495,7 @@ def refresh_provider_models(name: str, force: bool = False) -> dict[str, Any]:
     if not force and not _cache_due(cache, time.time()):
         return cache
     try:
-        from runner.providers import fetch_openai_compat_models
-
-        models = fetch_openai_compat_models(row, timeout=8)
+        models = fetch_openai_compat_models_detailed(row, timeout=8)
     except Exception as exc:  # noqa: BLE001 - error detail is cache metadata
         _write_models_cache(name, base_url, error=_safe_models_error(exc))
     else:
@@ -487,6 +634,20 @@ def provider_rows(
                 row["models"] = merge_models(
                     cache.get("models") or [], manual, raw.get("model")
                 )
+                # Human-readable discovery titles keyed by exact model id —
+                # additive wire field, older clients ignore it. Keys outside
+                # the merged list (evicted upstream models) stay in the cache
+                # but never on the wire.
+                cache_names = cache.get("names")
+                if isinstance(cache_names, dict) and cache_names:
+                    merged_ids = set(row["models"])
+                    row_names = {
+                        str(k): str(v)
+                        for k, v in cache_names.items()
+                        if str(k) in merged_ids and str(v).strip()
+                    }
+                    if row_names:
+                        row["model_names"] = row_names
                 if cache.get("ts"):
                     row["models_ts"] = cache["ts"]
                 if cache.get("error"):
@@ -892,8 +1053,39 @@ def probe_provider(config: Any, name: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Session-scoped model picks + favorites (<host>/clients, web mirror of
+# User/session-scoped model picks + favorites (<host>/clients, web mirror of
 # telegram chat prefs).
+#
+# sessions.json schema v2::
+#
+#   {
+#     "version": 2,
+#     "sessions": {
+#       "<sid>": {
+#         "pick": {"provider": "...", "model": "...", "options": {}, "ts": 0},
+#         "users": {"<uid>": {"provider": "...", "model": "...", "options": {}, "ts": 0}}
+#       }
+#     },
+#     "users": {
+#       "<uid>": {"provider": "...", "model": "...", "options": {}, "ts": 0, "session": "<sid>"}
+#     }
+#   }
+#
+# ``pick`` is the legacy userless session row. v1 files were flat
+# ``{<sid>: {provider, model, ts}}`` and migrate into that slot on the first
+# read/write. ``users`` is the cross-session recency ledger for exactly one
+# most-recent pick per user on this execution host. It is intentionally not
+# workspace-scoped: a user's latest selection follows that user into another
+# session even when the legacy workspace fallback would differ. Rows are
+# host-local by design: workspace config may sync, execution state does not.
+
+SESSION_PICKS_VERSION = 2
+EXECUTION_OPTION_KEYS = ("reasoning", "acp_mode", "thought_level", "speed")
+_EXEC_OPTION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_REASONING_LEVELS = frozenset({"off", "low", "medium", "high"})
+_USER_ID_RE = re.compile(r"^u_[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
+_PICK_UNSET = object()
+_PICK_LOCK = threading.RLock()
 
 
 def _clients_file(filename: str) -> Path:
@@ -905,43 +1097,354 @@ def _clients_file(filename: str) -> Path:
         return Path.home() / ".agents" / "clients" / filename
 
 
-def session_pick(session: str) -> dict[str, str]:
-    sid = session.strip()
-    if not sid:
-        return {"provider": "", "model": ""}
-    data = read_json(_clients_file("sessions.json")) or {}
-    row = data.get(sid)
+def clean_execution_options(raw: Any) -> dict[str, str]:
+    """Validate one complete execution-options object.
+
+    Unknown keys and malformed values are loud wire errors: silently dropping
+    an option would make the UI believe a choice survived when it did not.
+    ``reasoning=auto`` means absence of an override and is normalized away.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ProviderError(400, "options must be an object")
+    unknown = sorted(str(k) for k in raw if k not in EXECUTION_OPTION_KEYS)
+    if unknown:
+        raise ProviderError(400, f"unknown execution option: {unknown[0]}")
+    out: dict[str, str] = {}
+    for key in EXECUTION_OPTION_KEYS:
+        value = raw.get(key)
+        if value is None or value == "":
+            continue
+        if not isinstance(value, str):
+            raise ProviderError(400, f"invalid options.{key}: expected string")
+        clean = value.strip()
+        if not clean:
+            continue
+        if key == "reasoning":
+            if clean == "auto":
+                continue
+            if clean not in _REASONING_LEVELS:
+                raise ProviderError(400, f"invalid options.reasoning: {clean!r}")
+        elif not _EXEC_OPTION_RE.fullmatch(clean):
+            raise ProviderError(400, f"invalid options.{key}: {clean!r}")
+        out[key] = clean
+    return out
+
+
+def _stored_options(row: dict[str, Any]) -> dict[str, str]:
+    """Best-effort options read for host-local state (corrupt keys drop, never fail reads)."""
+    raw = row.get("options")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key in EXECUTION_OPTION_KEYS:
+        value = raw.get(key)
+        if not isinstance(value, str):
+            continue
+        clean = value.strip()
+        if key == "reasoning":
+            if clean in _REASONING_LEVELS:
+                out[key] = clean
+        elif clean and _EXEC_OPTION_RE.fullmatch(clean):
+            out[key] = clean
+    return out
+
+
+def _clean_pick_row(row: Any) -> dict[str, Any] | None:
     if not isinstance(row, dict):
-        return {"provider": "", "model": ""}
-    return {
-        "provider": str(row.get("provider") or ""),
-        "model": str(row.get("model") or ""),
+        return None
+    provider = str(row.get("provider") or "").strip()
+    if not provider:
+        return None
+    out: dict[str, Any] = {
+        "provider": provider,
+        "model": str(row.get("model") or "").strip(),
     }
+    try:
+        ts = float(row.get("ts") or 0)
+    except (TypeError, ValueError):
+        ts = 0.0
+    if ts:
+        out["ts"] = ts
+    options = _stored_options(row)
+    if options:
+        out["options"] = options
+    return out
 
 
-def set_session_pick(session: str, provider: str, model: str) -> dict[str, str]:
+def _pick_wire(row: dict[str, Any] | None, scope: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {"provider": "", "model": "", "options": {}}
+    if row:
+        out["provider"] = str(row.get("provider") or "")
+        out["model"] = str(row.get("model") or "")
+        out["options"] = dict(row.get("options") or {})
+        if row.get("ts"):
+            out["ts"] = row["ts"]
+    if scope:
+        out["scope"] = scope
+    return out
+
+
+def _load_session_picks() -> dict[str, Any]:
+    raw = read_json(_clients_file("sessions.json")) or {}
+    if not isinstance(raw, dict):
+        raw = {}
+    if raw.get("version") == SESSION_PICKS_VERSION:
+        sessions = raw.get("sessions") if isinstance(raw.get("sessions"), dict) else {}
+        users = raw.get("users") if isinstance(raw.get("users"), dict) else {}
+        return {"version": SESSION_PICKS_VERSION, "sessions": dict(sessions), "users": dict(users)}
+    # v1 compatibility: the file was directly keyed by session id.
+    sessions: dict[str, Any] = {}
+    for sid, row in raw.items():
+        if isinstance(row, dict):
+            sessions[str(sid)] = {"pick": dict(row)}
+    return {"version": SESSION_PICKS_VERSION, "sessions": sessions, "users": {}}
+
+
+def _write_session_picks(data: dict[str, Any]) -> None:
+    write_json_atomic(_clients_file("sessions.json"), {
+        "version": SESSION_PICKS_VERSION,
+        "sessions": data.get("sessions") or {},
+        "users": data.get("users") or {},
+    })
+
+
+def _session_entry(data: dict[str, Any], sid: str) -> dict[str, Any]:
+    sessions = data.setdefault("sessions", {})
+    entry = sessions.get(sid)
+    if not isinstance(entry, dict):
+        entry = {}
+        sessions[sid] = entry
+    return entry
+
+
+def _legacy_session_row(entry: dict[str, Any]) -> dict[str, Any] | None:
+    row = _clean_pick_row(entry.get("pick"))
+    if row is not None:
+        return row
+    # Defensive read for hand-migrated/corrupt rows that kept v1 keys inline.
+    return _clean_pick_row(entry)
+
+
+def _user_pick_row(data: dict[str, Any], uid: str) -> dict[str, Any] | None:
+    return _clean_pick_row((data.get("users") or {}).get(uid))
+
+
+def _options_for_write(
+    prior: dict[str, Any] | None,
+    provider: str,
+    model: str,
+    options: Any,
+) -> dict[str, str]:
+    if options is not _PICK_UNSET:
+        return clean_execution_options(options)
+    # Legacy clients do not know the options field. Rewriting the exact same
+    # provider/model must not erase a newer client's execution options; a real
+    # model/provider change starts clean instead of leaking ACP knobs across
+    # providers.
+    if (
+        prior
+        and str(prior.get("provider") or "") == provider
+        and str(prior.get("model") or "") == model
+    ):
+        return dict(prior.get("options") or {})
+    return {}
+
+
+def resolve_pick_user(ref: str = "") -> str:
+    """Resolve the wire ``user`` selector to a canonical user-plane id.
+
+    Empty/web/local means the host owner. Explicit ids resolve through the
+    initialized user registry (including aliases). A well-formed ``u_*`` id is
+    accepted even before the user plane has materialized it on this execution
+    host — user-store replication is asynchronous, while this key is only a
+    host-local pick partition. Anything else is a loud 400. The selector is
+    not cryptographic identity proof: callers already need relay/device auth,
+    and pick rows only partition execution preferences inside that trust
+    boundary.
+    """
+    clean = str(ref or "").strip()
+    try:
+        from agents_workspace import Host
+
+        host = Host.from_env()
+    except Exception as exc:  # noqa: BLE001 - host resolution is required state
+        raise ProviderError(500, f"host user registry unavailable: {exc}") from exc
+    if clean in ("", "web", "local"):
+        try:
+            uid = host.owner_user_id(create=True)
+        except Exception as exc:  # noqa: BLE001
+            raise ProviderError(500, f"host owner user unavailable: {exc}") from exc
+        if not uid:
+            raise ProviderError(500, "host owner user unavailable")
+        return uid
+    try:
+        return str(host.resolve_user(clean, create=False).id)
+    except Exception:
+        if _USER_ID_RE.fullmatch(clean):
+            return clean
+        raise ProviderError(400, f"unknown user: {clean}") from None
+
+
+def user_pick(user: str) -> dict[str, Any]:
+    uid = user.strip()
+    if not uid:
+        return _pick_wire(None)
+    with _PICK_LOCK:
+        data = _load_session_picks()
+        row = _user_pick_row(data, uid)
+    return _pick_wire(row, "user" if row else "")
+
+
+def session_pick(session: str, user: str = "") -> dict[str, Any]:
+    """Stored pick for one session/user in resolution order.
+
+    Order: session+user → legacy userless session → user recency ledger.
+    Userless callers read only the legacy userless row; per-user rows never
+    bleed into an unauthenticated/anonymous execution context. Workspace and
+    env fallback are route-level concerns because they need the workspace
+    object and relay config respectively.
+    """
+    sid = session.strip()
+    uid = user.strip()
+    if not sid:
+        return _pick_wire(None)
+    with _PICK_LOCK:
+        data = _load_session_picks()
+        entry = (data.get("sessions") or {}).get(sid)
+        if not isinstance(entry, dict):
+            entry = {}
+        if uid:
+            users = entry.get("users") if isinstance(entry.get("users"), dict) else {}
+            row = _clean_pick_row(users.get(uid))
+            if row is not None:
+                return _pick_wire(row, "session_user")
+        row = _legacy_session_row(entry)
+        if row is not None:
+            return _pick_wire(row, "session")
+        if uid:
+            row = _user_pick_row(data, uid)
+            if row is not None:
+                return _pick_wire(row, "user")
+    return _pick_wire(None)
+
+
+def set_session_pick(
+    session: str,
+    provider: str,
+    model: str,
+    user: str = "",
+    options: Any = _PICK_UNSET,
+) -> dict[str, Any]:
     sid = session.strip()
     if not sid:
         raise ProviderError(400, "session is required")
     provider = provider.strip()
     if not provider:
         raise ProviderError(400, "provider is required")
-    path = _clients_file("sessions.json")
-    data = read_json(path) or {}
-    data[sid] = {"provider": provider, "model": model.strip(), "ts": time.time()}
-    write_json_atomic(path, data)
-    return {"provider": provider, "model": model.strip()}
+    model = model.strip()
+    uid = user.strip()
+    with _PICK_LOCK:
+        data = _load_session_picks()
+        entry = _session_entry(data, sid)
+        now = time.time()
+        if uid:
+            users = entry.get("users") if isinstance(entry.get("users"), dict) else {}
+            prior = _clean_pick_row(users.get(uid)) or _user_pick_row(data, uid)
+            opts = _options_for_write(prior, provider, model, options)
+            row: dict[str, Any] = {"provider": provider, "model": model, "ts": now}
+            if opts:
+                row["options"] = opts
+            users[uid] = row
+            entry["users"] = users
+            data.setdefault("users", {})[uid] = {**row, "session": sid}
+        else:
+            prior = _legacy_session_row(entry)
+            opts = _options_for_write(prior, provider, model, options)
+            row = {"provider": provider, "model": model, "ts": now}
+            if opts:
+                row["options"] = opts
+            entry["pick"] = row
+            for legacy_key in ("provider", "model", "ts", "options"):
+                entry.pop(legacy_key, None)
+        _write_session_picks(data)
+    return _pick_wire(row)
 
 
-def clear_session_pick(session: str) -> dict[str, str]:
+def set_user_pick(
+    user: str,
+    provider: str,
+    model: str,
+    session: str = "",
+    options: Any = _PICK_UNSET,
+) -> dict[str, Any]:
+    """Write the cross-session recency row without a session override."""
+    uid = user.strip()
+    if not uid:
+        raise ProviderError(400, "user is required")
+    provider = provider.strip()
+    if not provider:
+        raise ProviderError(400, "provider is required")
+    model = model.strip()
+    with _PICK_LOCK:
+        data = _load_session_picks()
+        users = data.setdefault("users", {})
+        prior = _clean_pick_row(users.get(uid))
+        opts = _options_for_write(prior, provider, model, options)
+        row: dict[str, Any] = {"provider": provider, "model": model, "ts": time.time()}
+        if opts:
+            row["options"] = opts
+        if session.strip():
+            row["session"] = session.strip()
+        users[uid] = row
+        _write_session_picks(data)
+    return _pick_wire(row)
+
+
+def clear_session_pick(session: str, user: str = "") -> dict[str, Any]:
+    """Clear the session override only; the user's recency ledger survives.
+
+    A user-scoped clear also removes the migrated legacy userless row for that
+    session. Legacy rows were shared before user keying existed, so keeping one
+    alive would make the user's clear ineffective.
+    """
     sid = session.strip()
     if not sid:
         raise ProviderError(400, "session is required")
-    path = _clients_file("sessions.json")
-    data = read_json(path) or {}
-    data.pop(sid, None)
-    write_json_atomic(path, data)
-    return {"provider": "", "model": ""}
+    uid = user.strip()
+    with _PICK_LOCK:
+        data = _load_session_picks()
+        sessions = data.get("sessions") or {}
+        entry = sessions.get(sid)
+        if isinstance(entry, dict):
+            if uid:
+                users = entry.get("users") if isinstance(entry.get("users"), dict) else {}
+                users.pop(uid, None)
+                if users:
+                    entry["users"] = users
+                else:
+                    entry.pop("users", None)
+                entry.pop("pick", None)
+            else:
+                entry.pop("pick", None)
+            for legacy_key in ("provider", "model", "ts", "options"):
+                entry.pop(legacy_key, None)
+            if not entry:
+                sessions.pop(sid, None)
+        _write_session_picks(data)
+    return _pick_wire(None)
+
+
+def clear_user_pick(user: str) -> dict[str, Any]:
+    uid = user.strip()
+    if not uid:
+        raise ProviderError(400, "user is required")
+    with _PICK_LOCK:
+        data = _load_session_picks()
+        (data.get("users") or {}).pop(uid, None)
+        _write_session_picks(data)
+    return _pick_wire(None)
 
 
 def get_favorites() -> list[dict[str, str]]:

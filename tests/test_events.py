@@ -103,6 +103,9 @@ class TestEventsSSE(unittest.TestCase):
                     self.assertIn(b": connected", first_line)
 
                     api = HTTPConnection(srv.host, srv.port, timeout=3)
+                    # board #263: a caller-supplied id is never honored as
+                    # the workspace id; the server mints it. Read the minted
+                    # id back from the response.
                     payload = json.dumps({"id": "ws-live", "label": "Live"}).encode("utf-8")
                     api.request(
                         "POST",
@@ -114,8 +117,11 @@ class TestEventsSSE(unittest.TestCase):
                         },
                     )
                     ws_resp = api.getresponse()
-                    ws_resp.read()
+                    created = json.loads(ws_resp.read() or b"{}")
                     self.assertEqual(ws_resp.status, 201)
+                    minted_id = str(created.get("workspace", {}).get("id") or "")
+                    self.assertTrue(minted_id)
+                    self.assertNotEqual(minted_id, "ws-live")
                     api.close()
 
                     captured = []
@@ -135,7 +141,7 @@ class TestEventsSSE(unittest.TestCase):
                             break
                     joined = "".join(captured)
                     self.assertIn("event: workspace.changed", joined)
-                    self.assertIn('"workspace": "ws-live"', joined)
+                    self.assertIn(f'"workspace": "{minted_id}"', joined)
                     stream.close()
                 finally:
                     t0 = time.monotonic()

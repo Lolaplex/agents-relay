@@ -72,6 +72,34 @@ def _connect(ws):
         return None
 
 
+class PersonaProjectionError(RuntimeError):
+    """A persona lifecycle datom could not be written durably."""
+
+
+def _connect_for_write(ws):
+    """Store connection for lifecycle writes — absence/failure is loud."""
+    db = getattr(ws, "store_db", None) or Path(ws.dir) / "store.db"
+    db = Path(db)
+    try:
+        from agents_store.db import connect
+    except ImportError as exc:
+        raise PersonaProjectionError(
+            "agents-store is required for persona lifecycle sync") from exc
+    try:
+        return connect(str(db), check_same_thread=False)
+    except Exception as exc:  # noqa: BLE001 - preserve the cause chain
+        raise PersonaProjectionError(
+            f"persona lifecycle store unavailable: {exc}") from exc
+
+
+def _connect_existing_for_write(ws):
+    """Existing store for a conditional retraction; no DB means no tombstone."""
+    db = getattr(ws, "store_db", None) or Path(ws.dir) / "store.db"
+    if not Path(db).is_file():
+        return None
+    return _connect_for_write(ws)
+
+
 def _msg_attrs(conn, session_id: str | None = None) -> dict[str, dict]:
     """``e -> attr-map`` for projected msgs (one session or all)."""
     if session_id is None:
@@ -292,16 +320,24 @@ def synced_sessions(ws) -> dict:
         conn.close()
 
 
+def _empty_persona_projection() -> dict:
+    return {"live": {}, "archived": {}, "dead": set(), "all": {}}
+
+
 def synced_personas(ws) -> dict:
-    """All projected personas: ``{"live": {pid: attrs}, "dead": set}``.
+    """Projected personas split by lifecycle state.
 
     ``dead`` holds personas whose ``persona:<pid>`` entity carries
-    ``persona:deleted='true'`` — a synced tombstone that must suppress
-    any resurrecting local manifest. One batch query; no per-persona N+1.
+    ``persona:deleted='true'`` — a synced hard-delete tombstone that must
+    suppress any resurrecting local manifest. ``archived`` holds live
+    personas carrying ``persona:archived='true'``: hidden from active
+    lists, still visible and restorable on every host. ``all`` retains
+    every known entity (including dead rows) for accounting/migration
+    readers. One batch query; no per-persona N+1.
     """
     conn = _connect(ws)
     if conn is None:
-        return {"live": {}, "dead": set()}
+        return _empty_persona_projection()
     try:
         rows: dict[str, dict[str, str]] = {}
         for e, a, v in conn.execute(
@@ -319,13 +355,26 @@ def synced_personas(ws) -> dict:
         stamps: dict[str, int] = {}
         for e, ord_text in conn.execute(
                 "SELECT e, MAX(ord) FROM datom"
-                " WHERE e LIKE 'persona:%' GROUP BY e"):
+                " WHERE e LIKE 'persona:%' AND a IN"
+                " ('persona:id', 'persona:json', 'persona:name',"
+                " 'persona:role', 'persona:prompt', 'persona:model',"
+                " 'persona:provider')"
+                " GROUP BY e"):
             stamps[str(e)] = _timestamp_ms(ord_text)
+        archive_stamps: dict[str, int] = {}
+        for e, ord_text in conn.execute(
+                "SELECT e, MAX(ord) FROM datom"
+                " WHERE a = 'persona:archived' GROUP BY e"):
+            archive_stamps[str(e)] = _timestamp_ms(ord_text)
         # Legacy rows may predate HLC ord keys; fall back to the newest
         # transaction's own HLC/timestamp rather than treating them as timeless.
         for e, tx_id in conn.execute(
                 "SELECT e, MAX(tx) FROM datom"
-                " WHERE e LIKE 'persona:%' GROUP BY e"):
+                " WHERE e LIKE 'persona:%' AND a IN"
+                " ('persona:id', 'persona:json', 'persona:name',"
+                " 'persona:role', 'persona:prompt', 'persona:model',"
+                " 'persona:provider')"
+                " GROUP BY e"):
             row = conn.execute(
                 "SELECT hlc, ts FROM tx WHERE id = ?", (tx_id,)).fetchone()
             if row:
@@ -342,16 +391,30 @@ def synced_personas(ws) -> dict:
             pid = entity.split(":", 1)[1]
             if pid and ms and pid in rows:
                 rows[pid]["_updated_ms"] = str(ms)
+        for entity, ms in archive_stamps.items():
+            if not entity.startswith("persona:"):
+                continue
+            pid = entity.split(":", 1)[1]
+            if pid and ms and pid in rows:
+                rows[pid]["_archived_ms"] = str(ms)
         live: dict[str, dict[str, str]] = {}
+        archived: dict[str, dict[str, str]] = {}
         dead: set[str] = set()
         for pid, attrs in rows.items():
             if attrs.get("deleted") == "true":
                 dead.add(pid)
+            elif attrs.get("archived") == "true":
+                archived[pid] = attrs
             else:
                 live[pid] = attrs
-        return {"live": live, "dead": dead}
+        return {
+            "live": live,
+            "archived": archived,
+            "dead": dead,
+            "all": rows,
+        }
     except Exception:
-        return {"live": {}, "dead": set()}
+        return _empty_persona_projection()
     finally:
         conn.close()
 
@@ -417,6 +480,17 @@ def session_known(ws, session_id: str) -> bool:
         return False
     finally:
         conn.close()
+
+
+def _workspace_host_node(ws) -> str:
+    """Raw host_id owning this workspace object (the WsSync actor node)."""
+    host = getattr(ws, "host", None)
+    host_id = getattr(host, "host_id", None)
+    if callable(host_id):
+        node = str(host_id() or "")
+        if node:
+            return node
+    return ""
 
 
 def _node() -> str:
@@ -492,44 +566,102 @@ def tombstone_session(ws, session_id: str, *, node: str = "") -> bool:
         conn.close()
 
 
-def tombstone_persona(ws, persona_id: str, *, node: str = "") -> bool:
-    """Write ``persona:deleted='true'`` into store.db so a synced copy
-    of the persona can never resurrect on this host or any peer it
-    re-shares to — the persona half of agents-relay#45. Synced-only
-    personas (no local manifest dir) delete via the tombstone alone."""
-    conn = _connect(ws)
-    if conn is None:
-        return False
-    try:
+def _ensure_persona_lifecycle_attrs(conn) -> None:
+    for attr, doc in (
+            ("persona:archived", "persona archive state"),
+            ("persona:deleted", "persona tombstone")):
         conn.execute(
             "INSERT OR IGNORE INTO attr"
             " (name, value_type, cardinality, doc)"
-            " VALUES ('persona:deleted', 'bool', 'one',"
-            " 'persona tombstone')")
-        from agents_store.ingest import ingest
+            " VALUES (?, 'bool', 'one', ?)", (attr, doc))
 
-        node = node or _node()
-        origin = f"relay@{node}:persona:{persona_id}"
+
+def _ingest_persona_lifecycle(
+        conn, persona_id: str, attr: str, added: bool, node: str,
+        operation: str) -> bool:
+    """Ingest one persona lifecycle datom, or raise ``PersonaProjectionError``.
+
+    The actor deliberately uses klanker's ``proj@<node>:persona:<id>``
+    projection identity. ``proj`` is part of the suite's local-origin sync
+    contract, so lifecycle writes minted on a spoke drain upstream exactly
+    like persona manifest projections; ``relay@`` writes do not.
+    """
+    _ensure_persona_lifecycle_attrs(conn)
+    try:
+        from agents_store.ingest import ingest
+    except ImportError as exc:
+        raise PersonaProjectionError(
+            "agents-store is required for persona lifecycle sync") from exc
+    entity = f"persona:{persona_id}"
+    origin = f"proj@{node}:persona:{persona_id}"
+    try:
         res = ingest(
             conn, origin, _next_seq(conn, origin),
             _fresh_ord(conn, node),
-            [(f"persona:{persona_id}", "persona:deleted", "true", True)],
+            [(entity, attr, "true", added)],
         )
-        return bool(getattr(res, "applied", 0) or getattr(res, "dupes", 0))
-    except Exception:  # noqa: BLE001 - tombstone must never crash delete
-        return False
+    except Exception as exc:  # noqa: BLE001 - preserve the cause chain
+        raise PersonaProjectionError(
+            f"{operation} failed for persona {persona_id!r}: {exc}") from exc
+    refused = int(getattr(res, "refused", 0) or 0)
+    if refused:
+        raise PersonaProjectionError(
+            f"{operation} refused for persona {persona_id!r}:"
+            f" {refused} datoms")
+    if not (getattr(res, "applied", 0) or getattr(res, "dupes", 0)):
+        raise PersonaProjectionError(
+            f"{operation} wrote no lifecycle datom for persona {persona_id!r}")
+    return True
+
+
+def _persona_lifecycle_write(
+        ws, persona_id: str, attr: str, added: bool, node: str,
+        operation: str) -> bool:
+    conn = _connect_for_write(ws)
+    try:
+        node = node or _workspace_host_node(ws) or _node()
+        return _ingest_persona_lifecycle(
+            conn, persona_id, attr, added, node, operation)
     finally:
         conn.close()
 
 
-def clear_persona_tombstone(ws, persona_id: str, *, node: str = "") -> bool:
-    """Retract ``persona:deleted='true'`` for a restored persona.
+def archive_persona_datom(ws, persona_id: str, *, node: str = "") -> bool:
+    """Write syncable ``persona:archived='true'`` or fail loudly."""
+    return _persona_lifecycle_write(
+        ws, persona_id, "persona:archived", True, node,
+        "persona archive")
 
-    Best-effort by contract: missing agents-store/store.db, a missing
-    tombstone, or any projection failure returns False instead of making
-    the filesystem restore fail.
+
+def clear_persona_archive(ws, persona_id: str, *, node: str = "") -> bool:
+    """Retract syncable ``persona:archived='true'`` or fail loudly."""
+    return _persona_lifecycle_write(
+        ws, persona_id, "persona:archived", False, node,
+        "persona restore")
+
+
+def tombstone_persona(ws, persona_id: str, *, node: str = "") -> bool:
+    """Write syncable ``persona:deleted='true'`` or fail loudly.
+
+    Hard-delete semantics are unchanged: the tombstone suppresses the
+    persona and every replicated copy. The write is now part of the same
+    projection-origin contract as persona content, and any store/ingest
+    failure surfaces to the caller instead of being swallowed.
     """
-    conn = _connect(ws)
+    return _persona_lifecycle_write(
+        ws, persona_id, "persona:deleted", True, node,
+        "persona delete tombstone")
+
+
+def clear_persona_tombstone(ws, persona_id: str, *, node: str = "") -> bool:
+    """Retract ``persona:deleted='true'`` for a legacy archive restore.
+
+    A missing store or tombstone is a legitimate no-op and returns False —
+    without a local store there is no local tombstone to retract. Store or
+    ingest failures raise ``PersonaProjectionError`` — restore callers must
+    not mistake a still-tombstoned persona for a successful restore.
+    """
+    conn = _connect_existing_for_write(ws)
     if conn is None:
         return False
     try:
@@ -539,26 +671,18 @@ def clear_persona_tombstone(ws, persona_id: str, *, node: str = "") -> bool:
             " LIMIT 1", (entity,)).fetchone()
         if not row or str(row[0]) != "true":
             return False
-        conn.execute(
-            "INSERT OR IGNORE INTO attr"
-            " (name, value_type, cardinality, doc)"
-            " VALUES ('persona:deleted', 'bool', 'one',"
-            " 'persona tombstone')")
-        from agents_store.ingest import ingest
-
-        node = node or _node()
-        origin = f"relay@{node}:persona:{persona_id}:restore"
-        res = ingest(
-            conn, origin, _next_seq(conn, origin),
-            _fresh_ord(conn, node),
-            [(entity, "persona:deleted", "true", False)],
-        )
-        return bool(getattr(res, "applied", 0) or getattr(res, "dupes", 0))
-    except Exception:  # noqa: BLE001 - tombstone retraction is best-effort
-        return False
+        node = node or _workspace_host_node(ws) or _node()
+        return _ingest_persona_lifecycle(
+            conn, persona_id, "persona:deleted", False, node,
+            "persona tombstone restore")
+    except PersonaProjectionError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - preserve the cause chain
+        raise PersonaProjectionError(
+            f"persona tombstone restore failed for {persona_id!r}: {exc}") \
+            from exc
     finally:
         conn.close()
-
 
 
 def synced_messages(ws, session_id: str) -> list[dict]:

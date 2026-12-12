@@ -27,6 +27,7 @@ TURN_MODES = frozenset({"auto", "fast", "agent", "deep"})
 REASONING_LEVELS = frozenset({"auto", "off", "low", "medium", "high"})
 ACP_OPTION_KEYS = ("acp_mode", "thought_level", "speed")
 ACP_OPTION_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+USER_ID_RE = re.compile(r"^u_[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
 _STREAM_READ = 4096
 _BATCH_MAX = 256
 _BATCH_WAIT = 0.03
@@ -186,21 +187,38 @@ def turn_params_from_body(body: dict[str, Any]) -> TurnParams:
     )
 
 
+def _session_pick_for_turn(params: TurnParams) -> dict[str, Any]:
+    """Session pick for execution, keyed by the canonical harness user id.
+
+    ``user_id`` is the harness's canonical person field, distinct from the
+    display/alias ``user`` field. Legacy traces sometimes carry non-``u_*``
+    development ids there; those stay userless for pick resolution instead of
+    inventing a partition or borrowing another user's row.
+    """
+    if not params.session:
+        return {}
+    try:
+        from .providers_api import session_pick
+
+        pick_user = params.user_id if USER_ID_RE.fullmatch(params.user_id) else ""
+        pick = session_pick(params.session, pick_user)
+    except Exception:
+        return {}
+    return pick if isinstance(pick, dict) else {}
+
+
 def _resolve_provider_and_model(
-    params: TurnParams, config: RelayConfig
+    params: TurnParams,
+    config: RelayConfig,
+    session_pick_row: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     provider = params.provider.strip()
     model = params.model.strip()
     if params.session and (not provider or not model):
         # Session pick wins over the workspace pick (chat override > ws default).
-        try:
-            from .providers_api import session_pick
-
-            pick = session_pick(params.session)
-            provider = provider or pick["provider"]
-            model = model or pick["model"]
-        except Exception:
-            pass
+        pick = session_pick_row if session_pick_row is not None else _session_pick_for_turn(params)
+        provider = provider or str(pick.get("provider") or "")
+        model = model or str(pick.get("model") or "")
     if params.workspace and (not provider or not model):
         # Workspace pick fills unset slots (flag > pick > env default).
         try:
@@ -405,7 +423,25 @@ def _synced_persona_system_append(params: TurnParams) -> str:
 
 
 def build_loop_argv(params: TurnParams, config: RelayConfig) -> list[str]:
-    provider, model = _resolve_provider_and_model(params, config)
+    session_pick_row = _session_pick_for_turn(params)
+    provider, model = _resolve_provider_and_model(params, config, session_pick_row)
+    pick_options = session_pick_row.get("options") if isinstance(session_pick_row.get("options"), dict) else {}
+    # Explicit turn directives win. Stored options apply only to the stored
+    # provider/model selection itself — never leak ACP/reasoning knobs across
+    # a manual provider or model override.
+    same_pick_provider = str(session_pick_row.get("provider") or "") == provider
+    pick_model = str(session_pick_row.get("model") or "")
+    same_pick_model = not params.model or params.model == pick_model
+    if same_pick_provider and same_pick_model:
+        reasoning = params.reasoning or str(pick_options.get("reasoning") or "")
+        acp_mode = params.acp_mode or str(pick_options.get("acp_mode") or "")
+        thought_level = params.thought_level or str(pick_options.get("thought_level") or "")
+        speed = params.speed or str(pick_options.get("speed") or "")
+    else:
+        reasoning = params.reasoning
+        acp_mode = params.acp_mode
+        thought_level = params.thought_level
+        speed = params.speed
     argv = list(config.loop_cmd)
     acp_agent = _is_acp_agent_provider(provider)
     if acp_agent:
@@ -431,14 +467,14 @@ def build_loop_argv(params: TurnParams, config: RelayConfig) -> list[str]:
         argv.extend(["--model", model])
     if runner_loop and params.turn_mode:
         argv.extend(["--turn-mode", params.turn_mode])
-    if runner_loop and params.reasoning:
-        argv.extend(["--reasoning", params.reasoning])
-    if acp_agent and params.acp_mode:
-        argv.extend(["--acp-mode", params.acp_mode])
-    if acp_agent and params.thought_level:
-        argv.extend(["--thought-level", params.thought_level])
-    if acp_agent and params.speed:
-        argv.extend(["--speed", params.speed])
+    if runner_loop and reasoning:
+        argv.extend(["--reasoning", reasoning])
+    if acp_agent and acp_mode:
+        argv.extend(["--acp-mode", acp_mode])
+    if acp_agent and thought_level:
+        argv.extend(["--thought-level", thought_level])
+    if acp_agent and speed:
+        argv.extend(["--speed", speed])
     if params.session:
         argv.extend(["--session", params.session])
     if params.user_id:
@@ -606,13 +642,14 @@ def _container_rewrite(
     return to_container_argv(ws, argv), to_container_env(ws, env), ws
 
 
-_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
-
-
 def valid_id(ref: str) -> bool:
-    """A workspace or persona id: no separators, no traversal, no labels."""
-    needle = (ref or "").strip()
-    return bool(_ID_RE.fullmatch(needle)) and ".." not in needle
+    """A workspace or persona id: no separators, no traversal, no labels.
+
+    Delegates to the one canonical agents-workspace grammar (board #263):
+    alnum start, then alnum/_/-, no dots, max 64 chars."""
+    from agents_workspace.workspace import _is_valid_id
+
+    return _is_valid_id(ref)
 
 
 def resolve_workspace_id(ref: str) -> "Workspace":

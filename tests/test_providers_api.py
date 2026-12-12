@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.client import HTTPConnection
 from pathlib import Path
@@ -53,6 +55,29 @@ class _Server:
             return res.status, json.loads(raw)
         except json.JSONDecodeError:
             return res.status, {"error": raw.decode("utf-8", "replace")}
+
+
+class _FakeModelsResponse:
+    """Minimal urlopen stand-in: context manager with bounded chunked read."""
+
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+        self._pos = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self, n: int = -1) -> bytes:
+        if self._pos >= len(self._body):
+            return b""
+        if n is None or n < 0:
+            n = len(self._body) - self._pos
+        chunk = self._body[self._pos:self._pos + n]
+        self._pos += len(chunk)
+        return chunk
 
 
 class TestProviderWriteApi(unittest.TestCase):
@@ -235,11 +260,18 @@ class TestSessionPicksAndFavorites(unittest.TestCase):
         status, data = self.srv.request("GET", "/v1/model?workspace=qa&session=ses_b")
         self.assertEqual(data["provider"], "echo")
         self.assertEqual(data["model"], "m1")
-        # Pick file lives in the host clients dir.
+        # Pick file lives in the host clients dir as schema v2: the write
+        # above was keyed to the implicit owner user and mirrored into the
+        # cross-session recency ledger.
         picks = json.loads(
             (Path(self.tmp.name) / "clients" / "sessions.json").read_text("utf-8")
         )
-        self.assertEqual(picks["ses_a"]["provider"], "echo")
+        self.assertEqual(picks["version"], 2)
+        owner = data.get("user") or self.host.owner_user_id(create=False)
+        self.assertEqual(
+            picks["sessions"]["ses_a"]["users"][owner]["provider"], "echo"
+        )
+        self.assertEqual(picks["users"][owner]["provider"], "echo")
         # Clear with a session drops only the session override — the ws
         # last-used pick is untouched and shines through again.
         status, data = self.srv.request(
@@ -262,6 +294,413 @@ class TestSessionPicksAndFavorites(unittest.TestCase):
         )
         provider, model = _resolve_provider_and_model(params, _cfg())
         self.assertEqual((provider, model), ("echo", "picked-model"))
+
+    def test_user_scoped_session_pick_requires_user_id_and_reaches_turn(self):
+        from agents_relay.providers_api import session_pick, set_session_pick
+        from agents_relay.turn import TurnParams, _resolve_provider_and_model, build_loop_argv
+
+        uid = "u_aaaaaaaaaaaa"
+        set_session_pick(
+            "ses_user_turn",
+            "echo",
+            "picked-model",
+            user=uid,
+            options={"reasoning": "high"},
+        )
+        userless = session_pick("ses_user_turn")
+        self.assertEqual(userless["provider"], "")
+        self.assertEqual(userless["options"], {})
+        params = TurnParams(
+            channel="web", user="u", message="hi", session="ses_user_turn",
+            user_id=uid, provider="", model="", persona="", project="", workspace="qa",
+        )
+        provider, model = _resolve_provider_and_model(params, _cfg())
+        self.assertEqual((provider, model), ("echo", "picked-model"))
+        argv = build_loop_argv(params, _cfg(loop_cmd=(sys.executable, "-m", "runner.loop")))
+        self.assertIn("--reasoning", argv)
+        self.assertEqual(argv[argv.index("--reasoning") + 1], "high")
+
+        explicit = TurnParams(
+            channel="web", user="u", message="hi", session="ses_user_turn",
+            user_id=uid, provider="", model="", reasoning="low", workspace="qa",
+        )
+        argv = build_loop_argv(explicit, _cfg(loop_cmd=(sys.executable, "-m", "runner.loop")))
+        self.assertEqual(argv[argv.index("--reasoning") + 1], "low")
+
+        different_model = TurnParams(
+            channel="web", user="u", message="hi", session="ses_user_turn",
+            user_id=uid, provider="echo", model="manual-other", workspace="qa",
+        )
+        argv = build_loop_argv(different_model, _cfg(loop_cmd=(sys.executable, "-m", "runner.loop")))
+        self.assertNotIn("--reasoning", argv)
+
+        set_session_pick(
+            "ses_blank_model_pick", "echo", "", user=uid,
+            options={"reasoning": "high"},
+        )
+        manual_blank_pick = TurnParams(
+            channel="web", user="u", message="hi", session="ses_blank_model_pick",
+            user_id=uid, provider="echo", model="manual-other", workspace="qa",
+        )
+        argv = build_loop_argv(manual_blank_pick, _cfg(loop_cmd=(sys.executable, "-m", "runner.loop")))
+        self.assertNotIn("--reasoning", argv)
+        default_blank_pick = TurnParams(
+            channel="web", user="u", message="hi", session="ses_blank_model_pick",
+            user_id=uid, provider="", model="", workspace="qa",
+        )
+        argv = build_loop_argv(default_blank_pick, _cfg(loop_cmd=(sys.executable, "-m", "runner.loop")))
+        self.assertEqual(argv[argv.index("--reasoning") + 1], "high")
+
+        # Legacy/development trace ids are not user-plane ids. They must not
+        # borrow another user's row merely because it is currently alone.
+        legacy_id = TurnParams(
+            channel="web", user="u", message="hi", session="ses_user_turn",
+            user_id="web-user", provider="", model="", workspace="qa",
+        )
+        provider, model = _resolve_provider_and_model(legacy_id, _cfg())
+        self.assertEqual((provider, model), ("echo", ""))
+
+        set_session_pick("ses_user_turn", "echo", "other-model", user="u_bbbbbbbbbbbb")
+        self.assertEqual(session_pick("ses_user_turn")["provider"], "")
+
+        # The harness's existing canonical `--user-id` wire field selects the
+        # exact per-user pick; the userless form remains empty either way.
+        exact = TurnParams(
+            channel="web", user="u", message="hi", session="ses_user_turn",
+            user_id="u_bbbbbbbbbbbb", provider="", model="", workspace="qa",
+        )
+        provider, model = _resolve_provider_and_model(exact, _cfg())
+        self.assertEqual((provider, model), ("echo", "other-model"))
+
+    def test_stored_acp_options_reach_acp_turn_argv(self):
+        from agents_relay.providers_api import set_session_pick
+        from agents_relay.turn import TurnParams, build_loop_argv
+
+        set_session_pick(
+            "ses_acp_turn",
+            "acp.devin",
+            "adaptive",
+            user="u_aaaaaaaaaaaa",
+            options={"acp_mode": "smart", "thought_level": "deep", "speed": "fast"},
+        )
+        params = TurnParams(
+            channel="web", user="u", message="hi", session="ses_acp_turn",
+            user_id="u_aaaaaaaaaaaa", provider="", model="", workspace="qa",
+        )
+        with patch.dict(os.environ, {"AGENTS_ACP_CMD_DEVIN": "devin acp"}):
+            argv = build_loop_argv(params, _cfg(loop_cmd=(sys.executable, "-m", "runner.loop")))
+        for flag, value in (
+            ("--acp-mode", "smart"),
+            ("--thought-level", "deep"),
+            ("--speed", "fast"),
+        ):
+            self.assertIn(flag, argv)
+            self.assertEqual(argv[argv.index(flag) + 1], value)
+
+    def test_per_user_session_picks_options_and_recency(self):
+        uid_a = "u_aaaaaaaaaaaa"
+        uid_b = "u_bbbbbbbbbbbb"
+        self.host.user(uid_a).init(display_name="A")
+        self.host.user(uid_b).init(display_name="B")
+
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {
+                "provider": "echo", "model": "model-a", "workspace": "qa",
+                "session": "ses_shared", "user": uid_a,
+                "options": {"reasoning": "high", "thought_level": "deep"},
+            },
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["user"], uid_a)
+        self.assertEqual(data["scope"], "session_user")
+        self.assertEqual(data["options"], {"reasoning": "high", "thought_level": "deep"})
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {
+                "provider": "echo", "model": "model-b", "workspace": "qa",
+                "session": "ses_shared", "user": uid_b,
+                "options": {"reasoning": "low"},
+            },
+        )
+        self.assertEqual(status, 200, data)
+        from runner.model import selected
+
+        self.assertEqual(selected(workspace=self.ws), {"provider": "", "model": ""})
+
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_shared&user={uid_a}"
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual((data["provider"], data["model"]), ("echo", "model-a"))
+        self.assertEqual(data["scope"], "session_user")
+        self.assertEqual(data["options"]["reasoning"], "high")
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_shared&user={uid_b}"
+        )
+        self.assertEqual((data["provider"], data["model"]), ("echo", "model-b"))
+        self.assertEqual(data["options"], {"reasoning": "low"})
+
+        # The next pick by A becomes the cross-session most-recent row for A
+        # only; B's ledger is untouched.
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {
+                "provider": "echo", "model": "model-a2", "workspace": "qa",
+                "session": "ses_other", "user": uid_a,
+                "options": {"acp_mode": "smart", "speed": "fast"},
+            },
+        )
+        self.assertEqual(status, 200, data)
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_new&user={uid_a}"
+        )
+        self.assertEqual(data["scope"], "user")
+        self.assertEqual(data["model"], "model-a2")
+        self.assertEqual(data["options"], {"acp_mode": "smart", "speed": "fast"})
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_new&user={uid_b}"
+        )
+        self.assertEqual(data["scope"], "user")
+        self.assertEqual(data["model"], "model-b")
+
+        picks = json.loads(
+            (Path(self.tmp.name) / "clients" / "sessions.json").read_text("utf-8")
+        )
+        self.assertEqual(picks["version"], 2)
+        self.assertEqual(
+            picks["sessions"]["ses_shared"]["users"][uid_a]["options"]["reasoning"],
+            "high",
+        )
+        self.assertEqual(picks["users"][uid_a]["model"], "model-a2")
+        self.assertEqual(picks["users"][uid_b]["model"], "model-b")
+
+    def test_pick_user_validation_and_replication_tolerant_ids(self):
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {"provider": "echo", "model": "m", "workspace": "qa", "user": "bob"},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("unknown user", str(data.get("error") or data))
+        status, data = self.srv.request(
+            "GET", "/v1/model?workspace=qa&user=bob"
+        )
+        self.assertEqual(status, 400)
+
+        # User-store replication is asynchronous. A well-formed u_* id is a
+        # valid host-local partition even before that user directory exists.
+        uid = "u_cccccccccccc"
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {"provider": "echo", "model": "replica-m", "workspace": "qa", "user": uid},
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["user"], uid)
+        self.assertEqual(data["model"], "replica-m")
+
+    def test_user_recency_crosses_sessions_and_workspaces_on_one_host(self):
+        uid = "u_aaaaaaaaaaaa"
+        self.host.user(uid).init()
+        other = self.host.create("other", env=os.environ)
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {
+                "provider": "echo", "model": "qa-model", "workspace": "qa",
+                "session": "ses_qa", "user": uid,
+            },
+        )
+        self.assertEqual(status, 200, data)
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_new&user={uid}"
+        )
+        self.assertEqual(data["scope"], "user")
+        self.assertEqual(data["model"], "qa-model")
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace={other.id}&session=ses_new&user={uid}"
+        )
+        # Recency is user/host execution state, not workspace config: the
+        # latest user selection follows the user even when the other workspace
+        # has no pick of its own.
+        self.assertEqual(data["scope"], "user")
+        self.assertEqual(data["model"], "qa-model")
+
+    def test_legacy_session_pick_outranks_user_recency(self):
+        uid = "u_aaaaaaaaaaaa"
+        self.host.user(uid).init()
+        path = Path(self.tmp.name) / "clients" / "sessions.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "ses_legacy": {"provider": "echo", "model": "legacy-model", "ts": 1}
+        }), encoding="utf-8")
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {
+                "provider": "echo", "model": "user-model", "workspace": "qa",
+                "session": "ses_other", "user": uid,
+            },
+        )
+        self.assertEqual(status, 200, data)
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_legacy&user={uid}"
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["scope"], "session")
+        self.assertEqual(data["model"], "legacy-model")
+        # Once the user picks inside that session, session+user outranks both
+        # the migrated legacy row and the recency ledger.
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {
+                "provider": "echo", "model": "explicit-model", "workspace": "qa",
+                "session": "ses_legacy", "user": uid,
+            },
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["scope"], "session_user")
+        self.assertEqual(data["model"], "explicit-model")
+
+        # v1 files were keyed directly by arbitrary session ids. Even the
+        # collision-grade id "sessions" stays a legacy session row unless the
+        # numeric schema marker says v2.
+        path.write_text(json.dumps({
+            "sessions": {"provider": "echo", "model": "collision-model", "ts": 1}
+        }), encoding="utf-8")
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=sessions&user={uid}"
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["scope"], "session")
+        self.assertEqual(data["model"], "collision-model")
+
+    def test_workspace_then_env_fallback_provenance(self):
+        uid = "u_aaaaaaaaaaaa"
+        self.host.user(uid).init()
+        from runner.model import clear, use
+
+        use("echo", "ws-model", workspace=self.ws)
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_new&user={uid}"
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["scope"], "workspace")
+        self.assertEqual(data["model"], "ws-model")
+        self.assertEqual(data["options"], {})
+        clear(workspace=self.ws)
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_new&user={uid}"
+        )
+        self.assertEqual(data["scope"], "env")
+        self.assertEqual(data["provider"], "echo")
+        self.assertEqual(data["model"], "")
+
+    def test_options_validation_and_legacy_absent_semantics(self):
+        uid = "u_aaaaaaaaaaaa"
+        self.host.user(uid).init()
+        for bad in (
+            {"reasoning": "turbo"},
+            {"mode": "smart"},
+            {"acp_mode": "bad mode"},
+        ):
+            status, data = self.srv.request(
+                "POST",
+                "/v1/model",
+                {
+                    "provider": "echo", "model": "m", "workspace": "qa",
+                    "session": "ses_opts", "user": uid, "options": bad,
+                },
+            )
+            self.assertEqual(status, 400, (bad, data))
+
+        status, data = self.srv.request("POST", "/v1/model", {
+            "provider": "nope.nothing", "workspace": "qa", "user": uid,
+        })
+        self.assertEqual(status, 400, data)
+        self.assertIn("no provider", str(data))
+
+        body = {
+            "provider": "echo", "model": "m", "workspace": "qa",
+            "session": "ses_opts", "user": uid,
+            "options": {"reasoning": "high"},
+        }
+        status, data = self.srv.request("POST", "/v1/model", body)
+        self.assertEqual(status, 200, data)
+        # A legacy client that omits options and rewrites the exact same pick
+        # does not erase newer execution options.
+        body.pop("options")
+        status, data = self.srv.request("POST", "/v1/model", body)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["options"], {"reasoning": "high"})
+        # Changing the model without an options object starts clean; ACP knobs
+        # must never leak across distinct selections.
+        body["model"] = "m2"
+        status, data = self.srv.request("POST", "/v1/model", body)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["options"], {})
+
+        for bad_user in ("u_", "u_../bad", "u_bad..dots", "not-a-user"):
+            bad = dict(body)
+            bad["user"] = bad_user
+            status, data = self.srv.request("POST", "/v1/model", bad)
+            self.assertEqual(status, 400, data)
+
+        # A legacy rewrite in a different session inherits the user's recency
+        # options for that exact same selection instead of erasing them.
+        body = {
+            "provider": "echo", "model": "carry", "workspace": "qa",
+            "session": "ses_opts_a", "user": uid,
+            "options": {"reasoning": "high"},
+        }
+        status, data = self.srv.request("POST", "/v1/model", body)
+        self.assertEqual(status, 200, data)
+        body.pop("options")
+        body["session"] = "ses_opts_b"
+        status, data = self.srv.request("POST", "/v1/model", body)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["options"], {"reasoning": "high"})
+
+    def test_clear_session_keeps_recency_bare_clear_drops_recency(self):
+        uid = "u_aaaaaaaaaaaa"
+        self.host.user(uid).init()
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {
+                "provider": "echo", "model": "m", "workspace": "qa",
+                "session": "ses_clear", "user": uid,
+                "options": {"reasoning": "medium"},
+            },
+        )
+        self.assertEqual(status, 200, data)
+        status, data = self.srv.request(
+            "POST",
+            "/v1/model",
+            {"clear": True, "session": "ses_clear", "user": uid, "workspace": "qa"},
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["scope"], "user")
+        self.assertEqual(data["model"], "m")
+        self.assertEqual(data["options"], {"reasoning": "medium"})
+        status, data = self.srv.request(
+            "POST", "/v1/model", {"clear": True, "workspace": "qa", "user": uid}
+        )
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["scope"], "env")
+        status, data = self.srv.request(
+            "GET", f"/v1/model?workspace=qa&session=ses_clear&user={uid}"
+        )
+        self.assertEqual(data["scope"], "env")
+        picks = json.loads(
+            (Path(self.tmp.name) / "clients" / "sessions.json").read_text("utf-8")
+        )
+        self.assertNotIn(uid, picks["users"])
 
     def test_favorites_toggle_and_replace(self):
         status, data = self.srv.request("GET", "/v1/favorites")
@@ -357,7 +796,7 @@ class TestReadinessSemantics(_DiscoveryBase):
         self.assertEqual(orow["key_env"], "OPENROUTER_API_KEY")
 
     def test_secret_write_flips_readiness(self):
-        with patch("runner.providers.fetch_openai_compat_models", return_value=["m1"]):
+        with patch("agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["m1"]):
             status, data = self.srv.request(
                 "POST",
                 "/v1/providers/secret",
@@ -370,7 +809,7 @@ class TestReadinessSemantics(_DiscoveryBase):
         self.assertTrue(orow["key_configured"])
 
     def test_lmstudio_secret_key_allowed(self):
-        with patch("runner.providers.fetch_openai_compat_models", return_value=[]):
+        with patch("agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=[]):
             for key_env in ("LMSTUDIO_API_KEY", "OLLAMA_API_KEY"):
                 status, data = self.srv.request(
                     "POST",
@@ -505,7 +944,7 @@ class TestDiscoveryCache(_DiscoveryBase):
 
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             return_value=["alpha", "beta"],
         ) as fetch:
             entry = refresh_provider_models("disc.local", force=True)
@@ -525,11 +964,11 @@ class TestDiscoveryCache(_DiscoveryBase):
 
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models", return_value=["good"]
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["good"]
         ):
             refresh_provider_models("disc.local", force=True)
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             side_effect=RuntimeError("provider models request failed with HTTP 500"),
         ):
             entry = refresh_provider_models("disc.local", force=True)
@@ -548,7 +987,7 @@ class TestDiscoveryCache(_DiscoveryBase):
             {"name": "disc.local", "models": ["manual-1"], "auto_discover": True},
         )
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             side_effect=RuntimeError("provider models request failed"),
         ):
             from agents_relay.providers_api import refresh_provider_models
@@ -564,7 +1003,7 @@ class TestDiscoveryCache(_DiscoveryBase):
 
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["m"]
         ):
             refresh_provider_models("disc.local", force=True)
         self.assertTrue(self._cache_file("disc.local").is_file())
@@ -580,7 +1019,7 @@ class TestDiscoveryCache(_DiscoveryBase):
 
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["m"]
         ):
             refresh_provider_models("disc.local", force=True)
         status, _ = self.srv.request("DELETE", "/v1/providers/disc.local")
@@ -588,18 +1027,32 @@ class TestDiscoveryCache(_DiscoveryBase):
         self.assertFalse(self._cache_file("disc.local").is_file())
 
     def test_error_backoff_and_stale_interval(self):
-        from agents_relay.providers_api import _cache_due
+        from agents_relay.providers_api import MODELS_CACHE_VERSION, _cache_due
 
         now = 1_000_000.0
         self.assertTrue(_cache_due({}, now))
-        fresh = {"ts": now - 100, "models": ["a"]}
+        fresh = {"version": MODELS_CACHE_VERSION, "ts": now - 100, "models": ["a"]}
         self.assertFalse(_cache_due(fresh, now))
-        stale = {"ts": now - 3700, "models": ["a"]}
+        stale = {"version": MODELS_CACHE_VERSION, "ts": now - 3700, "models": ["a"]}
         self.assertTrue(_cache_due(stale, now))
-        recent_err = {"ts": now - 3700, "models": ["a"], "error": "x", "error_ts": now - 100}
+        recent_err = {"version": MODELS_CACHE_VERSION, "ts": now - 3700, "models": ["a"], "error": "x", "error_ts": now - 100}
         self.assertFalse(_cache_due(recent_err, now))
-        old_err = {"ts": now - 3700, "models": ["a"], "error": "x", "error_ts": now - 1000}
+        old_err = {"version": MODELS_CACHE_VERSION, "ts": now - 3700, "models": ["a"], "error": "x", "error_ts": now - 1000}
         self.assertTrue(_cache_due(old_err, now))
+
+    def test_outdated_schema_version_is_due(self):
+        # v1 caches predate the names map: fresh timestamps do not save them
+        # from one upgrade refresh; current-version entries honor the interval.
+        from agents_relay.providers_api import MODELS_CACHE_VERSION, _cache_due
+
+        now = 1_000_000.0
+        self.assertEqual(MODELS_CACHE_VERSION, 2)
+        v1_fresh = {"version": 1, "ts": now - 100, "models": ["a"]}
+        self.assertTrue(_cache_due(v1_fresh, now))
+        versionless = {"ts": now - 100, "models": ["a"]}
+        self.assertTrue(_cache_due(versionless, now))
+        v2_fresh = {"version": 2, "ts": now - 100, "models": ["a"], "names": {"a": "A"}}
+        self.assertFalse(_cache_due(v2_fresh, now))
 
     def test_schedule_respects_backoff(self):
         from agents_relay.providers_api import (
@@ -610,13 +1063,13 @@ class TestDiscoveryCache(_DiscoveryBase):
 
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             side_effect=RuntimeError("provider models request failed"),
         ):
             refresh_provider_models("disc.local", force=True)
         # Error is fresh: a non-forced schedule must not hit the network again.
         with patch(
-            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["m"]
         ) as fetch:
             scheduled = schedule_discovery(names=["disc.local"])
             wait_for_discovery(timeout=3.0)
@@ -624,7 +1077,7 @@ class TestDiscoveryCache(_DiscoveryBase):
             self.assertFalse(fetch.called)
         # Forced refresh ignores the backoff.
         with patch(
-            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["m"]
         ) as fetch:
             scheduled = schedule_discovery(names=["disc.local"], force=True)
             wait_for_discovery(timeout=3.0)
@@ -633,7 +1086,7 @@ class TestDiscoveryCache(_DiscoveryBase):
 
     def test_secret_post_triggers_discovery(self):
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             return_value=["or-model-1", "or-model-2"],
         ) as fetch:
             status, data = self.srv.request(
@@ -655,7 +1108,7 @@ class TestDiscoveryCache(_DiscoveryBase):
         # ?refresh=1 forces a bounded synchronous refresh: the response
         # already carries the freshly discovered models.
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             return_value=["fresh-model"],
         ) as fetch:
             rows = self._providers("?refresh=1")
@@ -669,7 +1122,7 @@ class TestDiscoveryCache(_DiscoveryBase):
         # openrouter requires a key none of the tests provide: plain GET must
         # never fan out unauthenticated network for it.
         with patch(
-            "runner.providers.fetch_openai_compat_models", return_value=[]
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=[]
         ) as fetch:
             self._providers()
             from agents_relay.providers_api import wait_for_discovery
@@ -678,6 +1131,152 @@ class TestDiscoveryCache(_DiscoveryBase):
             for call in fetch.call_args_list:
                 manifest = call.args[0] if call.args else call[0][0]
                 self.assertNotEqual(manifest.get("name"), "openrouter")
+
+    def test_detailed_entries_carry_names_into_cache_and_rows(self):
+        from agents_relay.providers_api import refresh_provider_models
+
+        self._write_keyless()
+        entries = [
+            {"id": "alpha", "name": "Alpha Model"},
+            {"id": "beta", "name": ""},
+        ]
+        with patch(
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
+            return_value=entries,
+        ):
+            entry = refresh_provider_models("disc.local", force=True)
+        self.assertEqual(entry["models"], ["alpha", "beta"])
+        self.assertEqual(entry["names"], {"alpha": "Alpha Model"})
+        cache = json.loads(self._cache_file("disc.local").read_text("utf-8"))
+        self.assertEqual(cache["version"], 2)
+        self.assertEqual(cache["models"], ["alpha", "beta"])
+        self.assertEqual(cache["names"], {"alpha": "Alpha Model"})
+        rows = self._providers()
+        row = self._row(rows, "disc.local")
+        self.assertEqual(row["models"], ["alpha", "beta"])
+        self.assertEqual(row["model_names"], {"alpha": "Alpha Model"})
+
+    def test_manual_models_gain_no_names(self):
+        from agents_relay.providers_api import refresh_provider_models
+
+        self._write_keyless()
+        self.srv.request(
+            "POST",
+            "/v1/providers",
+            {"name": "disc.local", "models": ["manual-1"], "auto_discover": True},
+        )
+        with patch(
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
+            return_value=[{"id": "alpha", "name": "Alpha Model"}],
+        ):
+            refresh_provider_models("disc.local", force=True)
+        rows = self._providers()
+        row = self._row(rows, "disc.local")
+        self.assertEqual(row["models"], ["alpha", "manual-1"])
+        # Names key by exact discovered id only — manual entries never invent one.
+        self.assertEqual(row["model_names"], {"alpha": "Alpha Model"})
+
+    def test_error_preserves_names_with_last_good(self):
+        from agents_relay.providers_api import refresh_provider_models
+
+        self._write_keyless()
+        with patch(
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
+            return_value=[{"id": "good", "name": "Good Model"}],
+        ):
+            refresh_provider_models("disc.local", force=True)
+        with patch(
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
+            side_effect=RuntimeError("provider models request failed with HTTP 500"),
+        ):
+            entry = refresh_provider_models("disc.local", force=True)
+        self.assertEqual(entry["models"], ["good"])
+        self.assertEqual(entry["names"], {"good": "Good Model"})
+        rows = self._providers()
+        row = self._row(rows, "disc.local")
+        self.assertEqual(row["model_names"], {"good": "Good Model"})
+        self.assertIn("HTTP 500", row["models_error"])
+
+    def test_v1_cache_re_reads_with_names_on_refresh(self):
+        from agents_relay.providers_api import refresh_provider_models
+
+        self._write_keyless()
+        cache_path = self._cache_file("disc.local")
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(
+            json.dumps({
+                "version": 1,
+                "provider": "disc.local",
+                "base_url": "http://127.0.0.1:9/v1",
+                "ts": time.time(),
+                "models": ["alpha"],
+            }),
+            "utf-8",
+        )
+        with patch(
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
+            return_value=[{"id": "alpha", "name": "Alpha Model"}],
+        ) as fetch:
+            entry = refresh_provider_models("disc.local", force=False)
+        self.assertTrue(fetch.called, "v1 schema cache must be due despite a fresh ts")
+        self.assertEqual(entry["version"], 2)
+        self.assertEqual(entry["names"], {"alpha": "Alpha Model"})
+
+    def test_detailed_fetch_parses_openrouter_shape(self):
+        from agents_relay.providers_api import fetch_openai_compat_models_detailed
+
+        body = json.dumps({
+            "data": [
+                {"id": "anthropic/claude-haiku-4.5", "name": "Anthropic: Claude Haiku 4.5"},
+                {"id": "openai/gpt-5.2", "name": "OpenAI: GPT-5.2"},
+                {"id": "local/no-name"},
+                {"id": "anthropic/claude-haiku-4.5", "name": "duplicate dropped"},
+            ]
+        }).encode()
+        with patch("urllib.request.urlopen", return_value=_FakeModelsResponse(body)):
+            entries = fetch_openai_compat_models_detailed(
+                {"name": "openrouter", "url": "https://openrouter.ai/api/v1"}
+            )
+        self.assertEqual(
+            entries,
+            [
+                {"id": "anthropic/claude-haiku-4.5", "name": "Anthropic: Claude Haiku 4.5"},
+                {"id": "openai/gpt-5.2", "name": "OpenAI: GPT-5.2"},
+                {"id": "local/no-name", "name": ""},
+            ],
+        )
+
+    def test_detailed_fetch_sanitizes_names(self):
+        from agents_relay.providers_api import fetch_openai_compat_models_detailed
+
+        body = json.dumps({
+            "data": [
+                {"id": "x", "name": "  spaced\x00ctrl\n  "},
+                {"id": "y", "name": "n" * 200},
+                {"id": "z", "name": 42},
+            ]
+        }).encode()
+        with patch("urllib.request.urlopen", return_value=_FakeModelsResponse(body)):
+            entries = fetch_openai_compat_models_detailed(
+                {"name": "openrouter", "url": "https://openrouter.ai/api/v1"}
+            )
+        self.assertEqual(entries[0]["name"], "spacedctrl")
+        self.assertEqual(len(entries[1]["name"]), 120)
+        self.assertEqual(entries[2]["name"], "")
+
+    def test_detailed_fetch_rejects_bad_shapes(self):
+        from agents_relay.providers_api import fetch_openai_compat_models_detailed
+
+        row = {"name": "openrouter", "url": "https://openrouter.ai/api/v1"}
+        for body, needle in (
+            (b"not json", "not valid JSON"),
+            (json.dumps({"data": {}}).encode(), "missing data list"),
+            (json.dumps({"data": [{"name": "no id"}]}).encode(), "require string id"),
+        ):
+            with patch("urllib.request.urlopen", return_value=_FakeModelsResponse(body)):
+                with self.assertRaises(RuntimeError) as ctx:
+                    fetch_openai_compat_models_detailed(row)
+            self.assertIn(needle, str(ctx.exception))
 
 
 class TestProbeUpgrade(_DiscoveryBase):
@@ -696,7 +1295,7 @@ class TestProbeUpgrade(_DiscoveryBase):
     def test_probe_success_reports_count(self):
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             return_value=["p1", "p2", "p3"],
         ):
             status, data = self.srv.request("GET", "/v1/providers/probe.local/probe")
@@ -708,7 +1307,7 @@ class TestProbeUpgrade(_DiscoveryBase):
     def test_probe_auth_failure(self):
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             side_effect=RuntimeError("provider models request failed with HTTP 401"),
         ):
             status, data = self.srv.request("GET", "/v1/providers/probe.local/probe")
@@ -717,7 +1316,7 @@ class TestProbeUpgrade(_DiscoveryBase):
     def test_probe_404_with_manual_models_is_configured(self):
         self._write_keyless(name="manual.local", models=["m-a"])
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             side_effect=RuntimeError("provider models request failed with HTTP 404"),
         ):
             status, data = self.srv.request("GET", "/v1/providers/manual.local/probe")
@@ -728,7 +1327,7 @@ class TestProbeUpgrade(_DiscoveryBase):
     def test_probe_404_without_manual_models_is_error(self):
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             side_effect=RuntimeError("provider models request failed with HTTP 501"),
         ):
             status, data = self.srv.request("GET", "/v1/providers/probe.local/probe")
@@ -738,7 +1337,7 @@ class TestProbeUpgrade(_DiscoveryBase):
     def test_probe_network_error(self):
         self._write_keyless()
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             side_effect=RuntimeError("provider models request failed"),
         ):
             status, data = self.srv.request("GET", "/v1/providers/probe.local/probe")
@@ -747,7 +1346,7 @@ class TestProbeUpgrade(_DiscoveryBase):
     def test_probe_auto_discover_off_reports_manual_count(self):
         self._write_keyless(name="off.local", models=["x", "y"], auto=False)
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             side_effect=AssertionError("must not fetch when auto_discover is off"),
         ):
             status, data = self.srv.request("GET", "/v1/providers/off.local/probe")
@@ -759,7 +1358,7 @@ class TestProbeUpgrade(_DiscoveryBase):
         # key_required false locals probe without a key instead of
         # reporting missing-key.
         with patch(
-            "runner.providers.fetch_openai_compat_models",
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed",
             return_value=["lms-model"],
         ):
             status, data = self.srv.request("GET", "/v1/providers/lmstudio/probe")
@@ -809,7 +1408,7 @@ class TestMemberDiscoverySuppression(unittest.TestCase):
 
     def test_member_refresh_triggers_no_fetch(self):
         with patch(
-            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["m"]
         ) as fetch:
             status, data = self._member_request("GET", "/v1/providers?refresh=1")
             self.assertEqual(status, 200, data)
@@ -820,7 +1419,7 @@ class TestMemberDiscoverySuppression(unittest.TestCase):
 
     def test_member_probe_denied(self):
         with patch(
-            "runner.providers.fetch_openai_compat_models", return_value=["m"]
+            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["m"]
         ) as fetch:
             status, _ = self._member_request("GET", "/v1/providers/lmstudio/probe")
             self.assertEqual(status, 403)

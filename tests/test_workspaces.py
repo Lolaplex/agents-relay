@@ -15,7 +15,7 @@ from unittest.mock import patch
 from agents_relay.config import RelayConfig
 from agents_relay.http_adapter import serve_http
 from agents_relay.turn import run_loop_turn, workspace_env
-from agents_relay.workspaces import create_workspace, list_workspaces
+from agents_relay.workspaces import list_workspaces
 from agents_workspace import Host, Workspace
 
 
@@ -327,18 +327,41 @@ class TestWorkspaceRoutes(unittest.TestCase):
         conn.request("GET", "/v1/workspaces")
         self.assertEqual(conn.getresponse().status, 401)
 
-    def test_post_creates_workspace_by_id(self):
+    def test_post_id_is_label_seed_never_workspace_id(self):
+        """Board #263: a caller-supplied id is never honored as the
+        workspace id — the server always mints ws_<12hex>. Without an
+        explicit label the id string seeds the label."""
         resp = self.srv.request(
             "POST", "/v1/workspaces", {"id": "proj-b", "label": "Proj B"})
         self.assertEqual(resp.status, 201)
         data = json.loads(resp.read().decode())
-        self.assertEqual(data["workspace"]["id"], "proj-b")
+        ws = data["workspace"]
+        self.assertRegex(ws["id"], r"^ws_[0-9a-f]{12}$")
+        self.assertNotEqual(ws["id"], "proj-b")
+        self.assertEqual(ws["label"], "Proj B")
         # first persona 'default' created with the workspace
-        self.assertTrue((Path(data["workspace"]["root"]) / "personas"
+        self.assertTrue((Path(ws["root"]) / "personas"
                          / "default" / "persona.json").is_file())
 
+    def test_post_id_alone_seeds_label(self):
+        resp = self.srv.request("POST", "/v1/workspaces", {"id": "proj-b"})
+        self.assertEqual(resp.status, 201)
+        data = json.loads(resp.read().decode())
+        self.assertRegex(data["workspace"]["id"], r"^ws_[0-9a-f]{12}$")
+        self.assertEqual(data["workspace"]["label"], "proj-b")
+
+    def test_post_id_freeform_dots_not_rejected(self):
+        """The id field is a free-form label seed now: dots/spaces are
+        fine in labels and never reach the id grammar."""
+        resp = self.srv.request(
+            "POST", "/v1/workspaces", {"id": "my.proj v2"})
+        self.assertEqual(resp.status, 201)
+        data = json.loads(resp.read().decode())
+        self.assertEqual(data["workspace"]["label"], "my.proj v2")
+        self.assertRegex(data["workspace"]["id"], r"^ws_[0-9a-f]{12}$")
+
     def test_get_personas_workspace_scoped(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         resp = self.srv.request("GET", "/v1/personas?workspace=demo")
         self.assertEqual(resp.status, 200)
         data = json.loads(resp.read().decode())
@@ -351,7 +374,7 @@ class TestWorkspaceRoutes(unittest.TestCase):
         self.assertEqual(resp.status, 400)
 
     def test_session_roundtrip(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         base = "/v1/workspaces/demo/personas/cos"
         # create the persona manifest explicitly (equal persona, not default)
         resp = self.srv.request(
@@ -384,7 +407,7 @@ class TestWorkspaceRoutes(unittest.TestCase):
         self.assertEqual(json.loads(resp.read().decode())["sessions"], [])
 
     def test_session_list_filters_empty_and_delegate(self):
-        ws = create_workspace(ws_id="demo")
+        ws = Host.from_env().create("demo")
         base = "/v1/workspaces/demo/personas/cos"
         resp = self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
@@ -420,13 +443,13 @@ class TestWorkspaceRoutes(unittest.TestCase):
         self.assertEqual(ids, {fresh, dlg, stale})
 
     def test_session_routes_reject_traversal(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         resp = self.srv.request(
             "GET", "/v1/workspaces/demo/personas/..%2Fevil/sessions")
         self.assertIn(resp.status, (400, 404))
 
     def test_inbox_handoff_roundtrip(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         resp = self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         self.assertEqual(resp.status, 201)
@@ -460,7 +483,7 @@ class TestWorkspaceRoutes(unittest.TestCase):
         self.assertEqual(resp.status, 400)
 
     def test_inbox_requires_title(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         resp = self.srv.request(
             "POST", "/v1/workspaces/demo/personas/default/inbox", {})
         self.assertEqual(resp.status, 400)
@@ -468,7 +491,7 @@ class TestWorkspaceRoutes(unittest.TestCase):
     def test_create_persona_enforces_field_allowlist(self):
         from agents_relay.workspaces import create_persona, get_persona
 
-        ws = create_workspace(ws_id="demo")
+        ws = Host.from_env().create("demo")
         row = create_persona(
             ws,
             "analyst",
@@ -513,8 +536,64 @@ class TestWorkspaceRoutes(unittest.TestCase):
         )
         self.assertNotIn("allowed_kinds", ops_disk)
 
+    def test_create_persona_materializes_real_klanker_n_name(self):
+        from agents_relay.workspaces import create_persona
+
+        ws = Host.from_env().create("demo")
+        row = create_persona(ws, "ops", {})
+        self.assertEqual(row["name"], "Klanker #2")  # default already exists
+        on_disk = json.loads(
+            (ws.personas / "ops" / "persona.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(on_disk["name"], "Klanker #2")
+
+        resp = self.srv.request(
+            "POST", "/v1/workspaces/demo/personas", {"id": "blank", "name": ""})
+        self.assertEqual(resp.status, 201)
+        body = json.loads(resp.read().decode())
+        self.assertEqual(body["persona"]["name"], "Klanker #3")
+
+    def test_materialized_name_counts_archived_and_tombstoned_personas(self):
+        from agents_relay.workspaces import (
+            create_persona, delete_persona, materialized_persona_name,
+            purge_archived_persona)
+
+        ws = Host.from_env().create("demo")
+        create_persona(ws, "alpha", {"name": "Alpha"})
+        create_persona(ws, "beta", {"name": "Beta"})
+        # Three personas total (default + two named): the next empty-name
+        # create is #4, matching the user-facing counting rule.
+        row = create_persona(ws, "newcomer", {"name": "  "})
+        self.assertEqual(row["name"], "Klanker #4")
+
+        self.assertEqual(delete_persona(ws, "newcomer"), "archived")
+        self.assertEqual(materialized_persona_name(ws), "Klanker #5")
+        purge_archived_persona(ws, "newcomer")
+        self.assertEqual(
+            materialized_persona_name(ws), "Klanker #5",
+            "the deleted entity's durable tombstone still counts")
+        row = create_persona(ws, "after-delete", {})
+        self.assertEqual(row["name"], "Klanker #5")
+
+    def test_materialized_name_counts_synced_only_archived_persona(self):
+        from agents_relay.storeproj import archive_persona_datom
+        from agents_relay.workspaces import materialized_persona_name
+
+        ws = Host.from_env().create("demo")
+        archive_persona_datom(ws, "ghost")
+        # default + synced-only archived ghost => the next persona is #3.
+        self.assertEqual(materialized_persona_name(ws), "Klanker #3")
+
+    def test_materialized_name_never_reuses_visible_klanker_label(self):
+        from agents_relay.workspaces import create_persona, materialized_persona_name
+
+        ws = Host.from_env().create("demo")
+        create_persona(ws, "manual", {"name": "Klanker #3"})
+        # default + manual => count+1 is 3, but that display label is taken.
+        self.assertEqual(materialized_persona_name(ws), "Klanker #4")
+
     def test_upsert_persona_updates_existing_manifest_and_preserves_empty_post(self):
-        ws = create_workspace(ws_id="demo")
+        ws = Host.from_env().create("demo")
         resp1 = self.srv.request(
             "POST",
             "/v1/workspaces/demo/personas",
@@ -569,7 +648,7 @@ class TestWorkspaceRoutes(unittest.TestCase):
     def test_get_persona_rejects_invalid_id(self):
         from agents_relay.workspaces import get_persona
 
-        ws = create_workspace(ws_id="demo")
+        ws = Host.from_env().create("demo")
         self.assertIsNone(get_persona(ws, "missing-persona"))
         for bad in ("../evil", "a/b", ""):
             with self.assertRaises(ValueError):
@@ -581,8 +660,8 @@ class TestWorkspaceRoutes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {"AGENTS_HOST_DIR": tmp}, clear=False):
                 os.environ.pop("AGENTS_WORKSPACES_DIR", None)
-                create_workspace(ws_id="alpha")
-                create_workspace(ws_id="beta")
+                Host.from_env().create("alpha")
+                Host.from_env().create("beta")
                 with warnings.catch_warnings(record=True) as seen:
                     warnings.simplefilter("always")
                     ids = [w.id for w in list_workspaces()]
@@ -636,7 +715,6 @@ class TestHandoffWake(unittest.TestCase):
         import time as _time
 
         from agents_workspace.inbox import find_task
-        from agents_workspace import Host
 
         deadline = _time.monotonic() + 5
         ws = Host.from_env().workspace("demo")
@@ -648,7 +726,7 @@ class TestHandoffWake(unittest.TestCase):
         self.fail(f"task {tid} never reached {status}")
 
     def test_wake_runs_detached_turn(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         tid = self._mk_task()
@@ -675,7 +753,7 @@ class TestHandoffWake(unittest.TestCase):
         self.assertEqual(env["AGENTS_PERSONA_HOP"], "1")
 
     def test_wake_honors_target_peer_policy(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas",
             {"id": "cos", "accepts_messages": False})
@@ -689,7 +767,7 @@ class TestHandoffWake(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_wake_marks_failed_on_turn_error(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         self.srv.close()
@@ -725,7 +803,6 @@ class TestHandoffWake(unittest.TestCase):
     def _stranded(self, tid: str):
         """Crash state: queue entry + task stuck at running (#93)."""
         from agents_relay import wake
-        from agents_workspace import Host
         from agents_workspace.inbox import find_task
 
         ws = Host.from_env().workspace("demo")
@@ -747,7 +824,7 @@ class TestHandoffWake(unittest.TestCase):
         self.srv = _Server(_cfg(), on_turn=hook)
 
     def test_wake_queue_cleared_on_finish(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         tid = self._mk_task()
@@ -759,7 +836,6 @@ class TestHandoffWake(unittest.TestCase):
         resp.read()
         self._wait_task("cos", tid)
         from agents_relay import wake
-        from agents_workspace import Host
 
         # status=done lands before _dequeue; join the wake thread first.
         wake.drain(timeout=5)
@@ -767,7 +843,7 @@ class TestHandoffWake(unittest.TestCase):
         self.assertEqual(list(qdir.glob("*.json")), [])
 
     def test_boot_replays_stranded_handoff(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         tid = self._mk_task()
@@ -784,7 +860,7 @@ class TestHandoffWake(unittest.TestCase):
             list((ws.relay_state / "handoffs").glob("*.json")), [])
 
     def test_replay_honors_post_move_policy(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         tid = self._mk_task()
@@ -804,7 +880,7 @@ class TestHandoffWake(unittest.TestCase):
             list((ws.relay_state / "handoffs").glob("*.json")), [])
 
     def test_replay_drops_terminal_and_missing_tasks(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         tid = self._mk_task()
@@ -823,7 +899,7 @@ class TestHandoffWake(unittest.TestCase):
 
     def test_handler_error_returns_500_not_disconnect(self):
         """A crashing handler must answer 500 JSON, not drop the socket."""
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         tid = self._mk_task()
@@ -838,7 +914,7 @@ class TestHandoffWake(unittest.TestCase):
         self.assertFalse(data["ok"])
 
     def test_team_inbox_feed(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         self.srv.request(
             "POST", "/v1/workspaces/demo/personas", {"id": "cos"})
         tid = self._mk_task()
@@ -894,7 +970,6 @@ class StateDirTests(unittest.TestCase):
         self.assertTrue(any("agents-workspace migrate" in str(w.message) for w in seen))
 
     def test_turn_env_scoped_by_role_and_provider_key(self):
-        from agents_workspace import Host
 
         with tempfile.TemporaryDirectory() as tmp:
             host_dir = Path(tmp) / "host"
@@ -983,7 +1058,7 @@ class TestPatchWorkspace(unittest.TestCase):
         self.dir.cleanup()
 
     def test_patch_updates_and_get_reflects(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         proj = Path(self.dir.name) / "projA"
         proj.mkdir()
         resp = self.srv.request(
@@ -1007,7 +1082,7 @@ class TestPatchWorkspace(unittest.TestCase):
         self.assertEqual(row["approval_mode"], "strict")
 
     def test_patch_requires_auth(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         conn = HTTPConnection(self.srv.host, self.srv.port, timeout=10)
         conn.request(
             "PATCH", "/v1/workspaces/demo",
@@ -1025,15 +1100,14 @@ class TestPatchWorkspace(unittest.TestCase):
         self.assertEqual(resp.status, 404)
 
     def test_patch_invalid_approval_400(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         resp = self.srv.request(
             "PATCH", "/v1/workspaces/demo", {"approval_mode": "yolo"})
         resp.read()
         self.assertEqual(resp.status, 400)
 
     def test_patch_secret_workdir_400(self):
-        create_workspace(ws_id="demo")
-        from agents_workspace import Host
+        Host.from_env().create("demo")
 
         host = Host.from_env()
         resp = self.srv.request(
@@ -1043,7 +1117,7 @@ class TestPatchWorkspace(unittest.TestCase):
         self.assertEqual(resp.status, 400)
 
     def test_patch_unknown_field_400(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         resp = self.srv.request(
             "PATCH", "/v1/workspaces/demo", {"secret_key": "x"})
         resp.read()
@@ -1082,7 +1156,6 @@ class TestTurnWorkspaceWorkdir(unittest.TestCase):
                 },
                 clear=False,
             ):
-                from agents_workspace import Host
 
                 host = Host.from_env()
                 proj = Path(tmp) / "demo-proj"
@@ -1101,7 +1174,6 @@ class TestTurnWorkspaceWorkdir(unittest.TestCase):
                 {"AGENTS_HOST_DIR": str(host_dir)},
                 clear=False,
             ):
-                from agents_workspace import Host
 
                 host = Host.from_env()
                 host.create("demo")
@@ -1115,7 +1187,6 @@ class TestTurnWorkspaceWorkdir(unittest.TestCase):
 
 class TestPersonaTrailingSlashRegression(unittest.TestCase):
     def test_patch_persona_trailing_slash_returns_400_not_500(self):
-        from agents_workspace import Host
 
         Host.from_env().create("demo")
         srv = _Server(_cfg())
@@ -1154,7 +1225,7 @@ class TestW22PatchFoldersIsolation(unittest.TestCase):
         return next(r for r in data["workspaces"] if r["id"] == ws_id)
 
     def test_patch_folders_roundtrip(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         folder = Path(self.dir.name) / "shared-docs"
         folder.mkdir()
         resp = self._patch("demo", {"folders": [str(folder)]})
@@ -1162,7 +1233,6 @@ class TestW22PatchFoldersIsolation(unittest.TestCase):
         row = self._row("demo")
         self.assertEqual(row["folders"], [str(folder.resolve())])
         # host-local persistence: host_paths.json, not workspace.json
-        from agents_workspace import Host
 
         host = Host.from_env()
         self.assertEqual(host.get_folders("demo"), [str(folder.resolve())])
@@ -1172,26 +1242,26 @@ class TestW22PatchFoldersIsolation(unittest.TestCase):
         self.assertNotIn("folders", ws_json)
 
     def test_patch_folders_root_rejected_400(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         root = str(Path(self.dir.name).anchor) or "/"
         resp = self._patch("demo", {"folders": [root]})
         resp.read()
         self.assertEqual(resp.status, 400)
 
     def test_patch_folders_not_a_list_400(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         resp = self._patch("demo", {"folders": "C:\\x"})
         resp.read()
         self.assertEqual(resp.status, 400)
 
     def test_patch_folders_empty_entry_400(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         resp = self._patch("demo", {"folders": ["   "]})
         resp.read()
         self.assertEqual(resp.status, 400)
 
     def test_patch_isolation_roundtrip(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         resp = self._patch("demo", {"isolation": "container"})
         self.assertEqual(resp.status, 200, resp.read())
         row = self._row("demo")
@@ -1202,13 +1272,13 @@ class TestW22PatchFoldersIsolation(unittest.TestCase):
         self.assertEqual(self._row("demo")["isolation"], "")
 
     def test_patch_isolation_invalid_400(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         resp = self._patch("demo", {"isolation": "outerspace"})
         resp.read()
         self.assertEqual(resp.status, 400)
 
     def test_get_rows_expose_isolation_fields(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         row = self._row("demo")
         self.assertIn("isolation", row)
         self.assertIn("effective_isolation", row)
@@ -1218,8 +1288,7 @@ class TestW22PatchFoldersIsolation(unittest.TestCase):
         self.assertFalse(row["effective_workdir_lock"])
 
     def test_shared_policy_forces_effective_workdir_lock(self):
-        create_workspace(ws_id="demo")
-        from agents_workspace import Host
+        Host.from_env().create("demo")
 
         Host.from_env().update_workspace(
             "demo", sync_policy="shared", sync_hosts=["hub-1"])
@@ -1227,18 +1296,17 @@ class TestW22PatchFoldersIsolation(unittest.TestCase):
         self.assertTrue(row["effective_workdir_lock"])
 
     def test_patch_execution_guest_mode_roundtrip(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         resp = self._patch("demo", {
             "execution": {"owner": "", "failover": "none", "lease_sec": 45,
                           "guest_mode": "sync_only"}})
         self.assertEqual(resp.status, 200, resp.read())
-        from agents_workspace import Host
 
         ws = Host.from_env().workspace("demo")
         self.assertEqual(ws.execution.get("guest_mode"), "sync_only")
 
     def test_patch_execution_guest_mode_invalid_400(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         resp = self._patch("demo", {
             "execution": {"owner": "", "failover": "none", "lease_sec": 45,
                           "guest_mode": "yolo"}})
@@ -1246,13 +1314,13 @@ class TestW22PatchFoldersIsolation(unittest.TestCase):
         self.assertEqual(resp.status, 400)
 
     def test_patch_local_strict_with_strict_approval_together(self):
-        create_workspace(ws_id="demo")
+        Host.from_env().create("demo")
         resp = self._patch("demo", {
             "execution": {"owner": "", "failover": "none", "lease_sec": 45,
                           "guest_mode": "local_strict"},
             "approval_mode": "strict"})
         self.assertEqual(resp.status, 200, resp.read())
-        from agents_workspace import Host, read_workspace_config
+        from agents_workspace import read_workspace_config
 
         ws = Host.from_env().workspace("demo")
         self.assertEqual(ws.execution.get("guest_mode"), "local_strict")

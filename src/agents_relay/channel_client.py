@@ -387,10 +387,14 @@ _STREAM_PATHS = ("/v1/chat/stream", "/v1/runs/stream", "/v1/stream", "/v1/events
 # credential-bearing surfaces are never reachable through the channel —
 # regardless of who asked the hub to proxy. Anything under these prefixes
 # could mint credentials, manage devices, rewrite policy, or pivot.
+# /v1/model is deliberately absent: execution-host picks must be readable and
+# writable through remote mounts, and the turn surfaces already carry explicit
+# provider/model overrides, so denying the pick store bought no execution
+# isolation while breaking the remote-picker contract.
 _RPC_DENY_ALWAYS = (
     "/v1/pair", "/v1/hub", "/v1/remotes", "/v1/remote", "/v1/discover",
     "/v1/clients", "/v1/secrets", "/v1/vault", "/v1/ws/invite",
-    "/v1/approvals", "/v1/model", "/v1/auth", "/v1/klanker/routines",
+    "/v1/approvals", "/v1/auth", "/v1/klanker/routines",
     "/v1/klanker/skills", "/v1/klanker/memory", "/v1/klanker/doctor",
     "/v1/klanker/bg", "/v1/klanker/files", "/v1/klanker/stats",
     "/v1/klanker/sessions/fork", "/v1/jobs",

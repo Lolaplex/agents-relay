@@ -390,3 +390,63 @@ class TestGatewayClientRemoteVault(unittest.TestCase):
                 client = GatewayClient(base_url="https://o.example:8787")
                 self.assertEqual(
                     client._headers()["Authorization"], "Bearer tok-office")
+class TestChannelProxyTimeouts(unittest.TestCase):
+    """klanker#254 — channel proxy shares the streaming/non-streaming
+    timeout split with the direct proxy, and rpc timeout maps to 504."""
+
+    def _run_proxy(self, rest: str, frames: list[dict]) -> tuple[list, dict]:
+        from agents_relay import remotes as remotes_mod
+
+        seen: dict = {}
+        writes: list = []
+
+        class FakeHub:
+            def rpc_call(self, device_id, method, params, *, timeout_sec=None):
+                seen["timeout_sec"] = timeout_sec
+                return iter(frames)
+
+        class FakeWfile:
+            def write(self, b):
+                pass
+
+            def flush(self):
+                pass
+
+        class FakeHandler:
+            command = "GET"
+            headers: dict = {}
+            wfile = FakeWfile()
+
+            def _write_json(self, body, status):
+                writes.append((status, body))
+
+        with patch("agents_relay.channel.hub", lambda: FakeHub()):
+            remotes_mod._proxy_via_channel(FakeHandler(), {"device_id": "dev-x"}, rest, "")
+        return writes, seen
+
+    def test_timeout_split_and_status_mapping(self):
+        from agents_relay import remotes as remotes_mod
+
+        for rest, want_timeout in (
+            ("/v1/workspaces", 30.0),
+            ("/health", 30.0),
+            ("/v1/chat/stream", 600.0),
+            ("/v1/runs/stream", 600.0),
+        ):
+            _, seen = self._run_proxy(rest, [{"error": "device offline"}])
+            self.assertEqual(seen["timeout_sec"], want_timeout, rest)
+
+        writes, _ = self._run_proxy("/v1/workspaces", [{"error": "rpc timeout"}])
+        self.assertEqual(writes[0][0], 504)
+
+        writes, _ = self._run_proxy("/v1/workspaces", [{"error": "device offline"}])
+        self.assertEqual(writes[0][0], 503)
+
+        writes, _ = self._run_proxy("/v1/workspaces", [{"error": "device disconnected"}])
+        self.assertEqual(writes[0][0], 503)
+
+        writes, _ = self._run_proxy(
+            "/v1/workspaces",
+            [{"error": "channel http rpc denied: workspace enumeration", "status": 403}],
+        )
+        self.assertEqual(writes[0][0], 403)
