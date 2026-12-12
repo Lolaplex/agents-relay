@@ -77,29 +77,12 @@ def _write_status(
     reply_summary: str = "",
     note: str = "",
 ) -> dict[str, Any] | None:
-    """In-place task write on the current owner's inbox file."""
-    from agents_workspace.inbox import (
-        _task_path,
-        _write_task,
-        find_task,
-        persona_inbox,
-    )
+    """Task write over the file+store union (never materializes a file)."""
+    from .inboxsync import write_status
 
-    hit = find_task(ws, task_id)
-    if hit is None:
-        return None
-    owner, task = hit
-    task["status"] = status
-    if result:
-        task["result"] = result[:4000]
-    if reply_summary:
-        task["reply_summary"] = reply_summary[:1000]
-    task.setdefault("events", []).append(
-        {"at": _ts(), "event": f"wake-{status}", "note": note}
-    )
-    _write_task(_task_path(persona_inbox(ws, owner), task_id), task)
-    task["owner"] = owner
-    return task
+    return write_status(
+        ws, task_id, status, result=result, reply_summary=reply_summary,
+        note=note)
 
 
 def _queue_dir(ws) -> Path:
@@ -134,17 +117,11 @@ def _refusal(ws, task: dict[str, Any]) -> str:
     The handoff itself enforces this at move time; wake re-checks so a
     queued or replayed task honors a policy that changed after the move.
     """
-    from agents_workspace.inbox import persona_meta
+    from .inboxsync import peer_policy_refusal
 
     owner = str(task.get("owner") or task.get("to_persona") or "")
-    meta = persona_meta(ws, owner)
-    if meta.get("accepts_messages") is False:
-        return f"persona {owner} does not accept messages"
     src = str(task.get("from_persona") or "")
-    peers = meta.get("allow_peers")
-    if src and isinstance(peers, list) and src not in [str(p) for p in peers]:
-        return f"persona {owner} does not accept {src}"
-    return ""
+    return peer_policy_refusal(ws, owner, src)
 
 
 def _prompt(task: dict[str, Any]) -> str:
@@ -156,16 +133,16 @@ def _prompt(task: dict[str, Any]) -> str:
 
 def _finish(ws, task_id: str, status: str, result: str, summary: str) -> None:
     """Persist the outcome; hand the task back when a reply was requested."""
-    from agents_workspace.inbox import find_task, reply_task
+    from .inboxsync import apply_reply, find_inbox_task
 
-    hit = find_task(ws, task_id)
+    hit = find_inbox_task(ws, task_id)
     if hit is None:
         return
-    _owner, task = hit
+    task = hit.get("task") or {}
     wants_reply = task.get("mode") == "ask" or bool(task.get("reply_to"))
     if wants_reply:
         try:
-            reply_task(
+            apply_reply(
                 ws,
                 task_id,
                 result=result[:4000],
@@ -258,8 +235,8 @@ def wake_task(
 
 
 def team_inbox(ws, *, limit: int = _RECENT_LIMIT) -> dict[str, Any]:
-    """Workspace-wide inbox feed: per-persona counts + recent handoffs."""
-    from agents_workspace.inbox import list_inbox
+    """Workspace-wide inbox feed over the file+store read union."""
+    from .inboxsync import merged_inbox
 
     personas: dict[str, dict[str, int]] = {}
     recent: list[dict[str, Any]] = []
@@ -268,27 +245,49 @@ def team_inbox(ws, *, limit: int = _RECENT_LIMIT) -> dict[str, Any]:
         for pdir in sorted(root.iterdir()):
             if not pdir.is_dir() or pdir.name.startswith("."):
                 continue
-            tasks = list_inbox(ws, pdir.name)
-            if not tasks and not (pdir / "persona.json").is_file():
+            if not (pdir / "persona.json").is_file():
                 continue
-            counts = {"open": 0, "running": 0, "done": 0, "failed": 0}
-            for task in tasks:
-                status = str(task.get("status") or "open")
-                counts[status] = counts.get(status, 0) + 1
-            counts["unread"] = counts["open"]
-            counts["total"] = len(tasks)
-            personas[pdir.name] = counts
-            for task in tasks:
-                for ev in task.get("events") or []:
-                    if ev.get("event") in ("handoff", "reply"):
-                        recent.append({
-                            "at": str(ev.get("at") or ""),
-                            "task": task.get("id"),
-                            "title": task.get("title") or "",
-                            "status": task.get("status") or "",
-                            "from": ev.get("from") or "",
-                            "to": ev.get("to") or "",
-                        })
+            personas[pdir.name] = {
+                "open": 0, "running": 0, "done": 0, "failed": 0,
+                "unread": 0, "total": 0,
+            }
+    # Synced-only personas are legitimate workload/policy participants.
+    from .workspaces import list_personas
+
+    for row in list_personas(ws):
+        pid = str(row.get("id") or "")
+        if pid:
+            personas.setdefault(pid, {
+                "open": 0, "running": 0, "done": 0, "failed": 0,
+                "unread": 0, "total": 0,
+            })
+    for hit in merged_inbox(ws).values():
+        task = hit.get("task")
+        if not isinstance(task, dict):
+            continue
+        owner = str(task.get("owner") or "")
+        if not owner:
+            continue
+        counts = personas.setdefault(owner, {
+            "open": 0, "running": 0, "done": 0, "failed": 0,
+            "unread": 0, "total": 0,
+        })
+        status = str(task.get("status") or "open")
+        counts[status] = counts.get(status, 0) + 1
+        counts["total"] = counts.get("total", 0) + 1
+        counts["unread"] = counts.get("open", 0)
+        for ev in task.get("events") or []:
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("event") in ("handoff", "reply"):
+                recent.append({
+                    "at": str(ev.get("at") or ""),
+                    "task": task.get("id"),
+                    "title": task.get("title") or "",
+                    "status": task.get("status") or "",
+                    "from": ev.get("from") or "",
+                    "to": ev.get("to") or "",
+                })
     recent.sort(key=lambda row: row["at"], reverse=True)
     return {"personas": personas, "recent": recent[: max(1, int(limit))]}
 
@@ -306,7 +305,7 @@ def replay(
     dropped; everything else goes through ``wake_task`` again, which
     re-checks the current persona peer policy before spawning.
     """
-    from agents_workspace.inbox import find_task
+    from .inboxsync import find_inbox_task
 
     qdir = Path(ws.relay_state) / _QUEUE_DIR
     if not qdir.is_dir():
@@ -319,11 +318,11 @@ def replay(
             tid = str(rec.get("task_id") or tid)
         except (OSError, ValueError):
             pass
-        hit = find_task(ws, tid)
-        if hit is None or str(hit[1].get("status") or "") in _TERMINAL:
+        hit = find_inbox_task(ws, tid)
+        if hit is None or str((hit.get("task") or {}).get("status") or "") in _TERMINAL:
             path.unlink(missing_ok=True)
             continue
-        _owner, task = hit
+        task = hit.get("task") or {}
         wake_task(
             ws, task, run_turn=run_turn, timeout_sec=timeout_sec,
             on_change=on_change)

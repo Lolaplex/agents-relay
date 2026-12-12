@@ -1,5 +1,5 @@
 """Optional read of the synced ``msg:*``/``session:*``/``frame:*`` /
-``persona:*`` projection in ``<ws>/store.db``.
+``persona:*`` / ``inbox:*`` projection in ``<ws>/store.db``.
 
 Klanker's msgsync projects trace messages into the workspace store; a
 host that received ``store.db`` via ws-share holds the projection without
@@ -21,6 +21,7 @@ mark survives ws-share replication on both directions.
 from __future__ import annotations
 
 import hashlib
+import json
 import time
 from datetime import datetime
 from pathlib import Path
@@ -415,6 +416,64 @@ def synced_personas(ws) -> dict:
         }
     except Exception:
         return _empty_persona_projection()
+    finally:
+        conn.close()
+
+
+def _empty_inbox_projection() -> dict:
+    return {"rows": {}, "dead": set()}
+
+
+def synced_inbox(ws) -> dict:
+    """Projected inbox task blobs keyed by stable ``inbox:<origin>/<task>``.
+
+    The return shape is deliberately low-level (``rows`` plus the tombstoned
+    entity set ``dead``) because ownership lives inside the mutable JSON
+    blob, not in the entity id.  ``task_ms``/``deleted_ms`` are derived from
+    the winning datom ords and are comparison hints for the file+store union;
+    the blob itself remains the single source of task fields.
+    """
+    conn = _connect(ws)
+    if conn is None:
+        return _empty_inbox_projection()
+    try:
+        rows: dict[str, dict[str, Any]] = {}
+        for e, a, v in conn.execute(
+                "SELECT e, a, v FROM v_current"
+                " WHERE e LIKE 'inbox:%' AND a IN"
+                " ('inbox:task', 'inbox:deleted')"):
+            entity = str(e)
+            row = rows.setdefault(entity, {"entity": entity})
+            if a == "inbox:task":
+                try:
+                    task = json.loads(str(v))
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if isinstance(task, dict):
+                    row["task"] = task
+            elif a == "inbox:deleted":
+                row["deleted"] = str(v) == "true"
+        ords: dict[tuple[str, str], str] = {}
+        for e, a, ord_key in conn.execute(
+                "SELECT e, a, MAX(ord) FROM datom"
+                " WHERE e LIKE 'inbox:%' AND a IN"
+                " ('inbox:task', 'inbox:deleted')"
+                " GROUP BY e, a"):
+            ords[(str(e), str(a))] = str(ord_key or "")
+        dead: set[str] = set()
+        for entity, row in rows.items():
+            task_ord = ords.get((entity, "inbox:task"), "")
+            deleted_ord = ords.get((entity, "inbox:deleted"), "")
+            row["task_ord"] = task_ord
+            row["task_ms"] = _timestamp_ms(task_ord)
+            row["deleted_ord"] = deleted_ord
+            row["deleted_ms"] = _timestamp_ms(deleted_ord)
+            row.setdefault("deleted", False)
+            if row["deleted"]:
+                dead.add(entity)
+        return {"rows": rows, "dead": dead}
+    except Exception:
+        return _empty_inbox_projection()
     finally:
         conn.close()
 

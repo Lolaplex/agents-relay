@@ -3860,9 +3860,9 @@ class TurnHandler(BaseHTTPRequestHandler):
             if not to or not valid_id(to):
                 self.send_error(400, "handoff 'to' persona id is required")
                 return
-            from agents_workspace.inbox import handoff
+            from .inboxsync import InboxSyncError, apply_handoff
             try:
-                task = handoff(
+                task = apply_handoff(
                     ws, parts[7], to,
                     from_persona=persona,
                     note=str(body.get("note") or ""),
@@ -3870,6 +3870,9 @@ class TurnHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 msg = str(exc)
                 self.send_error(404 if "unknown task" in msg else 400, msg)
+                return
+            except InboxSyncError as exc:
+                self.send_error(503, str(exc))
                 return
             _emit_relay_event(
                 "inbox.changed",
@@ -3913,11 +3916,11 @@ class TurnHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self.send_error(400, str(exc))
             return
-        from agents_workspace.inbox import list_inbox
+        from .inboxsync import list_inbox_union
 
         self._write_json(
             {"ok": True, "workspace": ws.id, "persona": persona,
-             "inbox": list_inbox(ws, persona)}, 200)
+             "inbox": list_inbox_union(ws, persona)}, 200)
 
     def _require_ws_access(self, ws_ref: str):
         """Workspace object after id, ws_member allowlist, and device admission checks."""
