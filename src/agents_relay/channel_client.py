@@ -5,7 +5,7 @@ SSE reader (downstream) + batched POST sender (upstream) + reconnect with
 ``?since=`` resume. ``rpc-req`` frames are dispatched to local methods —
 the device pulls work; the hub never calls it unauthenticated.
 
-v0 methods: ``ping``, ``status``, ``turn.stream``.
+v0 methods: ``ping``, ``status``, ``http``, ``turn.stream``, ``blob.fetch``.
 """
 from __future__ import annotations
 
@@ -766,6 +766,32 @@ def _rpc_http(params: dict, cfg: RelayConfig) -> Iterator[dict]:
            "body_b64": base64.b64encode(raw).decode("ascii"), "done": True}
 
 
+# Host-owned blob serving implementation (klanker wires it at serve time).
+# The relay owns only the authenticated transport shape; it deliberately
+# knows nothing about workspace blob roots, digest indexes, or caches.
+_blob_fetch_provider: Callable[[dict, RelayConfig], Iterator[dict]] | None = None
+
+
+def set_blob_fetch_provider(
+        fn: Callable[[dict, RelayConfig], Iterator[dict]] | None):
+    """Register (or clear) the device-local ``blob.fetch`` RPC provider."""
+    global _blob_fetch_provider
+    _blob_fetch_provider = fn
+    return fn
+
+
+def _rpc_blob_fetch(params: dict, cfg: RelayConfig) -> Iterator[dict]:
+    fn = _blob_fetch_provider
+    if fn is None:
+        yield {
+            "error": "blob_fetch_unavailable",
+            "message": "no blob fetch provider is registered on this device",
+            "done": True,
+        }
+        return
+    yield from fn(params, cfg)
+
+
 def _rpc_turn_stream(params: dict, cfg: RelayConfig) -> Iterator[dict]:
     from .turn import TurnParams, iter_loop_stream_live, turn_params_from_body
 
@@ -803,6 +829,7 @@ _RPC_METHODS: dict[str, Callable[[dict, RelayConfig], Iterator[dict]]] = {
     "status": _rpc_status,
     "http": _rpc_http,
     "turn.stream": _rpc_turn_stream,
+    "blob.fetch": _rpc_blob_fetch,
 }
 
 
@@ -904,6 +931,25 @@ class ChannelClient:
         except queue.Full:
             log.warning("outbox full, dropped %s", kind)
 
+    def _send_rpc_res(self, payload: dict, msg_id: str) -> None:
+        """Enqueue one rpc-res frame without the fire-and-forget drop path.
+
+        Op frames are cursor-redelivered by the sync layer, so ``send`` may
+        drop under pressure.  RPC frames have no replay/redelivery leg — a
+        dropped chunk would corrupt a streamed blob body — so this worker
+        waits while the sender drains a transiently full outbox.
+        """
+        envelope = {"v": 1, "ch": self.device_id, "kind": "rpc-res",
+                    "id": msg_id, "ts": time.time(), "payload": payload}
+        deadline = time.monotonic() + 30.0
+        while not self._stop.is_set() and time.monotonic() < deadline:
+            try:
+                self._outbox.put(envelope, timeout=0.5)
+                return
+            except queue.Full:
+                continue
+        log.warning("rpc-res outbox full for %s — dropping frame", msg_id)
+
     def _sender(self) -> None:
         while not self._stop.is_set():
             batch: list[dict] = []
@@ -927,19 +973,26 @@ class ChannelClient:
         payload = msg.get("payload") or {}
         method = str(payload.get("method") or "")
         params = payload.get("params") or {}
+        if method == "blob.fetch":
+            # The hub-supplied target hint is routing metadata, not identity
+            # proof.  Bind the provider-visible target to the device that
+            # actually received this authenticated channel frame so a wrong
+            # or malicious hint cannot borrow another member's ACL.
+            params = dict(params) if isinstance(params, dict) else {}
+            params["target_device"] = self.device_id
         fn = _RPC_METHODS.get(method)
         if fn is None:
-            self.send("rpc-res", {"error": f"unknown method: {method}"}, msg_id=rpc_id)
+            self._send_rpc_res({"error": f"unknown method: {method}"}, rpc_id)
             return
 
         def work() -> None:
             try:
                 for frame in fn(params, self.cfg):
-                    self.send("rpc-res", frame, msg_id=rpc_id)
+                    self._send_rpc_res(frame, rpc_id)
                     if frame.get("done") or frame.get("error"):
                         return
             except Exception as exc:  # noqa: BLE001 - report, don't die
-                self.send("rpc-res", {"error": str(exc)}, msg_id=rpc_id)
+                self._send_rpc_res({"error": str(exc)}, rpc_id)
 
         threading.Thread(target=work, daemon=True).start()
 

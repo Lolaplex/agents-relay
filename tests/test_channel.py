@@ -13,7 +13,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
 
-from agents_relay import channel, devices
+from agents_relay import channel, channel_client, devices
 from agents_workspace import Host
 from agents_relay.channel_client import ChannelClient, _store_hubs
 from agents_relay.config import RelayConfig
@@ -654,6 +654,37 @@ class TestChannelE2E(unittest.TestCase):
             timeout_sec=10))
         self.assertTrue(frames[-1].get("done"))
         self.assertEqual(frames[-1].get("status"), 200)
+
+    def test_e2e_blob_fetch_rpc_streams_ordered_frames(self):
+        did = self._connect_client()
+        self._wait_connected(did)
+        payload = b"blob-fetch-e2e" * 4096
+
+        def provider(params, cfg):
+            import base64
+
+            self.assertEqual(params["workspace"], "w1")
+            self.assertEqual(params["target_device"], did)
+            yield {"meta": {"sha256": "0" * 64, "size": len(payload)}}
+            for pos in range(0, len(payload), 8192):
+                yield {"data_b64": base64.b64encode(payload[pos:pos + 8192]).decode("ascii")}
+            yield {"done": True, "sha256": "0" * 64, "size": len(payload)}
+
+        channel_client.set_blob_fetch_provider(provider)
+        try:
+            frames = list(channel.hub().rpc_call(
+                did, "blob.fetch", {"workspace": "w1", "digest": "0" * 12},
+                timeout_sec=10))
+        finally:
+            channel_client.set_blob_fetch_provider(None)
+        self.assertTrue(frames[-1].get("done"))
+        import base64
+
+        body = b"".join(
+            base64.b64decode(str(f.get("data_b64") or ""))
+            for f in frames if f.get("data_b64"))
+        self.assertEqual(body, payload)
+        self.assertEqual(frames[0]["meta"]["size"], len(payload))
 
     def test_e2e_auto_remote_and_channel_proxy(self):
         did = self._connect_client()
