@@ -642,13 +642,14 @@ def _container_rewrite(
     return to_container_argv(ws, argv), to_container_env(ws, env), ws
 
 
-_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
-
-
 def valid_id(ref: str) -> bool:
-    """A workspace or persona id: no separators, no traversal, no labels."""
-    needle = (ref or "").strip()
-    return bool(_ID_RE.fullmatch(needle)) and ".." not in needle
+    """A workspace or persona id: no separators, no traversal, no labels.
+
+    Delegates to the one canonical agents-workspace grammar (board #263):
+    alnum start, then alnum/_/-, no dots, max 64 chars."""
+    from agents_workspace.workspace import _is_valid_id
+
+    return _is_valid_id(ref)
 
 
 def resolve_workspace_id(ref: str) -> "Workspace":

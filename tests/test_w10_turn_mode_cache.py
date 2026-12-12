@@ -458,6 +458,8 @@ def test_workspaces_cache_refresh_and_mutation_invalidation(monkeypatch: pytest.
             "POST", "/v1/workspaces", {"id": "beta", "label": "Beta"}, headers=_auth()
         )
         assert status == 201, data
+        # universal minting: the POST response carries the minted id
+        beta = data["workspace"]["id"]
         after_create = len(calls)
         srv.json("GET", "/v1/workspaces", headers=_auth())
         assert len(calls) > after_create
@@ -465,7 +467,7 @@ def test_workspaces_cache_refresh_and_mutation_invalidation(monkeypatch: pytest.
         after_repeat = len(calls)
 
         status, data = srv.json(
-            "PATCH", "/v1/workspaces/beta", {"label": "Beta 2"}, headers=_auth()
+            "PATCH", f"/v1/workspaces/{beta}", {"label": "Beta 2"}, headers=_auth()
         )
         assert status == 200, data
         after_patch = len(calls)
@@ -475,7 +477,7 @@ def test_workspaces_cache_refresh_and_mutation_invalidation(monkeypatch: pytest.
 
         status, data = srv.json(
             "POST",
-            "/v1/workspaces/beta/personas",
+            f"/v1/workspaces/{beta}/personas",
             {"id": "worker", "name": "Worker"},
             headers=_auth(),
         )
@@ -484,7 +486,7 @@ def test_workspaces_cache_refresh_and_mutation_invalidation(monkeypatch: pytest.
         srv.json("GET", "/v1/workspaces", headers=_auth())
         assert len(calls) > after_persona
 
-        status, data = srv.json("DELETE", "/v1/workspaces/beta", headers=_auth())
+        status, data = srv.json("DELETE", f"/v1/workspaces/{beta}", headers=_auth())
         assert status == 200, data
         after_delete = len(calls)
         srv.json("GET", "/v1/workspaces", headers=_auth())

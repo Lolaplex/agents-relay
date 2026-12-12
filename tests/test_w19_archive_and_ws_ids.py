@@ -86,11 +86,13 @@ def _device_headers(row: dict) -> dict:
 
 
 def _create_ws(srv: _Server, ws_id: str, label: str = "Workspace") -> dict:
-    status, data = srv.request(
-        "POST", "/v1/workspaces", {"id": ws_id, "label": label},
-        headers=_admin())
-    assert status == 201, data
-    return data["workspace"]
+    """Setup helper for archive/persona route tests: creates the workspace
+    through the low-level Host API, where explicit ids remain valid (the
+    sync wire path depends on verbatim ids). POST /v1/workspaces never
+    honors caller ids anymore — that behavior is pinned separately."""
+    del srv  # creation is local setup, not the surface under test
+    ws = Host.from_env().create(ws_id, label=label)
+    return {"id": ws.id, "label": ws.label}
 
 
 def _create_persona(srv: _Server, ws_id: str, persona_id: str) -> dict:
@@ -145,23 +147,32 @@ def test_label_create_mints_unique_background_ids(srv: _Server) -> None:
     assert one["origin_host_id"]
     assert two["origin_host_id"]
 
+    # Board #263: a caller-supplied id is never honored as the workspace
+    # id — with an explicit label it is dropped entirely, without one it
+    # seeds the label. The server always mints ws_<12hex>.
     status, explicit = srv.request(
         "POST", "/v1/workspaces", {"id": "explicit-id", "label": "Explicit"},
         headers=_admin())
     assert status == 201, explicit
-    assert explicit["workspace"]["id"] == "explicit-id"
+    assert re.fullmatch(r"ws_[0-9a-f]{12}", explicit["workspace"]["id"])
+    assert explicit["workspace"]["id"] != "explicit-id"
     assert explicit["workspace"]["label"] == "Explicit"
     assert explicit["workspace"]["origin_host_id"]
 
+    status, seeded = srv.request(
+        "POST", "/v1/workspaces", {"id": "seed-only"}, headers=_admin())
+    assert status == 201, seeded
+    assert re.fullmatch(r"ws_[0-9a-f]{12}", seeded["workspace"]["id"])
+    assert seeded["workspace"]["label"] == "seed-only"
 
-def test_workspace_id_mint_falls_back_without_workspace_helper(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    import agents_workspace
 
-    monkeypatch.delattr(agents_workspace, "new_workspace_id", raising=False)
-    ws = workspaces_api.create_workspace(label="Fallback Project")
-    assert re.fullmatch(r"ws_[0-9a-f]{12}", ws.id)
-    assert ws.label == "Fallback Project"
+def test_create_workspace_always_mints_unique_ids() -> None:
+    one = workspaces_api.create_workspace(label="Fallback Project")
+    two = workspaces_api.create_workspace(label="Fallback Project")
+    assert re.fullmatch(r"ws_[0-9a-f]{12}", one.id)
+    assert re.fullmatch(r"ws_[0-9a-f]{12}", two.id)
+    assert one.id != two.id
+    assert one.label == "Fallback Project"
 
 
 def test_workspace_archive_fallback_without_host_helpers(
@@ -171,7 +182,7 @@ def test_workspace_archive_fallback_without_host_helpers(
             "purge_archived_workspace"):
         monkeypatch.delattr(Host, name, raising=False)
 
-    workspaces_api.create_workspace(ws_id="fallback-ws", label="Fallback")
+    Host.from_env().create("fallback-ws", label="Fallback")
     host = Host.from_env()
     archived = host.delete("fallback-ws")
     rows = workspaces_api.list_archived_workspaces()

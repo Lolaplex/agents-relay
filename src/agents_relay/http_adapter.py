@@ -2654,18 +2654,20 @@ class TurnHandler(BaseHTTPRequestHandler):
             body = self._read_json()
             if body is None:
                 return
+            # Universal minting (board #263): the server always mints the
+            # workspace id. A caller-supplied ``id`` is never honored as
+            # an id — it seeds the label when no explicit label is given.
             label = str(body.get("label") or "").strip()
             ws_id = str(body.get("id") or "").strip()
-            if ws_id and not valid_id(ws_id):
-                self.send_error(400, f"invalid workspace id: {ws_id!r}")
-                return
-            if not ws_id and not label:
-                self.send_error(400, "id or label is required")
+            if not label:
+                label = ws_id
+            if not label:
+                self.send_error(400, "label is required")
                 return
             from .workspaces import create_workspace
 
             try:
-                ws = create_workspace(label, ws_id)
+                ws = create_workspace(label)
             except ValueError as exc:
                 self.send_error(400, str(exc))
                 return

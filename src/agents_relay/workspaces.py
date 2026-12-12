@@ -96,43 +96,13 @@ def _ensure_workspace_origin(host: Host, ws: Workspace) -> None:
         pass
 
 
-def _mint_workspace_id(host: Host) -> str:
-    try:
-        import agents_workspace
+def create_workspace(label: str = "") -> Workspace:
+    """Create a workspace with a server-minted unique id (board #263).
 
-        fn = getattr(agents_workspace, "new_workspace_id", None)
-    except Exception:  # noqa: BLE001
-        fn = None
-    if callable(fn):
-        try:
-            return str(fn())
-        except TypeError:
-            return str(fn(host))
-    return f"ws_{secrets.token_hex(6)}"
-
-
-def _new_workspace_id(host: Host) -> str:
-    root = _host_workspaces_dir(host)
-    for _ in range(100):
-        cand = _mint_workspace_id(host).strip()
-        try:
-            cand = _valid_id(cand)
-        except ValueError:
-            continue
-        try:
-            exists = host.workspace_exists(cand)
-        except Exception:  # noqa: BLE001
-            exists = False
-        if not exists and not (root / cand).exists():
-            return cand
-    raise RuntimeError("could not mint a unique workspace id")
-
-
-def create_workspace(label: str = "", ws_id: str = "") -> Workspace:
-    """Create by explicit id, or mint a collision-free background id."""
+    There is no caller-chosen id on this surface: ``Host.create("")``
+    mints a collision-checked ``ws_<12hex>``; ``label`` is free-form."""
     host = Host.from_env()
-    clean_id = str(ws_id or "").strip()
-    ws = host.create(clean_id or _new_workspace_id(host), label=label)
+    ws = host.create("", label=str(label or "").strip())
     _ensure_workspace_origin(host, ws)
     invalidate_workspace_read_cache()
     return ws
