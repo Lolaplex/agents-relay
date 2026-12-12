@@ -150,6 +150,15 @@ class TestPolicyPatch(_Env):
                 {"execution": {"owner": "x", "bogus": 1}},
                 headers=auth)
             self.assertEqual(st, 400)
+            # klanker#276 wire invariant starts at the write path: host-local
+            # checkout paths never enter portable repos[] metadata.
+            st, _ = srv.req(
+                "PATCH", "/v1/workspaces/w1",
+                {"repos": [{"slug": "app", "url": "git@h:me/app.git",
+                            "checkout_mode": "shared",
+                            "path": "C:/host-local/checkout"}]},
+                headers=auth)
+            self.assertEqual(st, 400)
             # invariant: local + non-empty sync_hosts must fail too
             st, _ = srv.req(
                 "PATCH", "/v1/workspaces/w1",
