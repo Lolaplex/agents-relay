@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- User-plane channel transport now admits `user:op`/`user:ack` frames from and to authenticated `ws_member` devices so klanker can synchronize member-bound user planes; `client`/unknown devices remain blocked before stream, replay, or batch application. This is transport admission only — per-uid authorization stays fail-closed in klanker's usersync member-binding ACL, and owner-identity `hello` convergence remains strictly `host`-only.
 - `inboxsync._local_inbox_rows` no longer follows junctions/reparse points (klanker#312): persona inbox globbing descended into Windows directory junctions (`mklink /J`, no admin rights needed) because the leaf `is_symlink()` check is blind to reparse points — a junctioned persona or `inbox` directory would leak out-of-tree task files into syncable `inbox:*` datoms. Leaf and every directory component below the personas root are now lstat/reparse-checked.
 
 ### Added
