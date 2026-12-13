@@ -577,23 +577,26 @@ def _node_part(node: str) -> str:
 
 def _next_seq(conn, origin_actor: str) -> int:
     """Next origin_seq — continues past anything the store already
-    holds so a lost cursor can never reuse a seq (klanker msgsync)."""
-    row = conn.execute(
-        "SELECT MAX(origin_seq) FROM tx WHERE origin_actor = ?",
-        (origin_actor,)).fetchone()
-    return int(row[0] or 0) + 1 if row else 1
+    holds so a lost cursor can never reuse a seq (klanker msgsync).
+
+    Thin wrapper over the canonical agents-oplog-spec contract."""
+    from agents_oplog_spec.hlc import next_seq
+
+    return next_seq(conn, origin_actor)
 
 
 def _fresh_ord(conn, node: str) -> str:
     """Ord strictly above every datom already in the store — tombstones
     are rewrites relative to the projected stream and must win
-    v_current's max-ord rule on every host, replay included."""
-    ms = int(time.time() * 1000)
-    row = conn.execute("SELECT MAX(ord) FROM datom").fetchone()
-    head = str(row[0]).split(".", 1)[0] if row and row[0] else ""
-    if head.isdigit():
-        ms = max(ms, int(head) + 1)
-    return f"{ms:013d}.00000.{_node_part(node)}"
+    v_current's max-ord rule on every host, replay included.
+
+    Thin wrapper over the canonical agents-oplog-spec contract: the scan
+    is restricted to valid-shape HLC keys, so a malformed or legacy
+    high-sorting ord row can never inflate the seed (the unfiltered
+    ``MAX(ord)`` here was the Wave-1-documented divergence)."""
+    from agents_oplog_spec.hlc import fresh_ord
+
+    return fresh_ord(conn, node)
 
 
 def tombstone_session(ws, session_id: str, *, node: str = "") -> bool:

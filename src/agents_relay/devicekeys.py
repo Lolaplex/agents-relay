@@ -183,3 +183,112 @@ def check_nonce(device_id: str, nonce: str, *, consume: bool = False) -> bool:
 
 def clear_nonces() -> None:
     _STORE.clear()
+
+
+# --- user-plane keys + op-log envelope signing (D3, oplog-sig-ed25519/1) ------
+
+
+def user_key_slug(uid: str) -> str:
+    """Canonical key slug for one user-plane uid: ``user-<uid_lower>``."""
+    from agents_keys.store import slug_ok
+
+    norm = (uid or "").strip().lower()
+    slug = f"user-{norm}"
+    if not norm or not slug_ok(slug):
+        raise ValueError(f"user id does not yield a valid key slug: {uid!r}")
+    return slug
+
+
+def ensure_user_key(uid: str) -> str:
+    """Idempotently mint/load the user-plane keypair; returns the did:key.
+
+    Lives host-only at ``<host>/keys/user-<uid>.ed25519`` — inside the
+    never-sync boundary exactly like the device key. Never auto-rotates.
+    When the uid physically exists as a user plane and its ``user.json``
+    carries no did yet, the minted did is persisted best-effort.
+    """
+    from agents_keys.store import key_path, load, mint
+
+    slug = user_key_slug(uid)
+    path = key_path(slug)
+    if path.is_file():
+        try:
+            _key, did, _p = load(slug)
+            return did
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"user key at {path} is unreadable ({exc}); "
+                "refusing to auto-rotate — repair manually"
+            ) from exc
+    with _mint_lock:
+        if not path.is_file():
+            mint(slug)
+            log.warning(
+                "USER KEY MINTED: new ed25519 user-plane identity for %s at %s "
+                "(host-only, never synced, never auto-rotated)", uid, path)
+    _key, did, _p = load(slug)
+    try:
+        from agents_workspace.workspace import Host
+
+        host = Host.from_env()
+        uid_norm = (uid or "").strip().lower()
+        if host.user_exists(uid_norm):
+            user = host.user(uid_norm)
+            if not str(getattr(user, "did", "") or "").strip():
+                host.update_user(uid_norm, did=did)
+    except Exception as exc:  # noqa: BLE001 - best-effort did persistence
+        log.warning("could not persist user did onto user.json for %s: %s", uid, exc)
+    return did
+
+
+def sign_user(uid: str, message: bytes) -> str:
+    """base64url signature over ``message`` with the user-plane key."""
+    from agents_keys.store import load, sign_b64url
+
+    key, _did, _p = load(user_key_slug(uid))
+    return sign_b64url(key, message)
+
+
+def sign_oplog_envelope(envelope, scope: str, *, uid: str = "") -> dict:
+    """Sign one op-log envelope under ``oplog-sig-ed25519/1``.
+
+    ``user:<uid>`` scopes sign with the user-plane key of the uid embedded
+    in the scope (or the explicit ``uid`` override); every other scope
+    (``ws:<id>``) signs with this device's key. Returns the validated
+    ``{"v": 1, "signer": did, "sig": sig}`` auth object.
+    """
+    from agents_oplog_spec.signing import SIG_VERSION, signing_preimage, validate_auth
+
+    preimage = signing_preimage(envelope, scope)
+    if scope.startswith("user:"):
+        target_uid = (uid or "").strip() or scope.split(":", 1)[1]
+        did = ensure_user_key(target_uid)
+        sig = sign_user(target_uid, preimage)
+    else:
+        did = ensure_device_key()
+        sig = sign_device(preimage)
+    return validate_auth({"v": SIG_VERSION, "signer": did, "sig": sig})
+
+
+def verify_oplog_envelope(envelope, scope: str) -> tuple:
+    """Verify one op-log envelope's auth under ``oplog-sig-ed25519/1``.
+
+    Returns ``(ok, signer, reason)``: ``(False, "", "unsigned")`` when the
+    frame carries no auth, ``(False, "", "bad_auth")`` when the envelope or
+    auth shape is malformed, ``(True, signer, "")`` on a valid signature,
+    ``(False, signer, "bad_signature")`` otherwise.
+    """
+    from agents_oplog_spec.errors import EnvelopeError
+    from agents_oplog_spec.signing import signing_preimage
+
+    if not isinstance(envelope, dict) or "auth" not in envelope:
+        return (False, "", "unsigned")
+    try:
+        preimage = signing_preimage(envelope, scope)
+        signer = envelope["auth"]["signer"]
+        sig = envelope["auth"]["sig"]
+    except (EnvelopeError, KeyError, TypeError):
+        return (False, "", "bad_auth")
+    if verify_did_signature(signer, preimage, sig):
+        return (True, signer, "")
+    return (False, signer, "bad_signature")

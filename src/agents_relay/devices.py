@@ -120,6 +120,54 @@ def _store(rows: dict) -> None:
     _cache["rows"] = {}
 
 
+def device_pubkey(device_id: str) -> str:
+    """The device's registered pubkey did:key, or '' when absent/legacy."""
+    meta = load_devices().get((device_id or "").strip())
+    if meta is None:
+        return ""
+    return str(meta.get("pubkey_did") or "")
+
+
+def device_revoked_keys(device_id: str) -> tuple:
+    """did:keys this device rotated away from (revoked-in-registry)."""
+    meta = load_devices().get((device_id or "").strip())
+    if meta is None:
+        return ()
+    return tuple(str(k) for k in (meta.get("revoked_keys") or []) if str(k).strip())
+
+
+def all_device_pubkeys() -> dict:
+    """pubkey_did -> {device_id, role, host_id, allowlist} across the registry.
+
+    Rows without key material (pre-D1 legacy, never adopted) do not
+    appear — an unkeyed device must never masquerade as a keyed one.
+    """
+    out: dict = {}
+    for did, meta in load_devices().items():
+        pubkey = str(meta.get("pubkey_did") or "")
+        if not pubkey:
+            continue
+        out[pubkey] = {
+            "device_id": did,
+            "role": str(meta.get("role") or "host"),
+            "host_id": str(meta.get("host_id") or ""),
+            "allowlist": list(meta.get("allowlist") or []),
+        }
+    return out
+
+
+def all_revoked_keys() -> set:
+    """Every did:key any device rotated away from — verification must
+    refuse these even though they once were valid registry keys."""
+    out: set = set()
+    for meta in load_devices().values():
+        for key in meta.get("revoked_keys") or []:
+            key = str(key).strip()
+            if key:
+                out.add(key)
+    return out
+
+
 def apply_device_key(device_id: str, pubkey_did: str) -> str:
     """DID wave D1/D2 key registry transitions for ``pubkey_did``.
 
