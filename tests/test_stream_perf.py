@@ -145,8 +145,19 @@ class IterLoopStreamLiveTests(unittest.TestCase):
                 patch("agents_relay.turn._KEEPALIVE_SEC", 0.05),
             ):
                 gen = iter_loop_stream_live(self._params(), _cfg(tmp), cancel=cancel)
-                threading.Timer(0.2, cancel.set).start()
-                events = list(gen)
+                # No race against the keepalive interval: cancel exactly when
+                # the first keepalive is observed. The 5s timer is only a
+                # safety net so a broken loop can never hang the suite.
+                safety = threading.Timer(5.0, cancel.set)
+                safety.start()
+                events = []
+                try:
+                    for event in gen:
+                        events.append(event)
+                        if event.type == "keepalive":
+                            cancel.set()
+                finally:
+                    safety.cancel()
         self.assertTrue(any(e.type == "keepalive" for e in events))
 
     def test_live_stderr_lines(self):

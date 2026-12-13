@@ -699,6 +699,24 @@ def _owner_user_meta() -> dict:
         return {}
 
 
+def _scrub_keys_payload() -> dict:
+    """Fleet scrub key bundle for owner-mediated host pairing (klanker#316).
+
+    Best-effort: a vault hiccup must never break pairing — it logs loud
+    and ships no keys (the spoke simply fails closed on keyed scrubs
+    until a later pair/heal). Key bytes never enter the log. NEVER attach
+    this to ws/web/ws_member responses — it is fleet key material."""
+    try:
+        from .scrubkeys import export_fleet_scrub_bundle
+
+        return {"scrub_keys": export_fleet_scrub_bundle()}
+    except Exception as exc:  # noqa: BLE001
+        log.warning(
+            "fleet scrub key export failed during pairing (keys NOT "
+            "distributed to the joining host): %s", exc)
+        return {}
+
+
 def _owner_sync_on_host_redeem(device_id: str) -> None:
     """User-plane sync wiring when a host-role device redeems a pair.
 
@@ -2592,8 +2610,11 @@ class TurnHandler(BaseHTTPRequestHandler):
                         from .devices import apply_device_key
 
                         apply_device_key(did, presented_did)
-                    if (updated.get("role") or current_role) == "host":
+                    final_role = updated.get("role") or current_role
+                    if final_role == "host":
                         _owner_sync_on_host_redeem(did)
+                    scrub_bundle = (
+                        _scrub_keys_payload() if final_role == "host" else {})
                     self._write_json(
                         {"ok": True, "mode": "remote", "ws": "",
                          "host_id": entry.get("host_id", ""),
@@ -2601,8 +2622,9 @@ class TurnHandler(BaseHTTPRequestHandler):
                          "granted_by": granted_by,
                          "device_id": did, "token": "",
                          "reused": True,
-                         "role": updated.get("role") or current_role,
+                         "role": final_role,
                          **_owner_user_meta(),
+                         **scrub_bundle,
                          "hub": {
                              "stream": "/v1/hub/stream",
                              "send": "/v1/hub/send",
@@ -2649,6 +2671,9 @@ class TurnHandler(BaseHTTPRequestHandler):
                 # Host-role mint: propagate the hub owner identity and wire
                 # user-plane sync_hosts (best-effort, never fatal).
                 _owner_sync_on_host_redeem(dev["device_id"])
+            scrub_bundle = (
+                _scrub_keys_payload()
+                if entry["mode"] == "remote" and is_host_pair else {})
             self._write_json(
                 {
                     "ok": True,
@@ -2659,9 +2684,11 @@ class TurnHandler(BaseHTTPRequestHandler):
                     "granted_by": entry.get("granted_by", ""),
                     "device_id": dev["device_id"],
                     "token": dev["device_token"],
-                    # owner_user/owner_did only for host-role pairings —
-                    # ws_member guests never learn owner-plane identity.
+                    # owner_user/owner_did/scrub_keys only for host-role
+                    # pairings — ws_member guests never learn owner-plane
+                    # identity, and NEVER receive fleet key material.
                     **(_owner_user_meta() if is_host_pair else {}),
+                    **scrub_bundle,
                     "hub": {
                         "stream": "/v1/hub/stream",
                         "send": "/v1/hub/send",

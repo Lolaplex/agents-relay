@@ -432,6 +432,24 @@ def redeem_device(hub_url: str, credential: str, *, label: str = "",
         hub_uid = str(body.get("owner_user") or "").strip()
         if hub_uid:
             _adopt_hub_owner(hub_uid, str(body.get("owner_did") or "").strip())
+    # Fleet scrub key distribution (klanker#316): a remote host-role pair
+    # response carries the fleet's keyed-scrub generations. Import them
+    # into the local host vault and STRIP the raw material from the
+    # returned body — key hex must never leak into callers, hub records,
+    # or logs downstream.
+    if (body.get("mode") == "remote"
+            and body.get("role") != "ws_member"
+            and isinstance(body.get("scrub_keys"), dict)):
+        try:
+            from .scrubkeys import import_fleet_scrub_bundle
+
+            import_fleet_scrub_bundle(body["scrub_keys"])
+        except Exception as exc:  # noqa: BLE001 - best-effort, never fatal
+            log.warning("fleet scrub key import failed: %s", exc)
+    # Defense in depth: raw key hex never leaves redeem_device, even if
+    # the shape/mode guard above did not match (or a future hub emits
+    # the field somewhere unexpected).
+    body.pop("scrub_keys", None)
     return body
 
 
