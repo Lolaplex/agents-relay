@@ -257,7 +257,7 @@ def sign_oplog_envelope(envelope, scope: str, *, uid: str = "") -> dict:
     (``ws:<id>``) signs with this device's key. Returns the validated
     ``{"v": 1, "signer": did, "sig": sig}`` auth object.
     """
-    from agents_oplog_spec.signing import SIG_VERSION, signing_preimage, validate_auth
+    from agents_wire.signing import SIG_VERSION, signing_preimage, validate_auth
 
     preimage = signing_preimage(envelope, scope)
     if scope.startswith("user:"):
@@ -278,8 +278,8 @@ def verify_oplog_envelope(envelope, scope: str) -> tuple:
     auth shape is malformed, ``(True, signer, "")`` on a valid signature,
     ``(False, signer, "bad_signature")`` otherwise.
     """
-    from agents_oplog_spec.errors import EnvelopeError
-    from agents_oplog_spec.signing import signing_preimage
+    from agents_wire.errors import EnvelopeError
+    from agents_wire.signing import signing_preimage
 
     if not isinstance(envelope, dict) or "auth" not in envelope:
         return (False, "", "unsigned")

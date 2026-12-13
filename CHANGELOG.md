@@ -8,12 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- D3 op-log envelope signing (`oplog-sig-ed25519/1`, adopting `agents-oplog-spec` — new dependency): `devicekeys.sign_oplog_envelope(envelope, scope, uid="")` signs `ws:` scopes with the device key and `user:<uid>` scopes with the user-plane key; `devicekeys.verify_oplog_envelope(envelope, scope)` returns `(ok, signer, reason)` with reasons `unsigned`/`bad_auth`/`bad_signature`. Scope is bound into the domain-separated preimage, so a valid `ws:alpha` signature never replays under `ws:beta` or a user scope.
+- D3 op-log envelope signing (`oplog-sig-ed25519/1`, adopting `agents-wire` — new dependency): `devicekeys.sign_oplog_envelope(envelope, scope, uid="")` signs `ws:` scopes with the device key and `user:<uid>` scopes with the user-plane key; `devicekeys.verify_oplog_envelope(envelope, scope)` returns `(ok, signer, reason)` with reasons `unsigned`/`bad_auth`/`bad_signature`. Scope is bound into the domain-separated preimage, so a valid `ws:alpha` signature never replays under `ws:beta` or a user scope.
 - User-plane ed25519 keys: `devicekeys.user_key_slug`/`ensure_user_key`/`sign_user` — idempotent host-only keypairs at `<host>/keys/user-<uid>.ed25519` (never-sync boundary, never auto-rotated, loud first mint), with best-effort did persistence onto `user.json` for existing user planes.
 - `devices.py` read helpers: `device_pubkey`, `device_revoked_keys`, `all_device_pubkeys` (pubkey_did -> device row), `all_revoked_keys` — the lookup surface signature verification needs to resolve and refuse rotated keys.
 
 ### Fixed
-- `storeproj._fresh_ord`/`_next_seq` now delegate to the canonical `agents_oplog_spec.hlc` contract: the ord scan is restricted to strict-HLC rows, so a malformed or legacy high-sorting ord can no longer inflate every subsequent ord seed (the unfiltered `MAX(ord)` scan was the Wave-1-documented divergence).
+- `storeproj._fresh_ord`/`_next_seq` now delegate to the canonical `agents_wire.hlc` contract: the ord scan is restricted to strict-HLC rows, so a malformed or legacy high-sorting ord can no longer inflate every subsequent ord seed (the unfiltered `MAX(ord)` scan was the Wave-1-documented divergence).
 
 
 ### Security

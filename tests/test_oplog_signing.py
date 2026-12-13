@@ -7,9 +7,9 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("agents_keys")
-pytest.importorskip("agents_oplog_spec")
+pytest.importorskip("agents_wire")
 
-from agents_oplog_spec.signing import signing_preimage  # noqa: E402
+from agents_wire.signing import signing_preimage  # noqa: E402
 
 from agents_relay import devicekeys  # noqa: E402
 from agents_relay.devices import (  # noqa: E402
@@ -18,7 +18,7 @@ from agents_relay.devices import (  # noqa: E402
 
 SPEC_VECTORS = (
     Path(__file__).resolve().parents[3]
-    / "agents-oplog-spec" / "vectors" / "canonical_golden.json"
+    / "agents-wire" / "vectors" / "canonical_golden.json"
 )
 
 WS_ENV = {

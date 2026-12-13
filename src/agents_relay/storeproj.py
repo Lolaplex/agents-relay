@@ -579,8 +579,8 @@ def _next_seq(conn, origin_actor: str) -> int:
     """Next origin_seq — continues past anything the store already
     holds so a lost cursor can never reuse a seq (klanker msgsync).
 
-    Thin wrapper over the canonical agents-oplog-spec contract."""
-    from agents_oplog_spec.hlc import next_seq
+    Thin wrapper over the canonical agents-wire contract."""
+    from agents_wire.hlc import next_seq
 
     return next_seq(conn, origin_actor)
 
@@ -590,11 +590,11 @@ def _fresh_ord(conn, node: str) -> str:
     are rewrites relative to the projected stream and must win
     v_current's max-ord rule on every host, replay included.
 
-    Thin wrapper over the canonical agents-oplog-spec contract: the scan
+    Thin wrapper over the canonical agents-wire contract: the scan
     is restricted to valid-shape HLC keys, so a malformed or legacy
     high-sorting ord row can never inflate the seed (the unfiltered
     ``MAX(ord)`` here was the Wave-1-documented divergence)."""
-    from agents_oplog_spec.hlc import fresh_ord
+    from agents_wire.hlc import fresh_ord
 
     return fresh_ord(conn, node)
 
