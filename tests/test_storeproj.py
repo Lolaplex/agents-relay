@@ -764,3 +764,45 @@ def test_newer_disk_persona_wins_and_empty_system_append_clears_prompt_alias(ws,
     assert row["name"] == "Local Ops"
     assert row["system_append"] == ""
     assert row["prompt"] == ""
+
+
+def test_fresh_ord_ignores_malformed_high_sorting_rows(tmp_path):
+    """Regression: the pre-spec unfiltered MAX(ord) scan let a malformed or
+    legacy high-sorting ord row inflate every subsequent ord seed. The
+    canonical spec scan only considers strict-HLC rows."""
+    import time
+
+    from agents_relay.storeproj import _fresh_ord
+
+    db = tmp_path / "store.db"
+    conn = connect(str(db))
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO attr (name, value_type, cardinality, doc)"
+            " VALUES ('msg:text', 'text', 'one', '')")
+        tx_id = conn.execute(
+            "INSERT INTO tx (op, agent) VALUES ('assert', 'test')").lastrowid
+        conn.execute(
+            "INSERT INTO entity (id, created_tx) VALUES ('e1', ?)", (tx_id,))
+        conn.execute(
+            "INSERT INTO datom (e, a, v, tx, added, ord) VALUES"
+            f" ('e1', 'msg:text', 'x', {tx_id}, 1, '9999999999999.legacy')")
+        ord_key = _fresh_ord(conn, "nodeA")
+        head_ms = int(ord_key.split(".", 1)[0])
+        now_ms = int(time.time() * 1000)
+        # the malformed row's 13-digit head must NOT win: the fresh ord is
+        # wall-clock shaped, not year-2286 shaped
+        assert head_ms < 9999999999999
+        assert abs(head_ms - now_ms) < 60_000
+        # and a VALID hlc row still seeds strictly above itself
+        conn.execute(
+            "INSERT INTO datom (e, a, v, tx, added, ord) VALUES"
+            f" ('e1', 'msg:text', 'y', {tx_id}, 1, '0000000018000.00000.nodeZ')")
+        conn.execute(
+            "INSERT INTO datom (e, a, v, tx, added, ord) VALUES"
+            f" ('e1', 'msg:text', 'z', {tx_id}, 1, '9999999999999.also-bad')")
+        ord_key2 = _fresh_ord(conn, "nodeA")
+        assert ord_key2 > "0000000018000.00000.nodeZ"
+        assert int(ord_key2.split(".", 1)[0]) < 9999999999999
+    finally:
+        conn.close()
