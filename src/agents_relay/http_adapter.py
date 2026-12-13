@@ -664,6 +664,17 @@ def _device_role_is_host(device_id: str) -> bool:
         return False
 
 
+def _device_role_can_user_sync(device_id: str) -> bool:
+    """Registry role may carry user-plane frames at transport level."""
+    try:
+        from .devices import load_devices
+
+        meta = load_devices().get(device_id) or {}
+        return str(meta.get("role") or "") in ("host", "ws_member")
+    except Exception:  # noqa: BLE001 - registry read fails closed
+        return False
+
+
 def _owner_user_meta() -> dict:
     """``{"owner_user": uid, "owner_did": did}`` for host-role pair responses.
 
@@ -2715,17 +2726,19 @@ class TurnHandler(BaseHTTPRequestHandler):
             if body is None:
                 return
             # User-plane ingress enforcement: any user:op/user:ack frame
-            # in the batch from a device whose registry role is not
-            # exactly "host" 403s the WHOLE batch before a single frame
-            # is applied — no partial application, and ws_member/client
+            # in the batch from a device whose registry role is neither
+            # "host" nor "ws_member" 403s the WHOLE batch before a single
+            # frame is applied — no partial application, and client/unknown
             # devices can never probe the user plane with a mixed batch.
+            # ws_member admission is transport-only; klanker's hub handler
+            # proves the member -> uid binding before applying anything.
             msgs = body.get("msgs")
             if isinstance(msgs, list) and any(
                     isinstance(m, dict)
                     and m.get("kind") in ("user:op", "user:ack")
                     for m in msgs):
-                if not _device_role_is_host(did):
-                    self.send_error(403, "user-plane sync is host-device only")
+                if not _device_role_can_user_sync(did):
+                    self.send_error(403, "user-plane sync is host/ws-member device only")
                     return
             from .channel import handle_hub_send
 

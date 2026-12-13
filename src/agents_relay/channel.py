@@ -33,9 +33,10 @@ KINDS = frozenset({"hello", "presence", "op", "rpc-req", "rpc-res", "ack",
                    "approval-req", "approval-res",
                    "user:op", "user:ack"})
 
-# User-plane frame kinds: personal user-state replication. These replicate
-# ONLY between role="host" devices of the same owner — ws_member guests and
-# client devices must never send or receive them (agents-relay user plane).
+# User-plane frame kinds: personal user-state replication. Host devices are
+# the owner-fleet lane; ws_member devices may carry frames into the hub's
+# application ACL so member-bound planes can sync. Client devices never send
+# or receive them (agents-relay user plane).
 USER_KINDS = frozenset({"user:op", "user:ack"})
 REPLAY_LIMIT = 2000
 RPC_TIMEOUT_SEC = 30.0
@@ -310,13 +311,15 @@ class ChannelHub:
         link = self.link(device_id)
         if link is None:
             return -1
-        if kind in USER_KINDS and not _device_is_host(device_id):
+        if kind in USER_KINDS and not _device_can_user_sync(device_id):
             # Hard block BEFORE seq/replay: a user-plane frame must never
-            # enter a non-host device's replay ring or stream — not even
-            # once. ws_member guests and client devices are excluded by
-            # contract; registry lookup failures fail closed.
+            # enter an unauthorized device's replay ring or stream — not
+            # even once. Host and ws_member devices may carry the lane;
+            # client/unknown devices are excluded by contract and registry
+            # lookup failures fail closed. Per-user authorization remains
+            # the application handler's ACL, not transport fan-out.
             log.warning(
-                "user-plane %s to non-host device %s blocked — dropped",
+                "user-plane %s to unauthorized device %s blocked — dropped",
                 kind, device_id)
             return -1
         msg = envelope(kind, payload, ch=device_id, msg_id=msg_id)
@@ -447,10 +450,12 @@ class ChannelHub:
                 else:
                     self.broadcast("op", payload, skip={device_id})
             elif kind in USER_KINDS:
-                # User-plane gate (host-device only): the payload must
-                # name a non-empty ``user`` and the sender's registry
-                # role must be exactly "host". Anything else is dropped
-                # as malformed — NEVER broadcast, never processed.
+                # User-plane transport gate: the payload must name a
+                # non-empty ``user`` and the sender must be a host or
+                # ws_member device. ws_member admission only means "deliver
+                # to the application ACL"; klanker still proves the member ->
+                # uid binding per user. Anything else is dropped as
+                # malformed — NEVER broadcast, never processed.
                 user_key = payload.get("user")
                 if not isinstance(user_key, str) or not user_key.strip():
                     log.warning(
@@ -458,9 +463,9 @@ class ChannelHub:
                         kind, device_id)
                     malformed += 1
                     continue
-                if not _device_is_host(device_id):
+                if not _device_can_user_sync(device_id):
                     log.warning(
-                        "user-plane %s from non-host device %s — dropped",
+                        "user-plane %s from unauthorized device %s — dropped",
                         kind, device_id)
                     malformed += 1
                     continue
@@ -617,6 +622,23 @@ def _device_is_host(device_id: str) -> bool:
         return False
 
 
+def _device_can_user_sync(device_id: str) -> bool:
+    """Whether this device role may carry user-plane frames at transport level.
+
+    ``host`` is the owner-fleet lane. ``ws_member`` is admitted so the
+    application layer can authorize member-bound planes per uid; relay
+    transport does not itself know that binding. ``client``, unknown rows,
+    and registry failures remain closed.
+    """
+    try:
+        from .devices import load_devices
+
+        meta = load_devices().get(device_id) or {}
+        return str(meta.get("role") or "") in ("host", "ws_member")
+    except Exception:  # noqa: BLE001 - registry read fails closed
+        return False
+
+
 def _owner_hello_fields(device_id: str) -> dict[str, Any]:
     """Owner identity additive fields for a downstream host-device hello.
 
@@ -641,22 +663,21 @@ def _filter_replay_for_role(device_id: str,
     """Re-check the CURRENT registry role at replay time for user-plane
     frames.
 
-    The publish() gate keeps ``user:op``/``user:ack`` out of a non-host
-    device's ring at write time, but ring membership is permanent while
-    roles are mutable: frames buffered while the device WAS a host must
-    not become replayable after a downgrade to client/ws_member. A
-    non-host device never receives user-plane frames — live or replayed.
-    Fail-closed exactly like the publish gate. Other replayed kinds are
-    deliberately not role-filtered here: approval frames fan out by
-    workspace membership (``ws.allows_device``), not by host role — a
-    client device is their primary consumer — so a host-role downgrade
-    says nothing about them.
+    The publish() gate keeps ``user:op``/``user:ack`` out of an
+    unauthorized device's ring at write time, but ring membership is
+    permanent while roles are mutable: frames buffered while the device
+    WAS admitted must not become replayable after a downgrade to client
+    or an unknown row. Fail-closed exactly like the publish gate. Other
+    replayed kinds are deliberately not role-filtered here: approval
+    frames fan out by workspace membership (``ws.allows_device``), not by
+    host role — a client device is their primary consumer — so a
+    host-role downgrade says nothing about them.
     """
     if not msgs:
         return msgs
     if not any(m.get("kind") in USER_KINDS for m in msgs):
         return msgs
-    if _device_is_host(device_id):
+    if _device_can_user_sync(device_id):
         return msgs
     return [m for m in msgs if m.get("kind") not in USER_KINDS]
 
