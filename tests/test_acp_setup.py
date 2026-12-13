@@ -153,6 +153,11 @@ class TestAcpInstallFlow(unittest.TestCase):
         self.addCleanup(self.env.stop)
         self.host = Host(dir=Path(self.tmp.name))
         self.ws = self.host.create("qa", env=os.environ)
+        acp_setup._INSTALL_JOBS.clear()
+        acp_setup._AUTH_SESSIONS.clear()
+
+    def tearDown(self) -> None:
+        acp_setup.shutdown_acp_setup()
 
     def test_install_runs_allowlisted_cmd_verifies_and_autoenables(self):
         done = []
@@ -205,11 +210,18 @@ class TestAcpInstallFlow(unittest.TestCase):
             self.assertEqual(first["id"], second["id"], "concurrent install must reuse the running job")
             release.set()
             deadline = time.time() + 5
+            latest = None
             while time.time() < deadline:
                 latest = acp_setup.get_install_status("devin")
                 if latest and latest["status"] == "done":
                     break
                 time.sleep(0.05)
+            # No silent leak: without reaching "done" inside the patch
+            # window the install thread finishes UNPATCHED against real
+            # machine state and mutates shared module state at random
+            # times in later tests (agents-relay#300 flake vector).
+            self.assertEqual(latest["status"], "done",
+                             "install thread must finish inside the patch window")
 
     def test_install_missing_binary_afterwards_is_loud_error(self):
         with patch.object(acp_setup.shutil, "which", lambda t: t), _patch_exe(set()), \
@@ -463,9 +475,16 @@ class TestAcpSetupHttpGate(unittest.TestCase):
         self.assertEqual(status, 404)
 
     def test_npm_missing_install_400_over_http(self):
+        # Fully hermetic against the host machine: `_find_private_npm`
+        # probes the REAL `~/.local/share/klanker-node` runtime, so a host
+        # that genuinely bootstrapped one would answer "installable" even
+        # with npm absent — the managed-node-dir leak behind the CI flake
+        # (agents-relay#300). Pin every machine-dependent read in the
+        # blocked-reason chain instead of relying on host state.
         with (
             patch.object(acp_setup.shutil, "which", lambda t: None),
             patch.object(acp_setup, "_node_bootstrap_arch", lambda: None),
+            patch.object(acp_setup, "_find_private_npm", lambda: None),
         ):
             status, data = self.srv.request("POST", "/v1/providers/agents/claude/install", {})
             self.assertEqual(status, 400)
