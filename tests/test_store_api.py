@@ -121,6 +121,9 @@ class TestStoreApi(unittest.TestCase):
                 host = Host.from_env()
                 host.create("alpha", "Alpha")
                 host.create("beta", "Beta")
+                set_home = getattr(host, "set_home_workspace", None)
+                if callable(set_home):
+                    set_home("beta")
                 srv = _Srv(_cfg())
                 try:
                     stream = HTTPConnection(srv.host, srv.port, timeout=3)
