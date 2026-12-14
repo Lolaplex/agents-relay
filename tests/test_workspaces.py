@@ -8,6 +8,7 @@ import re
 import tempfile
 import threading
 import unittest
+from contextlib import nullcontext
 from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
@@ -1122,6 +1123,147 @@ class TestPatchWorkspace(unittest.TestCase):
             "PATCH", "/v1/workspaces/demo", {"secret_key": "x"})
         resp.read()
         self.assertEqual(resp.status, 400)
+
+    def test_patch_default_persona_roundtrip(self):
+        Host.from_env().create("demo")
+        # Force the compatibility shape of older agents-workspace versions.
+        # A persona-only patch must go straight to the JSON fallback instead
+        # of calling the legacy updater at all.
+        def legacy_update_workspace(self, ws_id, *, label=None):
+            raise AssertionError("legacy updater must not be called")
+
+        with patch.object(Host, "update_workspace", legacy_update_workspace):
+            resp = self.srv.request(
+                "PATCH", "/v1/workspaces/demo", {"default_persona": "ops"})
+        data = json.loads(resp.read().decode())
+        self.assertEqual(resp.status, 200, data)
+        self.assertEqual(data["workspace"]["default_persona"], "ops")
+        meta = json.loads(
+            (Path(self.dir.name) / "demo" / "workspace.json").read_text(
+                encoding="utf-8"))
+        self.assertEqual(meta["default_persona"], "ops")
+
+        resp = self.srv.request("GET", "/v1/workspaces")
+        rows = json.loads(resp.read().decode())["workspaces"]
+        row = next(r for r in rows if r["id"] == "demo")
+        self.assertEqual(row["default_persona"], "ops")
+        self.assertIn("is_home", row)
+
+        resp = self.srv.request("GET", "/v1/workspaces/demo")
+        data = json.loads(resp.read().decode())
+        self.assertEqual(resp.status, 200, data)
+        self.assertEqual(data["workspace"]["default_persona"], "ops")
+        self.assertIn("is_home", data["workspace"])
+
+    def test_patch_default_persona_uses_native_kwarg_when_available(self):
+        Host.from_env().create("demo")
+        original = Host.update_workspace
+        seen = {}
+
+        def update_with_persona(
+                self, ws_id, *, default_persona=None, **kwargs):
+            seen["default_persona"] = default_persona
+            return original(self, ws_id, **kwargs)
+
+        with patch.object(Host, "update_workspace", update_with_persona):
+            resp = self.srv.request(
+                "PATCH", "/v1/workspaces/demo", {"default_persona": "ops"})
+            resp.read()
+            self.assertEqual(resp.status, 200)
+        self.assertEqual(seen["default_persona"], "ops")
+
+    def test_patch_default_persona_rejects_invalid_ids(self):
+        Host.from_env().create("demo")
+        for bad in ("", "   ", "../ops", "ops/evil", "bad persona", "ops.dot",
+                    None, 123, {}):
+            with self.subTest(bad=bad):
+                resp = self.srv.request(
+                    "PATCH", "/v1/workspaces/demo",
+                    {"default_persona": bad})
+                resp.read()
+                self.assertEqual(resp.status, 400)
+        row = Host.from_env().workspace("demo")
+        self.assertEqual(row.default_persona, "default")
+
+    @staticmethod
+    def _fake_set_home_workspace(self, ws_id):
+        if not self.workspace_exists(ws_id):
+            raise ValueError(f"unknown workspace id: {ws_id!r}")
+        self.agents_json.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            data = json.loads(self.agents_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        data["default_workspace"] = ws_id
+        data["home_workspace"] = ws_id
+        self.agents_json.write_text(
+            json.dumps(data, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8")
+
+    def _home_setter_context(self):
+        if callable(getattr(Host, "set_home_workspace", None)):
+            return nullcontext()
+        return patch.object(
+            Host, "set_home_workspace",
+            self._fake_set_home_workspace, create=True)
+
+    def test_patch_is_home_false_is_a_loud_refusal(self):
+        Host.from_env().create("demo")
+        resp = self.srv.request(
+            "PATCH", "/v1/workspaces/demo", {"is_home": False})
+        resp.read()
+        self.assertEqual(resp.status, 400)
+
+    def test_patch_is_home_feature_detects_older_workspace_engine(self):
+        Host.from_env().create("demo")
+        with patch.object(Host, "set_home_workspace", None, create=True):
+            resp = self.srv.request(
+                "PATCH", "/v1/workspaces/demo", {"is_home": True})
+            resp.read()
+            self.assertEqual(resp.status, 501)
+
+    def test_patch_is_home_marks_workspace_and_rows(self):
+        host_dir = Path(self.dir.name) / "host-home"
+        with patch.dict(os.environ, {"AGENTS_HOST_DIR": str(host_dir)}, clear=False):
+            Host.from_env().create("demo")
+            Host.from_env().create("other")
+            with self._home_setter_context():
+                resp = self.srv.request(
+                    "PATCH", "/v1/workspaces/demo", {"is_home": True})
+                data = json.loads(resp.read().decode())
+                self.assertEqual(resp.status, 200, data)
+                self.assertTrue(data["workspace"]["is_home"])
+
+                resp = self.srv.request("GET", "/v1/workspaces")
+                rows = json.loads(resp.read().decode())["workspaces"]
+                by_id = {row["id"]: row for row in rows}
+                self.assertTrue(by_id["demo"]["is_home"])
+                self.assertFalse(by_id["other"]["is_home"])
+
+    def test_post_home_marks_workspace_when_engine_supports_it(self):
+        host_dir = Path(self.dir.name) / "host-post-home"
+        with patch.dict(os.environ, {"AGENTS_HOST_DIR": str(host_dir)}, clear=False):
+            Host.from_env().create("demo")
+            Host.from_env().create("other")
+            with self._home_setter_context():
+                resp = self.srv.request(
+                    "POST", "/v1/workspaces/other/home", {})
+                data = json.loads(resp.read().decode())
+                self.assertEqual(resp.status, 200, data)
+                self.assertTrue(data["workspace"]["is_home"])
+
+                resp = self.srv.request("GET", "/v1/workspaces")
+                rows = json.loads(resp.read().decode())["workspaces"]
+                by_id = {row["id"]: row for row in rows}
+                self.assertFalse(by_id["demo"]["is_home"])
+                self.assertTrue(by_id["other"]["is_home"])
+
+    def test_post_home_feature_detects_older_workspace_engine(self):
+        Host.from_env().create("demo")
+        with patch.object(Host, "set_home_workspace", None, create=True):
+            resp = self.srv.request("POST", "/v1/workspaces/demo/home", {})
+            resp.read()
+            self.assertEqual(resp.status, 501)
 
     def test_options_advertises_patch(self):
         conn = HTTPConnection(self.srv.host, self.srv.port, timeout=10)

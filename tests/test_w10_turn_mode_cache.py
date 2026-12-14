@@ -583,3 +583,47 @@ def test_ws_announce_and_revoke_invalidate_workspace_cache(tmp_path: Path) -> No
         assert relay_read_cache.get_or_load(key, 5.0, load)["n"] == 3
     finally:
         channel.reset_hub()
+
+
+def test_ws_handler_none_return_is_accepted_and_false_still_refused() -> None:
+    """klanker#288: legacy application handlers return None after accepting;
+    only explicit False is an ACL refusal (agents-relay#45)."""
+    from agents_relay.events import subscribe, unsubscribe
+
+    channel.reset_hub()
+    calls: list[str] = []
+    key = cache_key("workspaces", host_dir_key(), "admin", "none-handler")
+    sub = subscribe()
+
+    def load() -> dict:
+        calls.append("load")
+        return {"n": len(calls)}
+
+    def accepting_handler(device_id, kind, payload) -> None:
+        return None
+
+    try:
+        hub = channel.hub()
+        hub.set_ws_handler(accepting_handler)
+        assert relay_read_cache.get_or_load(key, 5.0, load)["n"] == 1
+        assert relay_read_cache.get_or_load(key, 5.0, load)["n"] == 1
+
+        hub.handle_upstream(
+            "dev-x",
+            [{"kind": "ws:announce", "payload": {"ws": "w1"}}],
+        )
+        assert relay_read_cache.get_or_load(key, 5.0, load)["n"] == 2
+        evt = sub.queue.get(timeout=2)
+        assert evt["kind"] == "ws.announced"
+        assert evt["workspace"] == "w1"
+
+        hub.set_ws_handler(lambda device_id, kind, payload: False)
+        hub.handle_upstream(
+            "dev-x",
+            [{"kind": "ws:revoke", "payload": {"ws": "w1"}}],
+        )
+        assert relay_read_cache.get_or_load(key, 5.0, load)["n"] == 2
+        assert sub.queue.empty()
+    finally:
+        unsubscribe(sub)
+        channel.reset_hub()

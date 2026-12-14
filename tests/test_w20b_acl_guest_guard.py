@@ -116,6 +116,8 @@ class TestHostSwitchAndDenyKeys(_Base):
     def test_host_key_in_deny_set(self):
         self.assertIn("host", ha._WS_MEMBER_DENY_KEYS)
         self.assertIn("new_host", ha._WS_MEMBER_DENY_KEYS)
+        self.assertIn("default_persona", ha._WS_MEMBER_DENY_KEYS)
+        self.assertIn("is_home", ha._WS_MEMBER_DENY_KEYS)
 
     def test_session_host_switch_denied_for_member(self):
         self._mk_ws("w1", sync_policy="shared", sync_hosts=["x"])

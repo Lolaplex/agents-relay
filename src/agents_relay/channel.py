@@ -369,7 +369,9 @@ class ChannelHub:
 
     def set_ws_handler(self, fn) -> None:
         """fn(device_id, kind, payload) receives ws-share control frames
-        (``ws:announce``/``ws:revoke``, klanker#145)."""
+        (``ws:announce``/``ws:revoke``, klanker#145). Handlers are
+        accepted by default, including legacy ``None`` returns; only an
+        explicit ``False`` refuses the frame."""
         self._ws_handler = fn
 
     def set_connect_handler(self, fn) -> None:
@@ -493,10 +495,14 @@ class ChannelHub:
                     continue
                 # SSE only when the ws handler's ACL admits the frame —
                 # an unprivileged device must not spoof ws.announced/
-                # ws.revoked events (agents-relay#45).
-                accepted = bool(
-                    self._ws_handler is not None
-                    and self._ws_handler(device_id, kind, payload))
+                # ws.revoked events (agents-relay#45). Application
+                # handlers are accept-by-default (klanker's handler returns
+                # None after applying a valid frame); only explicit False
+                # is a refusal.
+                accepted = False
+                if self._ws_handler is not None:
+                    result = self._ws_handler(device_id, kind, payload)
+                    accepted = result is not False
                 if accepted:
                     try:
                         from .workspaces import invalidate_workspace_read_cache

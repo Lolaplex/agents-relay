@@ -183,7 +183,11 @@ def test_workspace_archive_fallback_without_host_helpers(
         monkeypatch.delattr(Host, name, raising=False)
 
     Host.from_env().create("fallback-ws", label="Fallback")
+    Host.from_env().create("home-anchor", label="Home Anchor")
     host = Host.from_env()
+    set_home = getattr(host, "set_home_workspace", None)
+    if callable(set_home):
+        set_home("home-anchor")
     archived = host.delete("fallback-ws")
     rows = workspaces_api.list_archived_workspaces()
     row = next(r for r in rows if r["archive_id"] == archived.name)
@@ -202,6 +206,10 @@ def test_workspace_archive_fallback_without_host_helpers(
 
 def test_workspace_archive_restore_conflict_and_purge(srv: _Server) -> None:
     _create_ws(srv, "archive-target", "Archive Target")
+    _create_ws(srv, "home-anchor", "Home Anchor")
+    set_home = getattr(Host.from_env(), "set_home_workspace", None)
+    if callable(set_home):
+        set_home("home-anchor")
     archive_id = _archive_workspace(srv, "archive-target")
 
     status, data = srv.request("GET", "/v1/workspaces", headers=_admin())

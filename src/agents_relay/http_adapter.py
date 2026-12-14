@@ -376,6 +376,7 @@ _WS_MEMBER_DENY_KEYS = frozenset({
     "sync_hosts", "approval_mode", "workdir", "workdir_lock",
     "browser_profile", "force", "new_host", "host", "label",
     "sync_policy", "default_host", "repos", "execution",
+    "default_persona", "is_home",
     # klanker#175/#176: attached host paths + sandbox policy are operator
     # trust surface — guests must never write them.
     "folders", "isolation",
@@ -2941,6 +2942,36 @@ class TurnHandler(BaseHTTPRequestHandler):
             return
 
         parts = path.split("/")
+        # POST /v1/workspaces/<ws>/home — host-scoped home marker. This is
+        # operator surface only; paired devices never move the host default.
+        if (len(parts) == 5 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "home"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            ws_id = parts[3]
+            if not valid_id(ws_id):
+                self.send_error(400, f"invalid workspace id: {ws_id!r}")
+                return
+            ctx = self._auth_ctx()
+            if ctx.get("kind") == "device":
+                self.send_error(403, "workspace home is operator-only")
+                return
+            from .workspaces import set_workspace_home
+
+            try:
+                row = set_workspace_home(ws_id)
+            except KeyError:
+                self.send_error(404, "unknown workspace")
+                return
+            except ValueError as exc:
+                self.send_error(400, str(exc))
+                return
+            except NotImplementedError as exc:
+                self.send_error(501, str(exc))
+                return
+            self._write_json({"ok": True, "workspace": row}, 200)
+            return
         # POST notification API.
         if path == "/v1/notifications":
             if not _check_secret(self, self.relay_secret, query_params):
@@ -5126,6 +5157,27 @@ class TurnHandler(BaseHTTPRequestHandler):
             rows = _workspace_rows_for_caller(rows, self._auth_ctx())
             self._write_json({"ok": True, "workspaces": rows}, 200)
             return
+        parts = path.split("/")
+        # GET /v1/workspaces/<id> — one serialized workspace row.
+        if (len(parts) == 4 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[3]):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            ws_id = parts[3]
+            if not valid_id(ws_id):
+                self.send_error(400, f"invalid workspace id: {ws_id!r}")
+                return
+            from .workspaces import get_workspace, workspace_row
+
+            try:
+                row = workspace_row(get_workspace(ws_id))
+            except KeyError:
+                self.send_error(404, "unknown workspace")
+                return
+            row = _workspace_row_for_caller(row, self._auth_ctx())
+            self._write_json({"ok": True, "workspace": row}, 200)
+            return
         if path == "/v1/personas":
             if not _check_secret(self, self.relay_secret, query_params):
                 self.send_error(401, "unauthorized")
@@ -6133,6 +6185,9 @@ class TurnHandler(BaseHTTPRequestHandler):
             except KeyError:
                 self.send_error(404, "unknown workspace")
                 return
+            except NotImplementedError as exc:
+                self.send_error(501, str(exc))
+                return
             except ValueError as exc:
                 self.send_error(400, str(exc))
                 return
@@ -6455,12 +6510,22 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             from agents_workspace import Host
 
+            # Preserve the long-standing 409 for the env-selected workspace.
+            # Newer agents-workspace versions check the home-workspace guard
+            # first, and the selected workspace is often also home.
+            if str(os.environ.get("AGENTS_WORKSPACE") or "").strip() == ws_id:
+                self.send_error(
+                    409,
+                    f"cannot delete the selected workspace {ws_id!r} "
+                    "(unset AGENTS_WORKSPACE first)")
+                return
             try:
                 out = Host.from_env().delete(
                     ws_id, hard=str(query_params.get("hard") or "") == "1")
             except ValueError as exc:
                 msg = str(exc)
-                code = 409 if "selected workspace" in msg else 400
+                code = (409 if ("selected workspace" in msg
+                                or "home workspace" in msg) else 400)
                 self.send_error(code, msg)
                 return
             _invalidate_workspace_reads()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -10,7 +11,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agents_workspace import Host, Workspace
+from agents_workspace import Host, Workspace, host_config
 from agents_workspace.workspace import _valid_id
 
 from .read_cache import relay_read_cache
@@ -122,6 +123,42 @@ def select_workspace() -> Workspace:
     return Host.from_env().select_workspace(env=dict(os.environ))
 
 
+def _workspace_is_home(host: Host, ws: Workspace) -> bool:
+    """Best-effort home-workspace detection across agents-workspace versions."""
+    try:
+        direct = getattr(ws, "is_home", None)
+    except Exception:  # noqa: BLE001 - feature probe falls through
+        direct = None
+    if isinstance(direct, bool):
+        return direct
+    probe = getattr(host, "is_home_workspace", None)
+    if callable(probe):
+        try:
+            return bool(probe(ws.id))
+        except Exception:  # noqa: BLE001 - feature probe falls through
+            pass
+    for attr in ("home_workspace_id", "home_workspace"):
+        value = getattr(host, attr, None)
+        if callable(value):
+            try:
+                value = value()
+            except Exception:  # noqa: BLE001 - try the next shape
+                continue
+        if hasattr(value, "id"):
+            return str(getattr(value, "id") or "") == ws.id
+        if value not in (None, ""):
+            return str(value) == ws.id
+    try:
+        cfg = host_config(host)
+    except Exception:  # noqa: BLE001 - home marker unavailable
+        return False
+    for key in ("home_workspace", "home_workspace_id", "default_workspace"):
+        configured = str(cfg.get(key) or "").strip()
+        if configured:
+            return configured == ws.id
+    return False
+
+
 def workspace_row(ws: Workspace) -> dict:
     """Serialized workspace: base fields + per-workspace separation config.
 
@@ -131,6 +168,7 @@ def workspace_row(ws: Workspace) -> dict:
     from agents_workspace import read_workspace_config, workspace_config
 
     row = ws.to_dict()
+    row["is_home"] = _workspace_is_home(ws.host, ws)
     meta = workspace_config(ws)
     cfg = read_workspace_config(ws)
     approval = cfg.get("approval") if isinstance(cfg.get("approval"), dict) else {}
@@ -354,7 +392,8 @@ def purge_archived_workspace(archive_id: str) -> str:
 
 _PATCH_FIELDS = frozenset(
     {"label", "workdir", "workdir_lock", "browser_profile",
-     "approval_mode", "folders", "isolation"}
+     "approval_mode", "folders", "isolation", "default_persona",
+     "is_home"}
 )
 
 # Ownership/share fields (agents-relay#43) — strict write validation
@@ -363,6 +402,49 @@ _PATCH_FIELDS = frozenset(
 _POLICY_FIELDS = frozenset(
     {"sync_policy", "sync_hosts", "default_host", "repos", "execution"}
 )
+
+
+def _update_workspace_supports(host: Host, kwarg: str) -> bool:
+    try:
+        return kwarg in inspect.signature(host.update_workspace).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _clean_default_persona(value) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"invalid default_persona id: {value!r}")
+    clean = value.strip()
+    if not clean:
+        raise ValueError(f"invalid default_persona id: {value!r}")
+    try:
+        return _valid_id(clean)
+    except ValueError as exc:
+        raise ValueError(f"invalid default_persona id: {value!r}") from exc
+
+
+def set_workspace_home(ws_id: str) -> dict:
+    """Mark one workspace as home when the workspace engine supports it."""
+    clean = _valid_id(str(ws_id or "").strip())
+    host = Host.from_env()
+    if not host.workspace_exists(clean):
+        raise KeyError(clean)
+    setter = getattr(host, "set_home_workspace", None)
+    if not callable(setter):
+        raise NotImplementedError("home workspace unsupported by workspace engine")
+    setter(clean)
+    row = workspace_row(host.workspace(clean))
+    try:
+        from .events import emit_event
+
+        emit_event("workspace.changed",
+                   {"action": "home", "workspace": clean,
+                    "fields": ["is_home"]},
+                   workspace=clean)
+    except Exception:  # noqa: BLE001
+        pass
+    invalidate_workspace_read_cache()
+    return row
 
 
 def patch_workspace(ws_id: str, payload: dict) -> dict:
@@ -411,7 +493,50 @@ def patch_workspace(ws_id: str, payload: dict) -> dict:
     for f in _POLICY_FIELDS:
         if f in payload:
             kwargs[f] = payload[f]
-    ws = host.update_workspace(ws_id, **kwargs)
+    default_persona = None
+    default_persona_native = False
+    if "default_persona" in payload:
+        default_persona = _clean_default_persona(payload["default_persona"])
+        default_persona_native = _update_workspace_supports(
+            host, "default_persona")
+        if default_persona_native:
+            kwargs["default_persona"] = default_persona
+    is_home = False
+    home_setter = None
+    if "is_home" in payload:
+        if not isinstance(payload["is_home"], bool):
+            raise ValueError("is_home must be a boolean")
+        if payload["is_home"] is not True:
+            raise ValueError(
+                "is_home cannot be unset; mark another workspace home")
+        is_home = True
+        home_setter = getattr(host, "set_home_workspace", None)
+        if is_home and not callable(home_setter):
+            raise NotImplementedError("is_home unsupported by workspace engine")
+    local_home_patch = bool(payload) and not (
+        set(payload) - {"default_persona", "is_home"})
+    ws = (host.workspace(ws_id)
+          if local_home_patch and not kwargs
+          else host.update_workspace(ws_id, **kwargs))
+    if default_persona is not None and not default_persona_native:
+        # Older agents-workspace already carries default_persona in
+        # workspace.json but lacks the update kwarg; patch that one key
+        # atomically instead of silently dropping the caller's mutation.
+        workspace_file = Path(
+            getattr(ws, "workspace_file", Path(ws.dir) / "workspace.json"))
+        try:
+            meta = json.loads(workspace_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                f"workspace metadata unreadable for {ws_id}") from exc
+        if not isinstance(meta, dict):
+            raise ValueError(f"workspace metadata malformed for {ws_id}")
+        meta["default_persona"] = default_persona
+        _write_json_object(workspace_file, meta)
+        ws = host.workspace(ws_id)
+    if is_home and home_setter is not None:
+        home_setter(ws_id)
+        ws = host.workspace(ws_id)
     if folders_validated is not None:
         # host-local only — never part of synced workspace.json.
         ws.host.set_folders(ws_id, folders_validated)
