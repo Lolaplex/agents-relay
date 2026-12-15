@@ -7,7 +7,7 @@ import secrets
 import threading
 import time
 import urllib.parse
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 # Excludes visually ambiguous 0/O/1/I characters for manual mobile code entry.
 _CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
@@ -24,6 +24,74 @@ _MAX_PENDING = 64
 _MAX_WS_PENDING = 16  # ws invites are rarer than admin pairs — own quota
 _RATE_WINDOW_SEC = 60.0
 _MAX_FAILS_PER_WINDOW = 5
+
+_REVOKED_LOCK = threading.RLock()
+
+
+def _revoked_grants_path():
+    """Host-local never-synced revocation ledger for signed grant JTIs."""
+    from agents_workspace import Host
+
+    return Host.from_env().dir / "revoked_grants.json"
+
+
+def load_revoked_grant_jtis() -> set[str]:
+    """Revoked signed-grant identifiers; missing/corrupt ledger means empty."""
+    from .state import read_json
+
+    with _REVOKED_LOCK:
+        data = read_json(_revoked_grants_path()) or {}
+    rows = data.get("revoked")
+    if isinstance(rows, dict):
+        return {str(jti) for jti in rows if str(jti).strip()}
+    if isinstance(rows, list):  # tolerant read of the initial list format
+        return {str(jti) for jti in rows if str(jti).strip()}
+    return set()
+
+
+def revoke_grant_jti(
+    jti: str,
+    *,
+    ws_id: str = "",
+    reason: str = "",
+    revoked_by: str = "",
+) -> dict[str, Any]:
+    """Atomically record one grant JTI as revoked (fail-closed thereafter)."""
+    clean = str(jti or "").strip()
+    if not clean:
+        raise ValueError("jti is required")
+    from .state import read_json, write_json_atomic
+
+    with _REVOKED_LOCK:
+        path = _revoked_grants_path()
+        data = read_json(path) or {}
+        rows = data.get("revoked")
+        if isinstance(rows, list):
+            rows = {str(item): {} for item in rows if str(item).strip()}
+        if not isinstance(rows, dict):
+            rows = {}
+        row = rows.get(clean) if isinstance(rows.get(clean), dict) else {}
+        row.update({
+            "ws_id": str(ws_id or row.get("ws_id") or ""),
+            "reason": str(reason or row.get("reason") or "explicit"),
+            "revoked_by": str(revoked_by or row.get("revoked_by") or ""),
+            "revoked_at": int(row.get("revoked_at") or time.time()),
+        })
+        rows[clean] = row
+        data["revoked"] = rows
+        write_json_atomic(path, data, mode=0o600)
+        return dict(row, jti=clean)
+
+
+def clear_revoked_grant_jtis() -> None:
+    """Test hook: remove the host-local revocation ledger when it exists."""
+    with _REVOKED_LOCK:
+        try:
+            _revoked_grants_path().unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
 
 
 def _mint_code() -> str:
@@ -65,6 +133,7 @@ class PairingStore:
         base_url: str = "",
         ws: str = "",
         granted_by: str = "",
+        grant: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         clean_mode = (mode or "web").strip().lower()
         if clean_mode not in _MODES:
@@ -121,6 +190,7 @@ class PairingStore:
                 "host_id": host_id,
                 "ws": ws,
                 "granted_by": granted_by,
+                "grant": dict(grant) if isinstance(grant, Mapping) else None,
                 "expires_mono": now_mono + ttl,
             }
 
@@ -137,7 +207,7 @@ class PairingStore:
         else:
             pair_url = f"{clean_base}/#pair={token}"
 
-        return {
+        out = {
             "mode": clean_mode,
             "code": code,
             "token": token,
@@ -148,6 +218,9 @@ class PairingStore:
             "ws": ws,
             "granted_by": granted_by,
         }
+        if isinstance(grant, Mapping):
+            out["grant"] = dict(grant)
+        return out
 
     def redeem_pair(
         self,
@@ -187,6 +260,8 @@ class PairingStore:
                     "host_id": consumed["host_id"],
                     "ws": consumed.get("ws") or "",
                     "granted_by": consumed.get("granted_by") or "",
+                    "grant": (dict(consumed["grant"])
+                              if isinstance(consumed.get("grant"), dict) else None),
                 }
 
             self._fails.setdefault(ip, []).append(now_mono)
@@ -209,10 +284,11 @@ def create_pair(
     base_url: str = "",
     ws: str = "",
     granted_by: str = "",
+    grant: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     return _STORE.create_pair(
         mode=mode, ttl_sec=ttl_sec, host_id=host_id, base_url=base_url,
-        ws=ws, granted_by=granted_by)
+        ws=ws, granted_by=granted_by, grant=grant)
 
 
 def redeem_pair(credential: str, *, client_ip: str = "") -> tuple[str, dict[str, Any] | None]:
