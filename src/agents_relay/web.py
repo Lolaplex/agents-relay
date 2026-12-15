@@ -21,6 +21,7 @@ import json
 import logging
 import mimetypes
 import os
+import secrets
 import threading
 import time
 import uuid
@@ -389,8 +390,81 @@ def guess_type(path: Path) -> str:
 # --- auth -----------------------------------------------------------------
 
 
+def relay_auth_mode() -> str:
+    """Bearer cutover mode: compat keeps legacy secrets; strict refuses them."""
+    raw = os.environ.get("RELAY_AUTH_MODE", "compat").strip().lower()
+    return "strict" if raw == "strict" else "compat"
+
+
+def strict_auth_enabled() -> bool:
+    return relay_auth_mode() == "strict"
+
+
+def legacy_bearer_disabled_payload() -> dict[str, str]:
+    return {
+        "error": "legacy_bearer_disabled",
+        "hint": "use DID challenge (/v1/auth/did/*) or Passkey (/v1/auth/passkey/*)",
+    }
+
+
+_LEGACY_SECRET_WARNED = False
+_LEGACY_SECRET_WARN_LOCK = threading.Lock()
+
+
+def mark_legacy_secret_used(handler: BaseHTTPRequestHandler, config: RelayConfig) -> None:
+    """Deprecate RELAY_SECRET authentication loudly once per process.
+
+    The response header is injected by the HTTP adapter at end_headers time;
+    callers only mark the request here because headers cannot be emitted before
+    send_response.
+    """
+    if strict_auth_enabled() or not (config.relay_secret or "").strip():
+        return
+    setattr(handler, "_relay_auth_deprecated", True)
+    global _LEGACY_SECRET_WARNED
+    with _LEGACY_SECRET_WARN_LOCK:
+        if not _LEGACY_SECRET_WARNED:
+            _LEGACY_SECRET_WARNED = True
+            log.warning(
+                "DEPRECATED relay auth: static RELAY_SECRET bearer/login is "
+                "deprecated; use DID challenge (/v1/auth/did/*) or Passkey "
+                "(/v1/auth/passkey/*)")
+
+
+_FALLBACK_SESSION_SECRET = secrets.token_urlsafe(32)
+_SESSION_SECRET_LOCK = threading.Lock()
+
+
+def _persistent_session_secret() -> bytes:
+    """Cookie HMAC key independent of legacy bearer tokens.
+
+    Strict mode requires this separation so knowledge of a refused static
+    RELAY_SECRET cannot forge DID/Passkey sessions. No-token compat mode uses
+    it too; otherwise the historic ``relay-web`` fallback would be a public
+    cookie-signing key.
+    """
+    try:
+        from agents_workspace import resolve_secret, write_secret
+
+        existing = str(resolve_secret("RELAY_WEB_SESSION", scope="host") or "")
+        if existing:
+            return existing.encode("utf-8")
+        with _SESSION_SECRET_LOCK:
+            existing = str(resolve_secret("RELAY_WEB_SESSION", scope="host") or "")
+            if existing:
+                return existing.encode("utf-8")
+            minted = secrets.token_urlsafe(32)
+            write_secret("RELAY_WEB_SESSION", minted, scope="host")
+            return minted.encode("utf-8")
+    except Exception:  # noqa: BLE001 - process-local random fallback never persists
+        return _FALLBACK_SESSION_SECRET.encode("utf-8")
+
+
 def _secret(config: RelayConfig) -> bytes:
-    return ((config.relay_secret or config.web_token) or "relay-web").encode("utf-8")
+    static = (config.relay_secret or config.web_token or "").strip()
+    if strict_auth_enabled() or not static:
+        return _persistent_session_secret()
+    return static.encode("utf-8")
 
 
 def _sign(config: RelayConfig, exp: int) -> str:
@@ -477,6 +551,30 @@ def _cookie_header(config: RelayConfig, value: str, *, secure: bool) -> str:
     return "; ".join(parts)
 
 
+def write_auth_session(handler: BaseHTTPRequestHandler, payload: dict[str, Any]) -> str:
+    """Issue the standard relay cookie and return it as a bearer session token.
+
+    DID and Passkey login deliberately reuse the exact cookie mechanism of the
+    legacy web login: one signed expiry value, accepted either as the HttpOnly
+    cookie or as a bearer token by the API auth layer.
+    """
+    config = handler._cfg()  # type: ignore[attr-defined]
+    value = issue_cookie(config)
+    body = dict(payload)
+    body["token"] = value
+    data = json.dumps(body).encode("utf-8")
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(data)))
+    handler.send_header(
+        "Set-Cookie",
+        _cookie_header(config, value, secure=_secure_for(handler, config)),
+    )
+    handler.end_headers()
+    handler.wfile.write(data)
+    return value
+
+
 _LOGIN_WINDOW_SEC = 60.0
 _LOGIN_MAX_FAILS = 5
 _login_lock = threading.Lock()
@@ -525,6 +623,9 @@ def reset_login_limits() -> None:
 
 def handle_login(handler: BaseHTTPRequestHandler, body: dict) -> None:
     config = handler._cfg()  # type: ignore[attr-defined]
+    if strict_auth_enabled():
+        handler._write_json(legacy_bearer_disabled_payload(), 401)  # type: ignore[attr-defined]
+        return
     if not web_enabled(config):
         handler._write_json({"ok": False, "error": "web surface disabled"}, 404)  # type: ignore[attr-defined]
         return
@@ -537,6 +638,7 @@ def handle_login(handler: BaseHTTPRequestHandler, body: dict) -> None:
         _login_failed(ip)
         handler._write_json({"ok": False, "error": "invalid token"}, 401)  # type: ignore[attr-defined]
         return
+    mark_legacy_secret_used(handler, config)
     value = issue_cookie(config)
     payload = json.dumps({"ok": True, "user": config.web_user}).encode("utf-8")
     handler.send_response(200)
@@ -558,6 +660,9 @@ def handle_token_query(handler: BaseHTTPRequestHandler, token: str) -> bool:
     redirect that strips the token from the address bar.
     """
     config = handler._cfg()  # type: ignore[attr-defined]
+    if strict_auth_enabled() and token:
+        handler._write_json(legacy_bearer_disabled_payload(), 401)  # type: ignore[attr-defined]
+        return True
     if not web_enabled(config) or not token:
         return False
     # The query-token path was an unthrottled oracle — it counts the same
@@ -569,6 +674,7 @@ def handle_token_query(handler: BaseHTTPRequestHandler, token: str) -> bool:
     if not hmac.compare_digest(token, config.web_token):
         _login_failed(ip)
         return False
+    mark_legacy_secret_used(handler, config)
     value = issue_cookie(config)
     handler.send_response(302)
     handler.send_header("Location", "/")
@@ -616,6 +722,12 @@ def handle_status(handler: BaseHTTPRequestHandler) -> None:
             "and login loops. Expose the relay over HTTPS (for example "
             "`tailscale serve`) or restart with RELAY_WEB_SECURE=0."
         )
+    try:
+        from .webauthn import passkey_count
+
+        passkeys = passkey_count()
+    except Exception:  # noqa: BLE001 - status reports zero rather than failing
+        passkeys = 0
     handler._write_json(  # type: ignore[attr-defined]
         {
             "ok": True,
@@ -625,6 +737,10 @@ def handle_status(handler: BaseHTTPRequestHandler) -> None:
             "auth_required": auth_required,
             "secure_cookie": is_secure,
             "cookie_warning": cookie_warning,
+            "auth_mode": relay_auth_mode(),
+            "did_auth_enabled": True,
+            "passkey_count": passkeys,
+            "legacy_secret_deprecated": bool((config.relay_secret or "").strip()),
         },
         200,
     )

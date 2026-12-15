@@ -146,20 +146,45 @@ def _check_secret(
         or bearer
         or ""
     ).strip()
+    strict = False
+    if isinstance(cfg, RelayConfig):
+        try:
+            from .web import strict_auth_enabled
+
+            strict = strict_auth_enabled()
+        except Exception:  # noqa: BLE001 - auth mode parsing fails closed as compat here
+            strict = False
     if not expected:
         # Scoped device credentials stay valid even when no master secret is
         # configured; anonymous access does not.
         if allow_device and _device_token_authorized(got):
             return True
-        if isinstance(cfg, RelayConfig) and web_enabled(cfg):
-            raw = cookie_from_header(handler.headers.get("Cookie") or "")
-            return bool(raw and verify_cookie(cfg, raw))
         if isinstance(cfg, RelayConfig):
+            raw = cookie_from_header(handler.headers.get("Cookie") or "")
+            if raw and verify_cookie(cfg, raw):
+                return True
+            # DID/Passkey login returns the same signed session value for
+            # non-browser clients; accept it as a bearer token too.
+            if bearer and verify_cookie(cfg, bearer):
+                return True
             # Without the explicit RELAY_NO_AUTH=1 opt-out an unauthenticated
             # relay is a configuration error: fail every /v1 surface closed.
             return auth_disabled(cfg)
         return True
     if got and hmac.compare_digest(got.encode("utf-8"), expected.encode("utf-8")):
+        if strict:
+            # Exact static-secret use is the legacy bearer cutover case. The
+            # route will still emit its ordinary 401; TurnHandler.send_error
+            # upgrades that response to the machine-readable strict payload.
+            setattr(handler, "_strict_legacy_bearer", True)
+            return False
+        try:
+            from .web import mark_legacy_secret_used
+
+            if isinstance(cfg, RelayConfig):
+                mark_legacy_secret_used(handler, cfg)
+        except Exception:  # noqa: BLE001 - deprecation telemetry never blocks auth
+            pass
         return True
     # Scoped device credentials (agents-relay#40): a paired device token
     # authorizes the agent-facing API surface like the master secret but
@@ -170,9 +195,12 @@ def _check_secret(
         return True
     # A browser client authenticates with an HttpOnly cookie: the token stays
     # out of JS storage and EventSource, which cannot set headers, still works.
-    if isinstance(cfg, RelayConfig) and web_enabled(cfg):
+    # DID/Passkey sessions deliberately use this exact mechanism.
+    if isinstance(cfg, RelayConfig):
         raw = cookie_from_header(handler.headers.get("Cookie") or "")
         if raw and verify_cookie(cfg, raw):
+            return True
+        if bearer and verify_cookie(cfg, bearer):
             return True
     return False
 
@@ -196,11 +224,32 @@ def _auth_context(handler: BaseHTTPRequestHandler) -> dict:
            or handler.headers.get("X-Gateway-Secret")
            or handler.headers.get("Gateway-Secret")
            or bearer or "").strip()
+    cfg = getattr(handler, "config", None)
+    strict = False
+    if isinstance(cfg, RelayConfig):
+        try:
+            from .web import strict_auth_enabled
+
+            strict = strict_auth_enabled()
+        except Exception:  # noqa: BLE001
+            strict = False
     if expected and got and hmac.compare_digest(
             got.encode("utf-8"), expected.encode("utf-8")):
-        ctx["kind"] = "admin"
-        return ctx
-    cfg = getattr(handler, "config", None)
+        if strict:
+            # Routes that authenticate through _auth_ctx directly (rather
+            # than _check_secret) still need the machine-readable strict
+            # bearer refusal when they emit their ordinary 401.
+            setattr(handler, "_strict_legacy_bearer", True)
+        else:
+            try:
+                from .web import mark_legacy_secret_used
+
+                if isinstance(cfg, RelayConfig):
+                    mark_legacy_secret_used(handler, cfg)
+            except Exception:  # noqa: BLE001 - deprecation telemetry never blocks auth
+                pass
+            ctx["kind"] = "admin"
+            return ctx
     if got:
         try:
             from .devices import device_id_for_token, load_devices
@@ -216,10 +265,15 @@ def _auth_context(handler: BaseHTTPRequestHandler) -> dict:
                 return ctx
         except Exception:  # noqa: BLE001
             pass
-    if isinstance(cfg, RelayConfig) and web_enabled(cfg):
+    if isinstance(cfg, RelayConfig):
         raw = cookie_from_header(handler.headers.get("Cookie") or "")
-        if raw:
-            user = verify_cookie(cfg, raw) or ""
+        candidates = [raw]
+        if bearer and bearer != raw:
+            candidates.append(bearer)
+        for candidate in candidates:
+            if not candidate:
+                continue
+            user = verify_cookie(cfg, candidate) or ""
             if user:
                 ctx["kind"] = "cookie"
                 ctx["user"] = user
@@ -362,8 +416,8 @@ def _proxy_allowed(ctx: dict, rid: str = "", rest: str = "",
 # app reads/writes inside the allowlist — everything else is denied.
 _WS_MEMBER_ALWAYS = frozenset({
     "/v1/hub/stream", "/v1/hub/send", "/v1/hub/lease", "/v1/hub/leases",
-    "/v1/auth/status", "/health", "/v1/pair/redeem", "/v1/providers",
-    "/v1/hub/keyauth",
+    "/v1/auth/status", "/health", "/v1/pair/redeem", "/v1/pair/claim",
+    "/v1/providers", "/v1/hub/keyauth",
 })
 _WS_MEMBER_TURN = frozenset({
     "/v1/turn", "/v1/chat/stream", "/v1/stream",
@@ -1773,12 +1827,40 @@ class TurnHandler(BaseHTTPRequestHandler):
             return None
 
     def _write_json(self, payload: dict, status: int) -> None:
+        if status == 401 and getattr(self, "_strict_legacy_bearer", False):
+            try:
+                delattr(self, "_strict_legacy_bearer")
+            except AttributeError:
+                pass
+            try:
+                from .web import legacy_bearer_disabled_payload
+
+                payload = legacy_bearer_disabled_payload()
+            except Exception:  # noqa: BLE001 - keep the original 401 payload
+                pass
         data = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def send_error(self, code: int, message: str | None = None,
+                   explain: str | None = None) -> None:
+        """Strict-bearer cutover: upgrade legacy-secret 401s to JSON."""
+        if code == 401 and getattr(self, "_strict_legacy_bearer", False):
+            try:
+                delattr(self, "_strict_legacy_bearer")
+            except AttributeError:
+                pass
+            try:
+                from .web import legacy_bearer_disabled_payload
+
+                self._write_json(legacy_bearer_disabled_payload(), 401)
+                return
+            except Exception:  # noqa: BLE001 - fall through to stock error
+                pass
+        super().send_error(code, message, explain)
 
     def _is_ready(self) -> bool:
         ready_event = getattr(self.server, "ready_event", None)
@@ -1850,6 +1932,12 @@ class TurnHandler(BaseHTTPRequestHandler):
         return origin if origin in origins else ""
 
     def end_headers(self) -> None:
+        if getattr(self, "_relay_auth_deprecated", False):
+            self.send_header("X-Relay-Auth-Deprecated", "RELAY_SECRET")
+            try:
+                delattr(self, "_relay_auth_deprecated")
+            except AttributeError:
+                pass
         allowed = self._cors_origin()
         if allowed:
             self.send_header("Access-Control-Allow-Origin", allowed)
@@ -2351,6 +2439,74 @@ class TurnHandler(BaseHTTPRequestHandler):
         if self._gate_ws_member("POST", path, query_params):
             return
 
+        if path == "/v1/auth/did/challenge":
+            body = self._read_json()
+            if body is None:
+                return
+            from .did_auth import handle_did_challenge
+
+            handle_did_challenge(self, body)
+            return
+
+        if path == "/v1/auth/did/verify":
+            body = self._read_json()
+            if body is None:
+                return
+            from .did_auth import handle_did_verify
+
+            handle_did_verify(self, body)
+            return
+
+        if path in ("/v1/auth/passkey/register/options", "/v1/auth/passkey/register/verify"):
+            # Passkey enrollment changes operator identity — never device or
+            # anonymous surface. In strict mode DID/Passkey session cookies are
+            # the bootstrap credential; compat mode also accepts the legacy secret.
+            if not _check_secret(self, self.relay_secret, query_params,
+                                 allow_device=False):
+                self.send_error(401, "unauthorized")
+                return
+            if self._auth_ctx().get("kind") not in ("admin", "cookie"):
+                self.send_error(403, "passkey enrollment is operator-only")
+                return
+            from .webauthn import register_options_payload, verify_registration
+
+            if path.endswith("/options"):
+                self._write_json(register_options_payload(self), 200)
+                return
+            body = self._read_json()
+            if body is None:
+                return
+            row, error, status = verify_registration(self, body)
+            if row is None:
+                self._write_json({"ok": False, "error": error or "invalid_attestation"}, status)
+                return
+            self._write_json({"ok": True, "credential": row}, 200)
+            return
+
+        if path == "/v1/auth/passkey/login/options":
+            from .webauthn import login_options_payload
+
+            self._write_json(login_options_payload(self), 200)
+            return
+
+        if path == "/v1/auth/passkey/login/verify":
+            body = self._read_json()
+            if body is None:
+                return
+            from .web import write_auth_session
+            from .webauthn import verify_assertion
+
+            row, error, status = verify_assertion(self, body)
+            if row is None:
+                self._write_json({"ok": False, "error": error or "invalid_assertion"}, status)
+                return
+            write_auth_session(self, {
+                "ok": True,
+                "auth_method": "passkey",
+                "credential_id": row["credential_id"],
+            })
+            return
+
         if path == "/v1/auth/login":
             body = self._read_json()
             if body is None:
@@ -2439,6 +2595,10 @@ class TurnHandler(BaseHTTPRequestHandler):
                 ttl_sec = int(body.get("ttl_sec", 86400))
             except (TypeError, ValueError):
                 ttl_sec = 86400
+            # Keep the signed grant lifetime aligned with the clamped ws
+            # invite lifetime; otherwise a tiny requested TTL would mint a
+            # code that is mathematically valid but impossible to redeem.
+            ttl_sec = max(15, min(7 * 24 * 3600, ttl_sec))
             if device_id == "__admin__" and ws_invite_proxy_fn is not None:
                 try:
                     proxied = ws_invite_proxy_fn(ws_id, ttl_sec)
@@ -2476,11 +2636,39 @@ class TurnHandler(BaseHTTPRequestHandler):
                     host_id = str(hid_fn() or "")
             except Exception:
                 pass
+            from .grants import mint_workspace_grant, validate_workspace_grant
+
+            subject_did = str(body.get("subject_did") or "*").strip() or "*"
+            supplied = body.get("grant")
+            if supplied is not None:
+                grant, grant_error = validate_workspace_grant(
+                    supplied, ws_id=ws_id, allowed_roles=("member",))
+                if grant is None:
+                    self._write_json(
+                        {"ok": False, "error": grant_error or "invalid_grant"}, 403)
+                    return
+                if subject_did != "*" and grant.get("subject_did") not in ("*", subject_did):
+                    self._write_json(
+                        {"ok": False, "error": "grant_subject_mismatch"}, 403)
+                    return
+            else:
+                try:
+                    grant = mint_workspace_grant(
+                        ws_id,
+                        issuer_device_id=device_id,
+                        subject_did=subject_did,
+                        role="member",
+                        ttl_seconds=ttl_sec,
+                    )
+                except Exception as exc:  # noqa: BLE001 - bad subject/role/key shape is caller-visible
+                    self._write_json(
+                        {"ok": False, "error": f"grant mint failed: {exc}"}, 400)
+                    return
             pair_base, pair_meta = _pair_advertisement(self, cfg, "ws")
             res = create_pair(
                 mode="ws", ws=ws_id, granted_by=device_id,
                 host_id=host_id, ttl_sec=ttl_sec,
-                base_url=pair_base)
+                base_url=pair_base, grant=grant)
             self._write_json({"ok": True, **res, **pair_meta}, 200)
             return
 
@@ -2585,6 +2773,30 @@ class TurnHandler(BaseHTTPRequestHandler):
                         {"ok": False,
                          "error": "invite grant no longer valid"}, 403)
                     return
+                from .grants import require_signed_grants, validate_workspace_grant
+
+                signed_grant = entry.get("grant") if isinstance(entry.get("grant"), dict) else None
+                if signed_grant is None:
+                    if require_signed_grants():
+                        self._write_json(
+                            {"ok": False, "error": "signed_grant_required"}, 403)
+                        return
+                else:
+                    if (signed_grant.get("subject_did") != "*" and not presented_did):
+                        self._write_json(
+                            {"ok": False, "error": "grant_subject_mismatch"}, 403)
+                        return
+                    verified_grant, grant_error = validate_workspace_grant(
+                        signed_grant,
+                        ws_id=ws_id,
+                        subject_did=presented_did,
+                        allowed_roles=("member",),
+                    )
+                    if verified_grant is None:
+                        self._write_json(
+                            {"ok": False,
+                             "error": grant_error or "invalid_grant"}, 403)
+                        return
                 # An already-paired device presenting its credential
                 # gains the ws grant without a second device_id.
                 ctx = self._auth_ctx()
@@ -2760,6 +2972,168 @@ class TurnHandler(BaseHTTPRequestHandler):
                 },
                 200,
             )
+            return
+
+        if path == "/v1/pair/claim":
+            # Direct signed-grant claim (D5): the grant itself is the invite.
+            # A wildcard grant is a bearer invite; a subject-bound grant also
+            # requires proof of possession of that subject did:key.
+            body = self._read_json()
+            if body is None:
+                return
+            raw_grant = body.get("grant")
+            if not isinstance(raw_grant, dict):
+                self._write_json({"ok": False, "error": "grant required"}, 400)
+                return
+            ws_id = str(raw_grant.get("ws_id") or "").strip()
+            if not valid_id(ws_id):
+                self._write_json({"ok": False, "error": f"invalid workspace id: {ws_id!r}"}, 400)
+                return
+            presented_did = str(body.get("pubkey") or "").strip()
+            from .grants import grant_claim_message, validate_workspace_grant
+
+            verified, grant_error = validate_workspace_grant(
+                raw_grant, ws_id=ws_id,
+                subject_did=presented_did,
+                allowed_roles=("member",),
+            )
+            if verified is None:
+                self._write_json(
+                    {"ok": False, "error": grant_error or "invalid_grant"}, 403)
+                return
+            subject = str(verified.get("subject_did") or "")
+            if presented_did:
+                if not presented_did.startswith("did:key:z"):
+                    self._write_json({"ok": False, "error": "pubkey must be a did:key"}, 400)
+                    return
+                if subject != "*" and subject != presented_did:
+                    self._write_json({"ok": False, "error": "grant_subject_mismatch"}, 403)
+                    return
+                from .devicekeys import verify_did_signature
+
+                claim_sig = str(body.get("claim_sig") or "").strip()
+                if not claim_sig or not verify_did_signature(
+                        presented_did,
+                        grant_claim_message(str(verified.get("jti") or ""), presented_did),
+                        claim_sig):
+                    self._write_json({"ok": False, "error": "invalid_claim_proof"}, 403)
+                    return
+            elif subject != "*":
+                self._write_json({"ok": False, "error": "claim_proof_required"}, 403)
+                return
+            if ws_grant_hook is None:
+                self._write_json(
+                    {"ok": False, "error": "workspace grants not configured"}, 503)
+                return
+            label = str(body.get("label") or "").strip()
+            client_host_id = str(body.get("client_host_id") or "").strip()
+            granted_by = str(verified.get("issuer_device_id") or "")
+            ctx = self._auth_ctx()
+            if ctx.get("kind") == "device" and ctx.get("device_id"):
+                did = str(ctx["device_id"])
+                try:
+                    from .devices import add_allowlist, apply_device_key, update_device
+
+                    update_device(did, label=label, host_id=client_host_id)
+                    if presented_did:
+                        apply_device_key(did, presented_did)
+                    ws_grant_hook(did, ws_id, granted_by)
+                    add_allowlist(did, ws_id)
+                except Exception as exc:  # noqa: BLE001
+                    self._write_json(
+                        {"ok": False, "error": f"ws grant failed: {exc}"}, 500)
+                    return
+                self._write_json({
+                    "ok": True, "mode": "ws", "ws": ws_id,
+                    "granted_by": granted_by, "device_id": did,
+                    "token": "", "reused": True,
+                }, 200)
+                return
+            try:
+                from .devices import mint_device
+
+                dev = mint_device(
+                    label=label or self.address_string(),
+                    host_id=client_host_id,
+                    role="ws_member",
+                    allowlist=[ws_id],
+                    pubkey_did=presented_did,
+                )
+                try:
+                    ws_grant_hook(dev["device_id"], ws_id, granted_by)
+                except Exception:
+                    from .devices import revoke_device
+
+                    revoke_device(dev["device_id"])
+                    raise
+            except Exception as exc:  # noqa: BLE001
+                self._write_json(
+                    {"ok": False, "error": f"ws grant failed: {exc}"}, 500)
+                return
+            self._write_json({
+                "ok": True, "mode": "ws", "ws": ws_id,
+                "granted_by": granted_by,
+                "device_id": dev["device_id"],
+                "token": dev["device_token"],
+            }, 200)
+            return
+
+        parts = path.split("/")
+        if (len(parts) == 6 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "grants"
+                and parts[5] in ("verify", "revoke")):
+            body = self._read_json()
+            if body is None:
+                return
+            ws_id = parts[3]
+            if not valid_id(ws_id):
+                self._write_json({"ok": False, "error": f"invalid workspace id: {ws_id!r}"}, 400)
+                return
+            raw_grant = body.get("grant")
+            if parts[5] == "verify":
+                if not isinstance(raw_grant, dict):
+                    self._write_json({"ok": False, "error": "grant required"}, 400)
+                    return
+                from .grants import validate_workspace_grant
+
+                verified, grant_error = validate_workspace_grant(
+                    raw_grant,
+                    ws_id=ws_id,
+                    subject_did=str(body.get("subject_did") or "").strip(),
+                    allowed_roles=("host", "member", "guest"),
+                )
+                if verified is None:
+                    self._write_json(
+                        {"ok": False, "error": grant_error or "invalid_grant"}, 403)
+                    return
+                self._write_json({"ok": True, "grant": verified}, 200)
+                return
+            # Explicit grant revocation is operator-only and fail-closed for
+            # every later redemption/verification of the same jti.
+            if not _check_secret(self, self.relay_secret, query_params,
+                                 allow_device=False):
+                self.send_error(401, "unauthorized")
+                return
+            if self._auth_ctx().get("kind") not in ("admin", "cookie"):
+                self.send_error(403, "grant revocation is operator-only")
+                return
+            jti = str(body.get("jti") or "").strip()
+            if not jti and isinstance(raw_grant, dict):
+                jti = str(raw_grant.get("jti") or "").strip()
+                if str(raw_grant.get("ws_id") or "") and str(raw_grant.get("ws_id") or "") != ws_id:
+                    self._write_json({"ok": False, "error": "grant_workspace_mismatch"}, 403)
+                    return
+            if not jti:
+                self._write_json({"ok": False, "error": "jti required"}, 400)
+                return
+            from .pairing import revoke_grant_jti
+
+            actor = str(self._auth_ctx().get("user") or self._auth_ctx().get("kind") or "")
+            row = revoke_grant_jti(
+                jti, ws_id=ws_id,
+                reason=str(body.get("reason") or "explicit"),
+                revoked_by=actor)
+            self._write_json({"ok": True, "revoked": row}, 200)
             return
 
         if path == "/v1/remotes":
@@ -5216,6 +5590,27 @@ class TurnHandler(BaseHTTPRequestHandler):
         if path == "/v1/auth/status":
             handle_status(self)
             return
+        if path == "/v1/auth/passkeys":
+            if not _check_secret(self, self.relay_secret, query_params,
+                                 allow_device=False):
+                self.send_error(401, "unauthorized")
+                return
+            if self._auth_ctx().get("kind") not in ("admin", "cookie"):
+                self.send_error(403, "passkey management is operator-only")
+                return
+            from .webauthn import load_passkeys
+
+            rows = []
+            for credential_id, row in sorted(load_passkeys().items()):
+                rows.append({
+                    "credential_id": credential_id,
+                    "label": str(row.get("label") or "passkey"),
+                    "alg": int(row.get("alg") or 0),
+                    "sign_count": int(row.get("sign_count") or 0),
+                    "created_at": int(row.get("created_at") or 0),
+                })
+            self._write_json({"ok": True, "passkeys": rows}, 200)
+            return
         if path == "/v1/events":
             if not _check_secret(self, self.relay_secret, query_params):
                 self.send_error(401, "unauthorized")
@@ -6429,6 +6824,28 @@ class TurnHandler(BaseHTTPRequestHandler):
         if self._gate_ws_member("DELETE", path, query_params):
             return
         parts = path.split("/")
+        if (len(parts) == 5 and parts[1] == "v1"
+                and parts[2] == "auth" and parts[3] == "passkeys" and parts[4]):
+            if not _check_secret(self, self.relay_secret, query_params,
+                                 allow_device=False):
+                self.send_error(401, "unauthorized")
+                return
+            if self._auth_ctx().get("kind") not in ("admin", "cookie"):
+                self.send_error(403, "passkey management is operator-only")
+                return
+            import urllib.parse as _urlparse
+
+            from .webauthn import normalize_credential_id, delete_passkey
+
+            try:
+                credential_id = normalize_credential_id(_urlparse.unquote(parts[4]))
+            except ValueError:
+                credential_id = ""
+            if not credential_id or not delete_passkey(credential_id):
+                self.send_error(404, "unknown passkey")
+                return
+            self._write_json({"ok": True, "credential_id": credential_id}, 200)
+            return
         if path == "/v1/favorites":
             if not _check_secret(self, self.relay_secret, query_params):
                 self.send_error(401, "unauthorized")
