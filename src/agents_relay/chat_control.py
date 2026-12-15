@@ -51,8 +51,18 @@ def parse_telegram_control_command(message: dict) -> tuple[str, str] | None:
         if length <= 0:
             return None
         command_text = text[:length] + " " + text[length:].strip()
-        return parse_control_command(command_text)
-    return parse_control_command(text)
+        parsed = parse_control_command(command_text)
+    else:
+        parsed = parse_control_command(text)
+    if parsed is not None:
+        return parsed
+    # /new and /sessions are Telegram session controls. They stay out of the
+    # shared parser so Discord's legacy slash-prompt turn flow is unchanged.
+    head, _, rest = text.partition(" ")
+    name = head[1:].split("@", 1)[0].lower() if head.startswith("/") else ""
+    if name in {"new", "sessions"}:
+        return name, rest.strip()
+    return None
 
 
 def jobs_text(jobs: list[Job]) -> str:

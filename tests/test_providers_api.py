@@ -721,6 +721,17 @@ class TestSessionPicksAndFavorites(unittest.TestCase):
         status, data = self.srv.request("GET", "/v1/favorites")
         self.assertEqual(data["favorites"], [{"provider": "echo", "model": "m1"}])
         status, data = self.srv.request(
+            "DELETE", "/v1/favorites?provider=echo&model=m1"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(data["favorites"], [])
+        status, data = self.srv.request(
+            "POST",
+            "/v1/favorites",
+            {"provider": "echo", "model": "m1", "star": True},
+        )
+        self.assertEqual(status, 200)
+        status, data = self.srv.request(
             "POST", "/v1/favorites", {"provider": "echo", "model": "m1", "star": False}
         )
         self.assertEqual(data["favorites"], [])

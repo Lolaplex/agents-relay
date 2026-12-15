@@ -214,13 +214,31 @@ def _resolve_provider_and_model(
 ) -> tuple[str, str]:
     provider = params.provider.strip()
     model = params.model.strip()
+    user_fallback: dict[str, Any] = {}
     if params.session and (not provider or not model):
-        # Session pick wins over the workspace pick (chat override > ws default).
+        # Exact session rows outrank persona/workspace. A cross-session user
+        # recency row is only a fallback after the persona level.
         pick = session_pick_row if session_pick_row is not None else _session_pick_for_turn(params)
-        provider = provider or str(pick.get("provider") or "")
-        model = model or str(pick.get("model") or "")
+        if str(pick.get("scope") or "") in {"session", "session_user"}:
+            provider = provider or str(pick.get("provider") or "")
+            model = model or str(pick.get("model") or "")
+        elif str(pick.get("scope") or "") == "user":
+            user_fallback = dict(pick)
+    if params.persona and params.workspace and (not provider or not model):
+        # Persona manifest picks sit between session and workspace defaults.
+        try:
+            from .workspaces import get_persona
+
+            row = get_persona(resolve_workspace_id(params.workspace), params.persona) or {}
+            provider = provider or str(row.get("provider") or "").strip()
+            model = model or str(row.get("model") or "").strip()
+        except Exception:
+            pass
+    if user_fallback and (not provider or not model):
+        provider = provider or str(user_fallback.get("provider") or "")
+        model = model or str(user_fallback.get("model") or "")
     if params.workspace and (not provider or not model):
-        # Workspace pick fills unset slots (flag > pick > env default).
+        # Workspace pick fills unset slots (flag > session/persona pick > env default).
         try:
             from runner.model import selected
 

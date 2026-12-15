@@ -648,6 +648,9 @@ class TestWebhookAndHttp:
         emit_notification(cfg, type="system", title="mine", workspace="w1", emit_external=False)
         emit_notification(cfg, type="system", title="other", workspace="w2", emit_external=False)
         emit_notification(cfg, type="system", title="global", emit_external=False)
+        contextual = emit_notification(
+            cfg, type="system", title="owner contextual", workspace="w1",
+            scope="user", emit_external=False)
         server, thread = _server(cfg)
         token = member["device_token"]
         try:
@@ -666,6 +669,18 @@ class TestWebhookAndHttp:
             }, token=token)
             assert status == 201
             assert created["notification"]["workspace"] == "w1"
+            status, _ = _request(server, "POST", "/v1/workspaces/w1/notifications", {
+                "title": "guest user-plane", "scope": "user", "emit_external": False,
+            }, token=token)
+            assert status == 403
+            status, _ = _request(server, "POST", "/v1/notifications", {
+                "title": "guest implicit user-plane", "emit_external": False,
+            }, token=token)
+            assert status == 403
+            status, _ = _request(
+                server, "GET", f"/v1/workspaces/w1/notifications/{contextual['id']}",
+                token=token)
+            assert status == 404
         finally:
             server.shutdown()
             thread.join(timeout=2)

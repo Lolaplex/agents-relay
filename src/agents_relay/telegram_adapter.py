@@ -120,6 +120,11 @@ def _chat_model(chat_id: int | str, config: RelayConfig) -> tuple[str, str]:
     return provider.strip(), model.strip()
 
 
+def _chat_session(chat_id: int | str, config: RelayConfig) -> str:
+    """Explicitly selected session for this canonical chat key."""
+    return str(_chat_prefs(chat_id, config).get("session") or "").strip()
+
+
 def _resolve_ws(chat_id: int | str, config: RelayConfig):
     """Workspace for this chat: pref id > serve-selected."""
     from .workspaces import get_workspace, select_workspace
@@ -138,6 +143,8 @@ def conversation_from_message(message: dict) -> ConversationRef:
     if chat_type in ("", "private"):
         return ConversationRef("telegram", "dm", chat_id)
     raw_thread_id = str(message.get("message_thread_id") or "").strip()
+    # Telegram also puts thread-like ids on ordinary replies. Only forum-topic
+    # messages are session boundaries; plain replies must stay in the room lane.
     is_topic = message.get("is_topic_message") is True or chat.get("is_forum") is True
     thread_id = raw_thread_id if is_topic else ""
     return ConversationRef("telegram", chat_id, chat_id, thread_id)
@@ -799,6 +806,8 @@ def handle_inbound_text(
     platform_message_id: str = "",
     run_id: str = "",
     steer_file: str = "",
+    session: str = "",
+    workspace: str = "",
 ) -> LoopTurnResult:
     """Same Telegram lifecycle as a poll text update: thinking edit, then final."""
     token = config.telegram_bot_token
@@ -859,6 +868,12 @@ def handle_inbound_text(
     runner = on_turn or run_loop_turn
     persona = _chat_persona(pref_key, config)
     ws_pref = _chat_ws(pref_key, config)
+    if not session and not is_new:
+        session = _chat_session(pref_key, config)
+    elif not session and is_new and _chat_session(pref_key, config):
+        # Legacy direct injects of /new or /reset must still roll over even if
+        # the chat has a pinned session from the newer session picker.
+        _set_chat_pref(pref_key, "session", "", config)
     result = LoopTurnResult(reply="", session="", user_id="", alias="", returncode=1, stderr="")
     try:
         runner_kwargs = {
@@ -875,6 +890,12 @@ def handle_inbound_text(
             "room_mode": bool(room_mode),
             "platform_message_id": str(platform_message_id or ""),
         }
+        explicit_session = str(session or "").strip()
+        if explicit_session:
+            runner_kwargs["session"] = explicit_session
+        explicit_workspace = str(workspace or "").strip()
+        if explicit_workspace:
+            runner_kwargs["workspace"] = explicit_workspace
         if actor_obj and actor_obj.user_id:
             runner_kwargs["user_id"] = actor_obj.user_id
         if interrupt_file:
@@ -882,13 +903,14 @@ def handle_inbound_text(
         if steer_file:
             runner_kwargs["steer_file"] = steer_file
         prov_pref, model_pref = _chat_model(pref_key, config)
-        if prov_pref:
-            runner_kwargs["provider"] = prov_pref
-        if model_pref:
-            runner_kwargs["model"] = model_pref
+        if not explicit_session:
+            if prov_pref:
+                runner_kwargs["provider"] = prov_pref
+            if model_pref:
+                runner_kwargs["model"] = model_pref
         if persona:
             runner_kwargs["persona"] = persona
-        if ws_pref:
+        if ws_pref and not explicit_workspace:
             runner_kwargs["workspace"] = ws_pref
         try:
             result = runner(**runner_kwargs)
@@ -896,7 +918,7 @@ def handle_inbound_text(
             slim = {key: value for key, value in runner_kwargs.items()
                     if key not in (
                         "attachments", "on_pid", "persona", "workspace", "interrupt_file", "provider", "model",
-                        "conversation", "chat_target", "actor", "room_mode", "platform_message_id", "user_id", "steer_file",
+                        "conversation", "chat_target", "actor", "room_mode", "platform_message_id", "user_id", "steer_file", "session",
                     )}
             try:
                 result = runner(**slim)
@@ -1070,6 +1092,33 @@ def process_update(
 
         text = apply_notes(text, attachment_notes)
 
+    routed_session = ""
+    routed_workspace = ""
+    reply_to = message.get("reply_to_message")
+    reply_message_id = str((reply_to or {}).get("message_id") or "").strip() if isinstance(reply_to, dict) else ""
+    if reply_message_id:
+        try:
+            from .message_map import lookup_message_mapping
+
+            ws = _resolve_ws(pref_key, config)
+            mapping = lookup_message_mapping(
+                ws.relay_state,
+                platform="telegram",
+                conversation=conv_ref.key(),
+                platform_message_id=reply_message_id,
+            )
+            if mapping is None:
+                mapped_ws, mapping = _workspace_and_mapping_for_reaction(chat_id, reply_message_id, config)
+                if mapping is not None and not _telegram_mapping_matches_chat(mapping, chat_id):
+                    mapping = None
+                if mapping is not None and mapped_ws is not None:
+                    ws = mapped_ws
+            if mapping and str(mapping.get("session") or "").strip():
+                routed_session = str(mapping.get("session") or "").strip()
+                routed_workspace = str(getattr(ws, "id", "") or "")
+        except Exception:
+            log.warning("telegram reply-session lookup failed for message %s", reply_message_id)
+
     handle_inbound_text(
         chat_id=chat_id,
         text=text,
@@ -1089,6 +1138,8 @@ def process_update(
         platform_message_id=str(message.get("message_id") or ""),
         run_id=job.id if job is not None else "",
         steer_file=job.steer_path if job is not None else "",
+        session=routed_session,
+        workspace=routed_workspace,
     )
 
 
@@ -1120,14 +1171,79 @@ def _persona_text(chat_id: int | str, arg: str, config: RelayConfig) -> str:
 
 
 def _model_text(chat_id: int | str, arg: str, config: RelayConfig) -> str:
-    """/model [<provider>[:<model>] | clear] — show or switch this chat's model."""
+    """/model — unified session pick plus host-wide favorites quick picks."""
     try:
         from runner.providers import find_provider, list_providers
     except Exception:
         return "provider registry unavailable."
+    from .providers_api import (
+        clear_session_pick,
+        get_favorites,
+        session_pick,
+        set_session_pick,
+        star_favorite,
+    )
+
     names = sorted(str(p.get("name") or "") for p in list_providers() if p.get("name"))
+    active_session = _chat_session(chat_id, config)
+    favorites = get_favorites()
+
+    def spec(provider: str, model: str = "") -> str:
+        return provider + ((":" + model) if model else "")
+
+    def favorite_line() -> str:
+        if not favorites:
+            return ""
+        listing = ", ".join(
+            f"{idx}:{spec(str(row.get('provider') or ''), str(row.get('model') or ''))}"
+            for idx, row in enumerate(favorites[:8], 1)
+        )
+        return f"\nfavorites: {listing}"
+
+    def parse_pick(text: str) -> tuple[str, str]:
+        prov, _, mdl = text.partition(":")
+        return prov.strip(), mdl.strip()
+
+    words = arg.split()
+    if words and words[0] in {"star", "fav-add", "favorite-add"}:
+        pick_text = " ".join(words[1:]).strip()
+        if not pick_text:
+            current_provider, current_model = "", ""
+            if active_session:
+                row = session_pick(active_session)
+                current_provider = str(row.get("provider") or "")
+                current_model = str(row.get("model") or "")
+            else:
+                current_provider, current_model = _chat_model(chat_id, config)
+            pick_text = spec(current_provider, current_model)
+        prov, mdl = parse_pick(pick_text)
+        if not prov:
+            return "usage: /model star <provider>[:<model>]"
+        updated_rows = star_favorite(prov, mdl, True)
+        favorites[:] = updated_rows
+        return f"favorite added: {spec(prov, mdl)}{favorite_line()}"
+    if words and words[0] in {"unstar", "fav-rm", "favorite-remove"}:
+        pick_text = " ".join(words[1:]).strip()
+        prov, mdl = parse_pick(pick_text)
+        if not prov:
+            return "usage: /model unstar <provider>[:<model>]"
+        favorites[:] = star_favorite(prov, mdl, False)
+        return f"favorite removed: {spec(prov, mdl)}{favorite_line()}"
+    if words and words[0] in {"fav", "favorite"}:
+        if len(words) != 2 or not words[1].isdigit():
+            return "usage: /model fav <n>" + favorite_line()
+        idx = int(words[1]) - 1
+        if idx < 0 or idx >= len(favorites):
+            return "unknown favorite" + favorite_line()
+        row = favorites[idx]
+        arg = spec(str(row.get("provider") or ""), str(row.get("model") or ""))
+
     prov_pref, model_pref = _chat_model(chat_id, config)
     current = prov_pref + ((":" + model_pref) if model_pref else "") if prov_pref else ""
+    if active_session:
+        row = session_pick(active_session)
+        if str(row.get("provider") or ""):
+            current = spec(str(row.get("provider") or ""), str(row.get("model") or ""))
     if not arg:
         ws_pick = ""
         try:
@@ -1139,18 +1255,27 @@ def _model_text(chat_id: int | str, arg: str, config: RelayConfig) -> str:
             pass
         listing = ", ".join(names) if names else "none"
         shown = current or ws_pick or "default"
-        return f"model: {shown}\navailable: {listing}"
+        suffix = " (session)" if active_session and current else ""
+        return f"model: {shown}{suffix}\navailable: {listing}{favorite_line()}"
     if arg in ("clear", "default"):
+        if active_session:
+            clear_session_pick(active_session)
         _set_chat_pref(chat_id, "model", "", config)
         return "model: default"
-    prov, _, mdl = arg.partition(":")
-    prov = prov.strip()
-    mdl = mdl.strip()
+    prov, mdl = parse_pick(arg)
     if find_provider(prov) is None:
         listing = ", ".join(names) if names else "none"
         return f"unknown provider: {prov}\navailable: {listing}"
-    _set_chat_pref(chat_id, "model", f"{prov}:{mdl}" if mdl else prov, config)
-    return f"model: {prov}:{mdl}" if mdl else f"model: {prov}"
+    if active_session:
+        set_session_pick(active_session, prov, mdl)
+        # Session scope is the unified contract; do not let a legacy chat-level
+        # override mask the explicit per-session pick.
+        _set_chat_pref(chat_id, "model", "", config)
+    else:
+        _set_chat_pref(chat_id, "model", f"{prov}:{mdl}" if mdl else prov, config)
+    picked = spec(prov, mdl)
+    suffix = " (session)" if active_session else ""
+    return f"model: {picked}{suffix}"
 
 
 def _workspace_text(chat_id: int | str, arg: str, config: RelayConfig) -> str:
@@ -1202,12 +1327,16 @@ def _workspace_text(chat_id: int | str, arg: str, config: RelayConfig) -> str:
     if head == "serve":
         _set_chat_pref(chat_id, "ws", "", config)
         _set_chat_pref(chat_id, "persona", "", config)
+        _set_chat_pref(chat_id, "session", "", config)
         return "workspace: serve default"
     try:
         target = get_workspace(head)
     except Exception:
         return f"unknown workspace: {head}\navailable: {listing}"
     _set_chat_pref(chat_id, "ws", target.id, config)
+    # Session ids are workspace-local; a pinned session from the old workspace
+    # must never become an explicit foreign-session turn in the new one.
+    _set_chat_pref(chat_id, "session", "", config)
     persona = _chat_persona(chat_id, config)
     note = ""
     if persona:
@@ -1217,6 +1346,108 @@ def _workspace_text(chat_id: int | str, arg: str, config: RelayConfig) -> str:
             _set_chat_pref(chat_id, "persona", "", config)
             note = f"\npersona: {target.default_persona or 'default'} (reset — {persona} not in this ws)"
     return f"workspace: {target.id}{note}"
+
+
+def _session_badge(row: dict) -> str:
+    from .workspaces import normalize_origin_channel
+
+    origin = normalize_origin_channel(
+        str(row.get("origin_channel") or row.get("channel") or ""),
+        str(row.get("conversation") or ""),
+    )
+    labels = {
+        "web": "WEB",
+        "telegram": "TG",
+        "discord": "DC",
+        "acp": "ACP",
+        "cron": "CRON",
+        "cli": "CLI",
+    }
+    return labels.get(origin, origin.upper()[:8] or "SES")
+
+
+def _session_last_active(row: dict) -> str:
+    raw = str(row.get("last_active") or row.get("created_at") or "")
+    return raw[:16].replace("T", " ") or "unknown"
+
+
+def _sessions_view(pref_key: str, config: RelayConfig, *, limit: int = 8) -> tuple[str, dict]:
+    """Unified workspace session list plus Telegram switch keyboard."""
+    from .workspaces import list_sessions
+
+    try:
+        ws = _resolve_ws(pref_key, config)
+    except Exception:
+        return "No workspace resolved.", {"inline_keyboard": []}
+    rows = list_sessions(ws)[: max(1, limit)]
+    active = _chat_session(pref_key, config)
+    if not rows:
+        return f"Sessions in {ws.id}: none yet.", {"inline_keyboard": []}
+    lines = [f"Sessions in {ws.id}:"]
+    keyboard: list[list[dict]] = []
+    for row in rows:
+        sid = str(row.get("id") or "")
+        if not sid:
+            continue
+        title = str(row.get("title") or "").strip() or sid
+        badge = _session_badge(row)
+        mark = "→ " if sid == active else ""
+        lines.append(f"{mark}[{badge}] {title} — {_session_last_active(row)}")
+        label = ("✓ " if sid == active else "") + title
+        if len(label) > 42:
+            label = label[:39] + "..."
+        keyboard.append([{
+            "text": label,
+            "callback_data": f"ses:switch:{sid}"[:64],
+        }])
+    if active:
+        lines.append(f"active: {active}")
+    return "\n".join(lines), {"inline_keyboard": keyboard}
+
+
+def _create_session_for_chat(
+    pref_key: str,
+    title: str,
+    config: RelayConfig,
+    *,
+    conversation: str = "",
+    actor: ChatActor | None = None,
+) -> tuple[dict | None, str]:
+    """Mint and select a fresh session for this Telegram conversation."""
+    try:
+        ws = _resolve_ws(pref_key, config)
+    except Exception:
+        return None, "No workspace resolved."
+    try:
+        from agents_traces.identity import IdentityStore
+    except ImportError:
+        return None, "Session store unavailable."
+    user = actor.subject if actor is not None and actor.subject else str(pref_key)
+    store = IdentityStore(workspace=ws)
+    res = store.resolve(
+        channel="telegram",
+        user=user,
+        user_id=actor.user_id if actor is not None else "",
+        persona=_chat_persona(pref_key, config),
+        conversation=conversation or pref_key,
+        new_session=True,
+    )
+    sid = str(res.session.id or "")
+    if not sid:
+        return None, "Session create failed."
+    _set_chat_pref(pref_key, "session", sid, config)
+    clean_title = " ".join(str(title or "").split())[:160]
+    if clean_title:
+        try:
+            from .workspaces import set_session_title
+
+            set_session_title(ws, sid, clean_title)
+        except Exception:
+            log.warning("session title write failed for %s", sid)
+    row = res.session.to_dict()
+    if clean_title:
+        row["title"] = clean_title
+    return row, ""
 
 
 def _handle_control(
@@ -1239,7 +1470,7 @@ def _handle_control(
         control_thread_id = ConversationRef.parse(conversation).thread_id if conversation else ""
     except Exception:
         control_thread_id = ""
-    admin_only = name in {"workspace", "persona", "model"}
+    admin_only = name in {"workspace", "persona", "model", "new", "sessions"}
     if admin_only and access is not None and not access.can_manage_room:
         body = "Not allowed: workspace owners/admins only."
         deliver_html(token, chat_id, format_telegram_html(body), message_thread_id=control_thread_id)
@@ -1254,6 +1485,27 @@ def _handle_control(
         return
     if name == "model":
         body = _model_text(pref_key, rest, config)
+        deliver_html(token, chat_id, format_telegram_html(body), message_thread_id=control_thread_id)
+        return
+    if name == "sessions":
+        body, markup = _sessions_view(pref_key, config)
+        deliver_html(
+            token,
+            chat_id,
+            format_telegram_html(body),
+            reply_markup=markup,
+            message_thread_id=control_thread_id,
+        )
+        return
+    if name == "new":
+        row, error = _create_session_for_chat(
+            pref_key, rest, config, conversation=conversation or pref_key, actor=actor
+        )
+        if row is None:
+            body = error or "Session create failed."
+        else:
+            title = str(row.get("title") or "").strip()
+            body = f"new session: {title or row.get('id')}\nsession: {row.get('id')}"
         deliver_html(token, chat_id, format_telegram_html(body), message_thread_id=control_thread_id)
         return
     if name == "jobs":
@@ -1323,6 +1575,54 @@ def handle_callback_query(callback: dict, *, config: RelayConfig) -> None:
     except (TypeError, ValueError):
         chat_id = 0
     message_id = message.get("message_id")
+
+    if data.startswith("ses:switch:"):
+        sid = data.split(":", 2)[2].strip()
+        if not chat_id or not sid:
+            answer_callback(token, callback_id, "Unknown session")
+            return
+        conv_ref = conversation_from_message(message)
+        room_mode = telegram_room_mode(message)
+        conversation = conv_ref.key() if room_mode else ""
+        pref_key = _pref_key(chat_id, conversation)
+        try:
+            ws = _resolve_ws(pref_key, config)
+        except Exception:
+            answer_callback(token, callback_id, "No workspace")
+            return
+        actor = actor_from_callback(callback)
+        access = access_for_actor(
+            ws,
+            actor,
+            room_mode=room_mode,
+            legacy_dm_allowed=not room_mode and chat_allowed(chat_id, config),
+            platform_user_allowed=True,
+        )
+        if room_mode and not access.can_manage_room:
+            answer_callback(token, callback_id, "Not allowed")
+            return
+        from .workspaces import list_sessions
+
+        row = next(
+            (item for item in list_sessions(ws, include_empty=True) if str(item.get("id") or "") == sid),
+            None,
+        )
+        if row is None:
+            answer_callback(token, callback_id, "Unknown session")
+            return
+        _set_chat_pref(pref_key, "session", sid, config)
+        title = str(row.get("title") or sid)
+        answer_callback(token, callback_id, f"Session switched: {title}"[:180])
+        try:
+            deliver_html(
+                token,
+                chat_id,
+                format_telegram_html(f"session: {title}\nid: {sid}"),
+                message_thread_id=conv_ref.thread_id,
+            )
+        except Exception:
+            log.warning("session switch confirmation failed")
+        return
 
     parsed = parse_callback_data(data)
     if parsed is None:
@@ -1734,6 +2034,7 @@ def register_bot_commands(token: str) -> bool:
         {"command": "jobs", "description": "List running room jobs"},
         {"command": "stop", "description": "Stop your active job"},
         {"command": "new", "description": "Start a fresh session"},
+        {"command": "sessions", "description": "List and switch sessions"},
         {"command": "steer", "description": "Steer your active turn"},
         {"command": "persona", "description": "Show or choose persona"},
         {"command": "model", "description": "Show or choose model"},

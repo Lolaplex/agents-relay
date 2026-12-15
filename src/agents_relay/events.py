@@ -187,6 +187,7 @@ def handle_events_sse(
     workspace: str = "",
     tag: str = "",
     heartbeat_sec: float = 25.0,
+    exclude_user_notifications: bool = False,
 ) -> None:
     sub = subscribe(workspace=workspace, tag=tag)
     try:
@@ -206,6 +207,11 @@ def handle_events_sse(
                 continue
             if item is None:
                 break
+            if exclude_user_notifications:
+                payload = item.get("payload") if isinstance(item, dict) else {}
+                if (str(item.get("kind") or "").startswith("notif.")
+                        and str((payload or {}).get("scope") or "") == "user"):
+                    continue
             handler.wfile.write(format_sse_event(item))
             handler.wfile.flush()
     except (BrokenPipeError, ConnectionResetError, OSError):
