@@ -1171,6 +1171,91 @@ def _handle_control(
     deliver_markdown(token, channel_id, body)
 
 
+def _truthy_pref(value: object) -> bool:
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _auto_thread_enabled(config: RelayConfig, pref_key: str, channel_id: int) -> bool:
+    """Per-channel pref first, then the DISCORD_AUTO_THREAD process default."""
+    for key in (pref_key, str(channel_id)):
+        row = _chat_prefs(key)
+        if "auto_thread" in row:
+            return _truthy_pref(row.get("auto_thread"))
+    return bool(getattr(config, "discord_auto_thread", False))
+
+
+def _auto_thread_name(content: str) -> str:
+    first = ""
+    for line in str(content or "").splitlines():
+        first = " ".join(line.strip().split())
+        if first:
+            break
+    return (first or "Session")[:80]
+
+
+def create_thread_from_message(token: str, channel_id: int, message_id: int | str, name: str) -> dict:
+    """Create a Discord public thread anchored at one parent-channel message."""
+    return _api_request(
+        token,
+        "POST",
+        f"/channels/{channel_id}/messages/{message_id}/threads",
+        {"name": name[:100] or "Session", "auto_archive_duration": 1440},
+        timeout=10,
+        retries=0,
+    )
+
+
+def _maybe_auto_thread_message(
+    message: dict,
+    *,
+    config: RelayConfig,
+    content: str,
+    conv_ref: ConversationRef,
+    pref_key: str,
+    channel_id: int,
+) -> tuple[dict, ConversationRef, str, str]:
+    """Bind a new top-level guild prompt to a fresh auto-created thread.
+
+    Replies already inside threads are left untouched. Failure is non-fatal:
+    the turn stays in the parent channel rather than dropping the user's prompt.
+    """
+    if (conv_ref.thread_id or not message.get("guild_id")
+            or int(message.get("type") or 0) == 19 or message.get("referenced_message")):
+        return message, conv_ref, conv_ref.key(), pref_key
+    if not _auto_thread_enabled(config, pref_key, channel_id):
+        return message, conv_ref, conv_ref.key(), pref_key
+    token = config.discord_bot_token
+    message_id = str(message.get("id") or "").strip()
+    if not token or not message_id:
+        return message, conv_ref, conv_ref.key(), pref_key
+    try:
+        thread = create_thread_from_message(
+            token, channel_id, message_id, _auto_thread_name(content)
+        )
+    except Exception as exc:
+        log.warning("discord auto-thread create failed in channel %s: %s", channel_id, exc)
+        return message, conv_ref, conv_ref.key(), pref_key
+    thread_id = str((thread or {}).get("id") or "").strip()
+    if not thread_id:
+        return message, conv_ref, conv_ref.key(), pref_key
+    cache_thread_channel(thread)
+    threaded = dict(message)
+    threaded["channel_id"] = thread_id
+    threaded["channel_type"] = int(thread.get("type") or 11)
+    threaded["parent_id"] = str(thread.get("parent_id") or channel_id)
+    try:
+        new_ref = conversation_from_message(threaded, config)
+    except Exception:
+        new_ref = ConversationRef(
+            "discord",
+            str(message.get("guild_id") or ""),
+            str(threaded.get("parent_id") or channel_id),
+            thread_id,
+        )
+    new_conversation = new_ref.key()
+    return threaded, new_ref, new_conversation, _pref_key(channel_id, new_conversation)
+
+
 def _mentions_bot(content: str, bot_user_id: int) -> bool:
     if not bot_user_id:
         return False
@@ -1323,6 +1408,14 @@ def dispatch_message(
             _record_ambient_message(message, actor, conversation, pref_key)
             return
         preview = content or "(attachment)"
+        message, conv_ref, conversation, pref_key = _maybe_auto_thread_message(
+            message,
+            config=config,
+            content=content,
+            conv_ref=conv_ref,
+            pref_key=pref_key,
+            channel_id=channel_id,
+        )
         work_message = dict(message)
         work_message["content"] = content
 
@@ -1339,6 +1432,14 @@ def dispatch_message(
         )
         return
     preview = content or "(attachment)"
+    message, conv_ref, conversation, pref_key = _maybe_auto_thread_message(
+        message,
+        config=config,
+        content=content,
+        conv_ref=conv_ref,
+        pref_key=pref_key,
+        channel_id=channel_id,
+    )
     work_message = dict(message)
     work_message["content"] = content
 

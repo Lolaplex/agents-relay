@@ -141,6 +141,7 @@ class RelayConfig:
     discord_require_mention: bool = False
     discord_approver: str = ""
     discord_ambient: bool = False
+    discord_auto_thread: bool = False
     vapid_subject: str = ""
     no_auth: bool = False
 
@@ -197,6 +198,7 @@ class RelayConfig:
             discord_require_mention=_flag(os.environ.get("DISCORD_REQUIRE_MENTION", "")),
             discord_approver=_clean(os.environ.get("DISCORD_APPROVER", "")),
             discord_ambient=_flag(os.environ.get("DISCORD_AMBIENT", "")),
+            discord_auto_thread=_flag(os.environ.get("DISCORD_AUTO_THREAD", "")),
             vapid_subject=_clean(os.environ.get("RELAY_VAPID_SUBJECT", "")) or "mailto:notifications@klanker.local",
             no_auth=_flag(os.environ.get("RELAY_NO_AUTH", "")),
         )

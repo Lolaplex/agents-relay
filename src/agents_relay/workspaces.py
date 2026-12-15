@@ -28,6 +28,8 @@ WS_PERSONA_FIELDS = frozenset(
         "accepts_messages",
         "allow_peers",
         "memory",
+        "model",
+        "provider",
     }
 )
 # Portable projection metadata outside the harness write schema. API
@@ -1208,6 +1210,100 @@ def _synced_row(ws: Workspace, sid: str, meta: dict, persona: str) -> dict:
     return row
 
 
+def session_meta_path(ws: Workspace) -> Path:
+    return Path(ws.relay_state) / "session_meta.json"
+
+
+def _read_session_meta(ws: Workspace) -> dict:
+    return _read_json_object(session_meta_path(ws))
+
+
+def normalize_origin_channel(value: str, conversation: str = "") -> str:
+    """Stable origin pill channel for unified session history."""
+    raw = str(value or "").strip().lower()
+    if not raw and conversation:
+        raw = str(conversation).split(":", 1)[0].strip().lower()
+    aliases = {
+        "http": "web",
+        "api": "web",
+        "browser": "web",
+        "tg": "telegram",
+        "dc": "discord",
+    }
+    raw = aliases.get(raw, raw)
+    if raw in {"web", "telegram", "discord", "acp", "cron", "cli"}:
+        return raw
+    return raw[:40]
+
+
+def _apply_session_overlay(ws: Workspace, row: dict, overlay: dict | None = None) -> dict:
+    sid = str((row or {}).get("id") or "")
+    if not sid:
+        return row
+    all_meta = _read_session_meta(ws) if overlay is None else overlay
+    meta = all_meta.get(sid)
+    if isinstance(meta, dict):
+        for key in ("title", "origin_channel"):
+            if str(meta.get(key) or "").strip():
+                row[key] = str(meta.get(key) or "").strip()
+    if not str(row.get("origin_channel") or "").strip():
+        origin = normalize_origin_channel(
+            str(row.get("channel") or ""), str(row.get("conversation") or ""))
+        if origin:
+            row["origin_channel"] = origin
+    return row
+
+
+def set_session_title(ws: Workspace, session_id: str, title: str) -> bool:
+    """Set a portable display title for one session.
+
+    The title is kept in the relay overlay for immediate local reads and,
+    when agents-store is available, projected as ``session:title`` so ws-share
+    peers render the same label.
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    clean = " ".join(str(title or "").split())[:160]
+    path = session_meta_path(ws)
+    data = _read_session_meta(ws)
+    row = data.get(sid) if isinstance(data.get(sid), dict) else {}
+    if clean:
+        row["title"] = clean
+    else:
+        row.pop("title", None)
+    if row:
+        data[sid] = row
+    else:
+        data.pop(sid, None)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_json_object(path, data)
+    try:
+        from .storeproj import _connect, _fresh_ord, _next_seq, _node
+
+        conn = _connect(ws)
+        if conn is not None:
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO attr"
+                    " (name, value_type, cardinality, doc)"
+                    " VALUES ('session:title', 'text', 'one', 'session display title')")
+                from agents_store.ingest import ingest
+
+                node = _node()
+                origin = f"relay@{node}:{sid}:title"
+                ingest(
+                    conn, origin, _next_seq(conn, origin), _fresh_ord(conn, node),
+                    [(f"session:{sid}", "session:title", clean, bool(clean))],
+                )
+            finally:
+                conn.close()
+    except Exception:
+        pass
+    invalidate_workspace_read_cache()
+    return True
+
+
 def list_sessions(ws: Workspace, persona: str = "", user: str = "",
                   include_empty: bool = False,
                   empty_grace_sec: int = 900) -> list[dict]:
@@ -1354,7 +1450,8 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
         if persona and row["persona"] != persona:
             continue
         extras.append(row)
-    out = rows + extras
+    overlay = _read_session_meta(ws)
+    out = [_apply_session_overlay(ws, dict(row), overlay) for row in rows + extras]
     out.sort(
         key=lambda r: str(r.get("last_active") or r.get("created_at") or ""),
         reverse=True)
@@ -1382,7 +1479,7 @@ def get_session(ws: Workspace, persona: str, session_id: str) -> dict | None:
         row = _synced_row(ws, session_id, meta, persona)
         if persona and row["persona"] != persona:
             return None
-        return row
+        return _apply_session_overlay(ws, row)
     out = rec.to_dict()
     local_preview = _trace_message_preview(ws, session_id)
     if local_preview:
@@ -1408,7 +1505,7 @@ def get_session(ws: Workspace, persona: str, session_id: str) -> dict | None:
         if meta.get("last_active") and str(meta["last_active"]) > str(
                 out.get("last_active") or ""):
             out["last_active"] = meta["last_active"]
-    return out
+    return _apply_session_overlay(ws, out)
 
 
 def delete_session(ws: Workspace, persona: str, session_id: str) -> bool:

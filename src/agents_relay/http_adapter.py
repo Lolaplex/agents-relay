@@ -445,21 +445,58 @@ def _env_model_pick(config: RelayConfig) -> dict[str, Any]:
     return {"provider": provider, "model": model, "options": {}, "scope": "env"}
 
 
+def _persona_model_pick(ws: Any, persona: str) -> dict[str, Any]:
+    """Manifest-level model pick for one persona, when configured."""
+    if ws is None or not str(persona or "").strip():
+        return {"provider": "", "model": "", "options": {}, "scope": ""}
+    try:
+        from .workspaces import get_persona
+
+        row = get_persona(ws, str(persona).strip()) or {}
+    except Exception:  # noqa: BLE001 - unknown/corrupt persona simply has no pick
+        row = {}
+    provider = str(row.get("provider") or "").strip()
+    if not provider:
+        return {"provider": "", "model": "", "options": {}, "scope": ""}
+    return {
+        "provider": provider,
+        "model": str(row.get("model") or "").strip(),
+        "options": {},
+        "scope": "persona",
+    }
+
+
 def _resolved_model_pick(
     config: RelayConfig,
     ws: Any,
     session: str,
     user: str,
+    persona: str = "",
 ) -> dict[str, Any]:
     """Resolve /v1/model in the wire contract order.
 
-    session+user → legacy session → user recency → workspace → relay env.
+    session+user/legacy session → persona → user recency → workspace → env.
+    This is the unified contract order session > persona > workspace > default,
+    with legacy user recency preserved as a user-plane fallback.
     """
     from .providers_api import session_pick, user_pick
 
     pick = session_pick(session, user) if session else user_pick(user)
+    user_fallback: dict[str, Any] = {}
     if pick.get("provider"):
-        return dict(pick)
+        # Exact session rows outrank everything. Cross-session user recency is
+        # deliberately below persona: the documented unified precedence is
+        # session > persona > workspace > default.
+        if str(pick.get("scope") or "") in {"session", "session_user"}:
+            return dict(pick)
+        if not session and not persona:
+            return dict(pick)
+        user_fallback = dict(pick)
+    persona_pick = _persona_model_pick(ws, persona)
+    if persona_pick.get("provider"):
+        return persona_pick
+    if user_fallback.get("provider"):
+        return user_fallback
     if ws is not None:
         try:
             from runner.model import selected
@@ -1869,6 +1906,10 @@ class TurnHandler(BaseHTTPRequestHandler):
         ws_ref, ok = self._notification_query_scope(query_params, workspace_route)
         if not ok:
             return
+        raw_scope = str(query_params.get("scope") or "").strip().lower()
+        if raw_scope not in {"", "all", "user", "workspace"}:
+            self.send_error(400, "scope must be user, workspace, or all")
+            return
         try:
             limit = int(str(query_params.get("limit") or "50"))
         except ValueError:
@@ -1883,6 +1924,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             notif_type=str(query_params.get("type") or "").strip(),
             include_dismissed=str(query_params.get("include_dismissed") or "").strip().lower() in ("1", "true", "yes"),
             limit=limit,
+            scope="" if raw_scope == "all" else raw_scope,
         )
         self._write_json({"ok": True, **out}, 200)
 
@@ -1900,6 +1942,14 @@ class TurnHandler(BaseHTTPRequestHandler):
             return
         if not _ws_allowed(self._auth_ctx(), ws_ref):
             self.send_error(403, "workspace not in allowlist")
+            return
+        raw_scope = str(body.get("scope") or "").strip().lower()
+        if raw_scope not in {"", "user", "workspace"}:
+            self.send_error(400, "scope must be user or workspace")
+            return
+        effective_scope = raw_scope or ("workspace" if ws_ref else "user")
+        if effective_scope == "user" and self._auth_ctx().get("role") == "ws_member":
+            self.send_error(403, "user-plane notifications are denied to workspace guests")
             return
         title = str(body.get("title") or "").strip()
         if not title:
@@ -1922,6 +1972,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             source=str(body.get("source") or "http"),
             ref_id=str(body.get("ref_id") or body.get("ref") or ""),
             dedupe_key=str(body.get("dedupe_key") or ""),
+            scope=raw_scope,
             target=str(body.get("target") or ""),
             deliver_spec=str(body.get("deliver_spec") or body.get("deliver") or body.get("deliver_to") or ""),
             skip_channels=skip_channels,
@@ -1937,7 +1988,17 @@ class TurnHandler(BaseHTTPRequestHandler):
             self.send_error(404, "unknown notification")
             return None
         rec_ws = str(rec.get("workspace") or "")
-        if workspace_route and rec_ws != workspace_route:
+        rec_scope = str(rec.get("scope") or "").strip().lower()
+        if workspace_route:
+            if rec_scope == "user":
+                if not _ws_allowed(self._auth_ctx(), workspace_route):
+                    self.send_error(403, "workspace not in allowlist")
+                    return None
+            elif rec_ws != workspace_route:
+                self.send_error(404, "unknown notification")
+                return None
+        if (self._auth_ctx().get("role") == "ws_member"
+                and rec_scope == "user"):
             self.send_error(404, "unknown notification")
             return None
         if not _ws_allowed(self._auth_ctx(), rec_ws):
@@ -3412,17 +3473,46 @@ class TurnHandler(BaseHTTPRequestHandler):
             )
 
             session = str(body.get("session") or query_params.get("session") or "").strip()
+            persona = str(body.get("persona") or query_params.get("persona") or "").strip()
+            requested_scope = str(body.get("scope") or query_params.get("scope") or "").strip().lower()
+            if requested_scope and requested_scope not in {"session", "persona", "workspace", "user"}:
+                self.send_error(400, "scope must be session, persona, workspace, or user")
+                return
+            if requested_scope == "session" and not session:
+                self.send_error(400, "scope=session requires session")
+                return
+            if requested_scope == "persona" and not persona:
+                self.send_error(400, "scope=persona requires persona")
+                return
+            scope = requested_scope or ("session" if session else "persona" if persona else "workspace")
             try:
                 user = resolve_pick_user(str(body.get("user") or query_params.get("user") or ""))
                 if body.get("clear"):
-                    if session:
-                        # Clear only this user's session override; user recency
-                        # and the ws pick remain fallbacks.
-                        clear_session_pick(session, user)
+                    if scope == "session":
+                        # Clear only the session override; user recency and
+                        # lower-precedence picks remain fallbacks. Explicit
+                        # userless scope=session targets the legacy exact row,
+                        # not the host owner's user-plane partition.
+                        clear_user = user if str(body.get("user") or query_params.get("user") or "").strip() else ""
+                        clear_session_pick(session, clear_user)
+                    elif scope == "persona":
+                        if ws is None:
+                            self.send_error(400, "scope=persona requires workspace")
+                            return
+                        from .workspaces import create_persona, get_persona
+
+                        if get_persona(ws, persona) is None:
+                            self.send_error(404, "unknown persona")
+                            return
+                        create_persona(ws, persona, {"provider": "", "model": ""})
+                    elif scope == "user":
+                        clear_user_pick(user)
+                    elif requested_scope == "workspace":
+                        clear(workspace=ws)
                     else:
-                        # A bare clear is the historical workspace clear. It
-                        # must clear this user's recency row too, otherwise the
-                        # user ledger would immediately outrank the cleared ws.
+                        # A bare legacy clear is the historical workspace clear.
+                        # It must clear this user's recency row too, otherwise
+                        # the user ledger would immediately outrank the cleared ws.
                         clear(workspace=ws)
                         clear_user_pick(user)
                 else:
@@ -3441,14 +3531,32 @@ class TurnHandler(BaseHTTPRequestHandler):
                     # publish one person's execution pick into shared workspace
                     # config; its exact/recency rows are the durable state.
                     user_supplied = bool(str(body.get("user") or query_params.get("user") or "").strip())
-                    if user_supplied:
+                    if user_supplied or requested_scope in {"session", "persona", "user"}:
                         from runner.providers import find_provider
 
                         if find_provider(provider) is None:
                             raise ModelError(f"no provider named '{provider}'", code=2)
-                    else:
+                    elif not requested_scope:
                         use(provider, model, workspace=ws)
-                    if session:
+                    if requested_scope:
+                        if scope == "session":
+                            write_user = user if user_supplied else ""
+                            set_session_pick(session, provider, model, user=write_user, **pick_kwargs)
+                        elif scope == "persona":
+                            if ws is None:
+                                self.send_error(400, "scope=persona requires workspace")
+                                return
+                            from .workspaces import create_persona, get_persona
+
+                            if get_persona(ws, persona) is None:
+                                self.send_error(404, "unknown persona")
+                                return
+                            create_persona(ws, persona, {"provider": provider, "model": model})
+                        elif scope == "user":
+                            set_user_pick(user, provider, model, **pick_kwargs)
+                        elif scope == "workspace":
+                            use(provider, model, workspace=ws)
+                    elif session:
                         set_session_pick(session, provider, model, user=user, **pick_kwargs)
                     else:
                         set_user_pick(user, provider, model, **pick_kwargs)
@@ -3462,7 +3570,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(500, f"model switch failed: {exc}")
                 return
             try:
-                out = _resolved_model_pick(self._cfg(), ws, session, user)
+                out = _resolved_model_pick(self._cfg(), ws, session, user, persona=persona)
             except Exception as exc:
                 self.send_error(500, f"model switch failed: {exc}")
                 return
@@ -5121,7 +5229,8 @@ class TurnHandler(BaseHTTPRequestHandler):
             hb = float(getattr(self.server, "events_heartbeat_sec", 25.0))
             handle_events_sse(
                 self, workspace=ws_filter, heartbeat_sec=hb,
-                tag=str(self._auth_ctx().get("device_id") or ""))
+                tag=str(self._auth_ctx().get("device_id") or ""),
+                exclude_user_notifications=self._auth_ctx().get("role") == "ws_member")
             return
         # GET /v1/workspaces/archived — operator-only archive listing.
         if path == "/v1/workspaces/archived":
@@ -5442,6 +5551,17 @@ class TurnHandler(BaseHTTPRequestHandler):
                 ws_ref = str(query_params.get("workspace") or "").strip()
                 ws = resolve_workspace_id(ws_ref) if ws_ref else None
                 session = str(query_params.get("session") or "").strip()
+                persona = str(query_params.get("persona") or "").strip()
+                scope = str(query_params.get("scope") or "").strip().lower()
+                if scope and scope not in {"session", "persona", "workspace", "user"}:
+                    self.send_error(400, "scope must be session, persona, workspace, or user")
+                    return
+                if scope == "session" and not session:
+                    self.send_error(400, "scope=session requires session")
+                    return
+                if scope == "persona" and not persona:
+                    self.send_error(400, "scope=persona requires persona")
+                    return
                 from .providers_api import ProviderError, provider_rows, resolve_pick_user
 
                 try:
@@ -5449,7 +5569,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                 except ProviderError as exc:
                     self.send_error(exc.status, exc.message)
                     return
-                pick = _resolved_model_pick(self._cfg(), ws, session, user)
+                pick = _resolved_model_pick(self._cfg(), ws, session, user, persona=persona)
                 rows = provider_rows(
                     self._cfg(),
                     refresh=str(query_params.get("refresh") or "") == "1")
@@ -6290,6 +6410,12 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             self._handle_notification_prefs_put()
             return
+        if path == "/v1/model":
+            # PUT is the idempotent spelling of the same model-pick write
+            # contract as POST; keep one implementation so validation and
+            # precedence can never diverge.
+            self.do_POST()
+            return
         self.send_error(501, "Unsupported method ('PUT')")
 
     def do_DELETE(self) -> None:
@@ -6303,6 +6429,34 @@ class TurnHandler(BaseHTTPRequestHandler):
         if self._gate_ws_member("DELETE", path, query_params):
             return
         parts = path.split("/")
+        if path == "/v1/favorites":
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            if _device_admin_denied(self._auth_ctx()):
+                self.send_error(403, "favorites are operator-only")
+                return
+            body: dict = {}
+            raw_len = (self.headers.get("Content-Length") or "0").strip()
+            if raw_len and raw_len != "0":
+                parsed = self._read_json()
+                if parsed is None:
+                    return
+                body = parsed
+            provider = str(body.get("provider") or query_params.get("provider") or "").strip()
+            model = str(body.get("model") or query_params.get("model") or "").strip()
+            if not provider:
+                self.send_error(400, "provider is required")
+                return
+            from .providers_api import ProviderError, star_favorite
+
+            try:
+                rows = star_favorite(provider, model, False)
+            except ProviderError as exc:
+                self.send_error(exc.status, exc.message)
+                return
+            self._write_json({"ok": True, "favorites": rows}, 200)
+            return
         if path == "/v1/push/subscribe":
             if not _check_secret(self, self.relay_secret, query_params):
                 self.send_error(401, "unauthorized")

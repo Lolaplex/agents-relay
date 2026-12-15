@@ -384,6 +384,7 @@ def _notify_payload(args: argparse.Namespace) -> dict[str, str]:
         "source": str(args.source or "cli"),
         "ref_id": str(args.ref_id or ""),
         "dedupe_key": str(args.dedupe_key or ""),
+        "scope": str(getattr(args, "scope", "") or ""),
         "target": str(args.target or ""),
     }
 
@@ -475,7 +476,7 @@ def _help_json() -> dict:
             },
             "notify": {
                 "description": "Emit one canonical notification through the live relay when reachable, with offline local fallback",
-                "flags": ["--title", "--body", "--type", "--severity", "--workspace", "--persona", "--session", "--url", "--source", "--ref-id", "--dedupe-key", "--target", "--local-only", "--json"],
+                "flags": ["--title", "--body", "--type", "--severity", "--workspace", "--persona", "--session", "--scope", "--url", "--source", "--ref-id", "--dedupe-key", "--target", "--local-only", "--json"],
                 "side_effects": "mutating",
             },
             "send": {
@@ -539,6 +540,7 @@ def build_parser() -> argparse.ArgumentParser:
     notify_p.add_argument("--workspace", default="")
     notify_p.add_argument("--persona", default="")
     notify_p.add_argument("--session", default="")
+    notify_p.add_argument("--scope", choices=("user", "workspace"), default="")
     notify_p.add_argument("--url", default="")
     notify_p.add_argument("--source", default="cli")
     notify_p.add_argument("--ref-id", dest="ref_id", default="")

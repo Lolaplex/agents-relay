@@ -111,6 +111,16 @@ def _severity(value: Any, notif_type: str) -> str:
     return "urgent" if notif_type in ("approval", "failure") else "normal"
 
 
+NOTIFICATION_SCOPES = {"user", "workspace"}
+
+
+def _scope(value: Any, workspace: Any = "") -> str:
+    text = str(value or "").strip().lower()
+    if text in NOTIFICATION_SCOPES:
+        return text
+    return "workspace" if str(workspace or "").strip() else "user"
+
+
 def _host_id() -> str:
     try:
         return str(Host.from_env().host_id() or "").strip()
@@ -445,7 +455,11 @@ def _save_rows_unlocked(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _copy(row: dict[str, Any] | None) -> dict[str, Any] | None:
-    return copy.deepcopy(row) if isinstance(row, dict) else None
+    if not isinstance(row, dict):
+        return None
+    out = copy.deepcopy(row)
+    out["scope"] = _scope(out.get("scope"), out.get("workspace"))
+    return out
 
 
 def _find_row(rows: list[dict[str, Any]], notif_id: str) -> int:
@@ -462,8 +476,9 @@ def _event_payload(row: dict[str, Any]) -> dict[str, Any]:
         "severity": row.get("severity"),
         "title": row.get("title"),
         "workspace": row.get("workspace"),
+        "scope": _scope(row.get("scope"), row.get("workspace")),
         "ref_id": row.get("ref_id"),
-        "notification": copy.deepcopy(row),
+        "notification": _copy(row),
     }
 
 
@@ -480,7 +495,7 @@ def _call_change_hook(row: dict[str, Any]) -> None:
     if on_notification_change_fn is None:
         return
     try:
-        on_notification_change_fn(copy.deepcopy(row))
+        on_notification_change_fn(_copy(row))
     except Exception as exc:  # noqa: BLE001 - projection never blocks emit
         log.warning("notification change hook failed: %s", exc)
 
@@ -892,6 +907,29 @@ def _deliver_web_push(row: dict[str, Any], cfg: RelayConfig, prefs: dict[str, An
     return result
 
 
+def deliver_web_push_for_notification(
+    record: dict[str, Any],
+    config: RelayConfig | None = None,
+) -> dict[str, Any]:
+    """Deliver one already-stored notification over Web Push.
+
+    Replication/user-plane consumers use this after inserting an unread peer
+    record. The helper reuses the normal prefs, quiet-hours and ledger dedupe
+    guards instead of opening a second push path.
+    """
+    if not isinstance(record, dict):
+        raise ValueError("notification record must be an object")
+    row = copy.deepcopy(record)
+    row["scope"] = _scope(row.get("scope"), row.get("workspace"))
+    if row.get("read") or row.get("dismissed") or row.get("resolved_at"):
+        return {"status": "inactive", "target": f"ws:{row.get('workspace') or '*'}", "ts": time.time()}
+    cfg = config or RelayConfig.from_env()
+    prefs = get_prefs(cfg)
+    result = _deliver_web_push(row, cfg, prefs, quiet=_quiet_suppressed(row, prefs))
+    _record_delivery(str(row.get("id") or ""), "web_push", result)
+    return result
+
+
 def _canonical_or_legacy_target(spec: str, platform: str, cfg: RelayConfig) -> str:
     del cfg
     text = str(spec or "").strip()
@@ -1097,6 +1135,7 @@ def _base_record(
     source: str,
     ref_id: str,
     dedupe_key: str,
+    scope: Any = "",
     ts: float | None = None,
 ) -> dict[str, Any]:
     now = time.time() if ts is None else float(ts)
@@ -1111,6 +1150,7 @@ def _base_record(
         "body": _bounded_text(body, 4000),
         "url": _clean_url(url),
         "workspace": str(workspace or "").strip(),
+        "scope": _scope(scope, workspace),
         "persona": str(persona or "").strip(),
         "session": str(session or "").strip(),
         "source": str(source or "").strip()[:200],
@@ -1130,7 +1170,7 @@ def _update_content(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[
     updated = copy.deepcopy(existing)
     for key in (
         "type", "severity", "title", "body", "url", "workspace", "persona",
-        "session", "source", "ref_id", "dedupe_key", "origin_host",
+        "session", "source", "ref_id", "dedupe_key", "origin_host", "scope",
     ):
         if key in incoming:
             updated[key] = incoming[key]
@@ -1151,6 +1191,7 @@ def emit_notification(
     source: str = "",
     ref_id: str = "",
     dedupe_key: str = "",
+    scope: str = "",
     target: str = "",
     deliver_spec: str = "",
     skip_channels: set[str] | tuple[str, ...] = (),
@@ -1170,6 +1211,7 @@ def emit_notification(
         source=source,
         ref_id=ref_id,
         dedupe_key=dedupe_key,
+        scope=scope,
     )
     created = False
     with _LOCK:
@@ -1251,6 +1293,7 @@ def _normalize_sync_record(record: dict[str, Any]) -> dict[str, Any]:
         source=record.get("source"),
         ref_id=record.get("ref_id"),
         dedupe_key=record.get("dedupe_key"),
+        scope=record.get("scope"),
         ts=ts,
     )
     ident = str(record.get("id") or "").strip()
@@ -1346,17 +1389,33 @@ def list_notifications(
     notif_type: str = "",
     include_dismissed: bool = False,
     limit: int = 50,
+    scope: str = "",
 ) -> dict[str, Any]:
     del config
     with _LOCK:
         rows = _sort_rows(_load_rows_unlocked())
 
+    raw_scope = str(scope or "").strip().lower()
+    scope_filter = raw_scope if raw_scope in NOTIFICATION_SCOPES else ""
+
     def in_scope(row: dict[str, Any]) -> bool:
         ws = str(row.get("workspace") or "")
-        if workspace is not None and ws != workspace:
+        row_scope = _scope(row.get("scope"), ws)
+        if scope_filter and row_scope != scope_filter:
             return False
-        if allowed_workspaces is not None and ws not in allowed_workspaces:
+        if workspace is not None and not scope_filter:
+            # A workspace inbox is the unified user plane plus that workspace's
+            # shared plane. User-plane rows keep their owning user context even
+            # when they carry a workspace reference.
+            if row_scope != "user" and ws != workspace:
+                return False
+        elif workspace is not None and scope_filter == "workspace" and ws != workspace:
             return False
+        if allowed_workspaces is not None:
+            if row_scope == "user":
+                return False
+            if ws not in allowed_workspaces:
+                return False
         if not include_dismissed and row.get("dismissed"):
             return False
         return True
@@ -1452,10 +1511,14 @@ def mark_all_read(
         dirty = False
         for row in rows:
             ws = str(row.get("workspace") or "")
-            if workspace is not None and ws != workspace:
+            row_scope = _scope(row.get("scope"), ws)
+            if workspace is not None and row_scope != "user" and ws != workspace:
                 continue
-            if allowed_workspaces is not None and ws not in allowed_workspaces:
-                continue
+            if allowed_workspaces is not None:
+                if row_scope == "user":
+                    continue
+                if ws not in allowed_workspaces:
+                    continue
             if row.get("read"):
                 continue
             row["read"] = True
