@@ -79,6 +79,8 @@ def _new_run_entry() -> dict[str, Any]:
         "events": [],
         "steer_queue": [],
         "done": False,
+        "started_at": time.time(),
+        "finished_at": None,
     }
 
 
@@ -1100,6 +1102,7 @@ def _drive_run(run: str, entry: dict[str, Any], params: Any, config: Any) -> Non
         with entry["cond"]:
             entry["done"] = True
             entry["done_at"] = time.monotonic()
+            entry["finished_at"] = time.time()
             entry["cond"].notify_all()
         steer_raw = str(entry.get("steer_path") or "")
         if steer_raw:
@@ -1132,7 +1135,7 @@ def _start_run_driver(run: str, entry: dict[str, Any], params: Any, config: Any)
 
 # A finished run stays attachable this long so a client that lost its
 # stream right before the end can still fetch the tail + trailer.
-_DONE_GRACE_SEC = 120.0
+_DONE_GRACE_SEC = 600.0
 
 
 def _schedule_reap(run: str, entry: dict[str, Any]) -> None:
@@ -1206,6 +1209,37 @@ def handle_chat_stop(handler: BaseHTTPRequestHandler, body: dict) -> None:
         if item not in stopped:
             stopped.append(item)
     handler._write_json({"ok": True, "stopped": stopped}, 200)  # type: ignore[attr-defined]
+
+
+def active_run_info(workspace: str, session: str) -> dict[str, Any] | None:
+    """Live or grace-window run matching one (workspace, session)."""
+    ws_ref = str(workspace or "").strip()
+    sid = str(session or "").strip()
+    if not sid:
+        return None
+    with _ACTIVE_LOCK:
+        matches = [
+            (rid, entry)
+            for rid, entry in _ACTIVE.items()
+            if str((entry.get("meta") or {}).get("session") or "") == sid
+            and (not ws_ref or str((entry.get("meta") or {}).get("workspace") or "") == ws_ref)
+        ]
+    if not matches:
+        return None
+    rid, entry = max(matches, key=lambda row: float(row[1].get("started_at") or 0.0))
+    meta = entry.get("meta") or {}
+    done = bool(entry.get("done"))
+    return {
+        "active": not done,
+        "run_id": rid,
+        "session": str(meta.get("session") or sid),
+        "workspace": str(meta.get("workspace") or ws_ref),
+        "persona": str(meta.get("persona") or ""),
+        "done": done,
+        "started_at": entry.get("started_at"),
+        "finished_at": entry.get("finished_at"),
+        "event_count": len(entry.get("events") or []),
+    }
 
 
 def active_runs() -> list[str]:

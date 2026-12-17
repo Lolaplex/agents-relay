@@ -44,10 +44,39 @@ def _multipart(fields: dict[str, str], file_field: str, file_path: Path) -> tupl
     return b"".join(parts), boundary
 
 
-def transcribe_audio(path: Path, api_key: str, *, model: str = STT_MODEL) -> str:
-    """Groq Whisper transcription. Empty string on failure."""
-    if not api_key or not path.is_file():
-        return ""
+def _upstream_error_detail(exc: Exception) -> str:
+    """Concise upstream error body without credentials or request noise."""
+    import urllib.error
+
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")[:1000]
+        except Exception:
+            raw = ""
+        detail = raw.strip()
+        try:
+            data = json.loads(raw) if raw else {}
+            err = data.get("error") if isinstance(data, dict) else None
+            if isinstance(err, dict):
+                detail = str(err.get("message") or err.get("code") or detail)
+            elif isinstance(err, str):
+                detail = err
+        except (ValueError, TypeError):
+            pass
+        return f"Groq HTTP {exc.code}: {detail or exc.reason}"
+    return " ".join(str(exc).split()) or exc.__class__.__name__
+
+
+def transcribe_audio_result(path: Path, api_key: str, *, model: str = STT_MODEL) -> dict:
+    """Groq Whisper transcription with structured failure detail."""
+    if not api_key:
+        return {
+            "ok": False,
+            "error": "stt_not_configured",
+            "detail": "GROQ_API_KEY not configured on host",
+        }
+    if not path.is_file():
+        return {"ok": False, "error": "audio_missing", "detail": "audio file is missing"}
     body, boundary = _multipart({"model": model, "response_format": "json"}, "file", path)
     req = urllib.request.Request(
         f"{GROQ_BASE}/audio/transcriptions",
@@ -61,10 +90,30 @@ def transcribe_audio(path: Path, api_key: str, *, model: str = STT_MODEL) -> str
     try:
         with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        log.warning("groq transcription failed for %s", path.name)
-        return ""
-    return str(data.get("text") or "").strip()
+    except Exception as exc:
+        detail = _upstream_error_detail(exc)
+        log.warning("groq transcription failed for %s: %s", path.name, detail)
+        return {"ok": False, "error": "stt_upstream_error", "detail": detail}
+    text = str(data.get("text") or "").strip()
+    if not text:
+        return {"ok": False, "error": "stt_empty_result", "detail": "Groq returned no transcript text"}
+    return {"ok": True, "text": text, "provider": "groq", "model": model}
+
+
+def transcribe_audio(path: Path, api_key: str, *, model: str = STT_MODEL) -> str:
+    """Groq Whisper transcription. Empty string on failure."""
+    return str(transcribe_audio_result(path, api_key, model=model).get("text") or "")
+
+
+def stt_status(api_key: str) -> dict:
+    """Honest STT capability state for the transcription backend in use."""
+    if (api_key or "").strip():
+        return {"stt_configured": True, "stt_provider": "groq", "stt_reason": None}
+    return {
+        "stt_configured": False,
+        "stt_provider": None,
+        "stt_reason": "GROQ_API_KEY not configured on host",
+    }
 
 
 def synthesize_speech(

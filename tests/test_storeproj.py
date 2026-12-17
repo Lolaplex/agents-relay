@@ -31,6 +31,8 @@ ATTRS = {
     "session:branch": ("text", "one"),
     "session:repo": ("text", "one"),
     "session:wip_unpushed": ("bool", "one"),
+    "session:channel": ("text", "one"),
+    "session:origin_channel": ("text", "one"),
     "session:title": ("text", "one"),
     "session:last_active": ("instant", "one"),
     "frame:session": ("text", "one"),
@@ -806,3 +808,46 @@ def test_fresh_ord_ignores_malformed_high_sorting_rows(tmp_path):
         assert int(ord_key2.split(".", 1)[0]) < 9999999999999
     finally:
         conn.close()
+
+
+def test_delegate_variants_hidden_from_default_session_list(ws):
+    sdir = ws.personas / "default" / "sessions"
+    sdir.mkdir(parents=True, exist_ok=True)
+    rows = {
+        "ses_visible": {"channel": "web"},
+        "ses_delegate_channel": {"channel": "delegate"},
+        "ses_delegate_origin": {"channel": "web", "origin_channel": "delegate"},
+        "ses_dlg_prefix": {"channel": "web"},
+    }
+    for sid, extra in rows.items():
+        row = {"id": sid, "user": "u_x", "start_date": "2026-11-19",
+               "last_active": "2026-11-19T09:00:00Z", **extra}
+        (sdir / f"{sid}.json").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    ids = {r["id"] for r in list_sessions(ws, persona="default", include_empty=True)}
+    assert "ses_visible" in ids
+    assert "ses_delegate_channel" not in ids
+    assert "ses_delegate_origin" not in ids
+    assert "ses_dlg_prefix" not in ids
+    internal = {r["id"] for r in list_sessions(
+        ws, persona="default", include_empty=True, include_internal=True)}
+    assert set(rows) <= internal
+
+
+def test_synced_delegate_channel_and_origin_hidden_from_extras(ws, store_db):
+    def project_delegate(sid, attr, seq):
+        _msg(store_db, sid, "2026-11-20T09:00:00Z", "user", "worker turn", seq=seq)
+        ingest(store_db, "proj@hostA:sess", seq + 100, _hlc("2026-11-20T09:00:01Z"), [
+            (f"session:{sid}", f"session:{attr}", "delegate", True),
+        ])
+
+    project_delegate("ses_sync_delegate_channel", "channel", 1)
+    project_delegate("ses_sync_delegate_origin", "origin_channel", 2)
+    _msg(store_db, "ses_sync_visible", "2026-11-20T09:00:00Z", "user", "visible", seq=3)
+    ids = {r["id"] for r in list_sessions(ws, persona="default", include_empty=True)}
+    assert "ses_sync_visible" in ids
+    assert "ses_sync_delegate_channel" not in ids
+    assert "ses_sync_delegate_origin" not in ids
+    internal = {r["id"] for r in list_sessions(
+        ws, persona="default", include_empty=True, include_internal=True)}
+    assert "ses_sync_delegate_channel" in internal
+    assert "ses_sync_delegate_origin" in internal

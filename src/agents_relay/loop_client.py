@@ -13,6 +13,7 @@ from .turn import (
     TurnParams,
     _approval_binding_kwargs,
     _container_rewrite,
+    _emit_turn_session_changed,
     build_loop_argv,
     prepare_loop,
     turn_approval_env,
@@ -155,6 +156,7 @@ def run_loop_turn(
 
         def _finish(result: LoopTurnResult) -> LoopTurnResult:
             result.reply = apply_notes(result.reply, notes)
+            _emit_turn_session_changed(params, result.session)
             return result
 
         def _run_blocking() -> LoopTurnResult:

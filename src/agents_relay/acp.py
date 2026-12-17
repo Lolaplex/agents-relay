@@ -1144,6 +1144,158 @@ def ensure_acp_manifest() -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def _acp_workspace_obj(workspace: str = ""):
+    """Workspace binding for trace/identity writes; env is the normal lane."""
+    try:
+        from agents_workspace import Host, Workspace
+    except ImportError:
+        return None
+    try:
+        if workspace.strip():
+            return Host.from_env().workspace(workspace.strip())
+        return Workspace.from_env()
+    except Exception:
+        return None
+
+
+def _acp_trace_store(workspace: str = ""):
+    """TraceStore rooted at the active workspace, never at the process cwd."""
+    try:
+        from agents_traces.store import TraceStore
+    except ImportError:
+        sys.stderr.write("ACP trace warning: agents-traces unavailable; chat persistence disabled\n")
+        return None
+    raw = os.environ.get("AGENTS_TRACES_DIR", "").strip()
+    try:
+        if raw:
+            return TraceStore(raw)
+        ws = _acp_workspace_obj(workspace)
+        if ws is not None:
+            return TraceStore(ws.traces)
+        return TraceStore()
+    except Exception as exc:  # noqa: BLE001 - trace failure must be loud, never silent
+        detail = " ".join(str(exc).split()) or exc.__class__.__name__
+        sys.stderr.write(f"ACP trace warning: trace store unavailable: {detail}\n")
+        return None
+
+
+def _resolve_acp_identity(
+    *,
+    session: str,
+    channel: str,
+    user: str,
+    user_id: str,
+    persona: str,
+    workdir: str,
+    workspace: str,
+    new_session: bool,
+) -> tuple[str, str, str, str, str]:
+    """Resolve/mint the canonical session record for this ACP turn."""
+    fallback = session or f"ses_acp_{uuid.uuid4().hex[:12]}"
+    try:
+        from agents_traces.identity import IdentityStore
+
+        ws = _acp_workspace_obj(workspace)
+        store = IdentityStore(workspace=ws) if ws is not None else IdentityStore()
+        resolved = store.resolve(
+            channel=channel or "http",
+            user=user or "anonymous",
+            user_id=user_id,
+            session=session,
+            persona=persona,
+            workdir=workdir,
+            new_session=new_session,
+        )
+        rec = resolved.session
+        return (
+            str(rec.id or fallback),
+            str(resolved.user.id or user_id or ""),
+            str(resolved.alias or ""),
+            str(rec.persona or persona or ""),
+            str(rec.channel or channel or ""),
+        )
+    except Exception as exc:  # noqa: BLE001 - identity failure is loud and degraded
+        detail = " ".join(str(exc).split()) or exc.__class__.__name__
+        sys.stderr.write(f"ACP trace warning: session identity resolve failed: {detail}\n")
+        return fallback, user_id, "", persona, channel
+
+
+def _record_acp_chat(
+    store,
+    *,
+    session: str,
+    role: str,
+    content: str,
+    channel: str,
+    user: str,
+    user_id: str,
+    project: str,
+    workspace: str,
+    persona: str,
+    provider: str = "",
+    model: str = "",
+    sync_scope: str = "",
+    interrupted: bool = False,
+    error: str = "",
+) -> bool:
+    """Append one schema-compatible chat event for a foreign ACP turn."""
+    if store is None or not content:
+        return False
+    try:
+        from agents_traces.assemble import record_message
+        from agents_traces.chat_events import CHAT_SCHEMA, normalize_actor
+    except ImportError:
+        sys.stderr.write("ACP trace warning: agents-traces chat helpers unavailable; message not persisted\n")
+        return False
+    if role == "assistant":
+        actor = {
+            "kind": "agent",
+            "provider": "klanker",
+            "subject": persona or os.environ.get("AGENTS_PERSONA", "") or "default",
+        }
+    else:
+        actor = {
+            "kind": "user",
+            "provider": channel or "http",
+            "subject": user or "anonymous",
+            "user_id": user_id,
+        }
+    extra: dict[str, Any] = {"schema": CHAT_SCHEMA, "actor": normalize_actor(actor)}
+    if channel:
+        extra["platform"] = {"platform": channel.lower()}
+    if role == "user":
+        extra["delivery_kind"] = "initial"
+    if provider:
+        extra["provider"] = provider
+    if model:
+        extra["model"] = model
+    if interrupted:
+        extra["interrupted"] = True
+    if error:
+        extra["error"] = error
+    try:
+        record_message(
+            session,
+            role,
+            content,
+            store=store,
+            channel=channel,
+            user=user,
+            user_id=user_id,
+            project=project,
+            workspace=workspace,
+            persona=persona,
+            metadata_extra=extra,
+            producer="agents_relay.acp",
+            sync_scope=sync_scope or os.environ.get("AGENTS_TRACE_SYNC_SCOPE", "none"),
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001 - persistence failure must not be silent
+        detail = " ".join(str(exc).split()) or exc.__class__.__name__
+        sys.stderr.write(f"ACP trace warning: failed to record {role} message: {detail}\n")
+        return False
+
+
 def run_acp_turn(
     *,
     agent_argv: list[str],
@@ -1157,6 +1309,14 @@ def run_acp_turn(
     acp_mode: str = "",
     thought_level: str = "",
     speed: str = "",
+    channel: str = "",
+    user: str = "",
+    user_id: str = "",
+    persona: str = "",
+    project: str = "",
+    workspace: str = "",
+    sync_scope: str = "",
+    new_session: bool = False,
 ) -> int:
     """One loop-shaped turn against a foreign ACP agent.
 
@@ -1165,7 +1325,21 @@ def run_acp_turn(
     this works as a LOOP_CMD drop-in.
     """
     state_dir = _acp_sessions_dir(config)
-    key = session or f"ses_acp_{uuid.uuid4().hex[:12]}"
+    key, user_id, alias, persona, channel = _resolve_acp_identity(
+        session=session,
+        channel=channel,
+        user=user,
+        user_id=user_id,
+        persona=persona,
+        workdir=workdir,
+        workspace=workspace,
+        new_session=new_session,
+    )
+    workspace_id = workspace.strip() or os.environ.get("AGENTS_WORKSPACE", "").strip()
+    if not workspace_id:
+        ws = _acp_workspace_obj("")
+        workspace_id = str(getattr(ws, "id", "") or "") if ws is not None else ""
+    trace_store = _acp_trace_store(workspace_id)
     state_path = state_dir / f"{key}.json"
     stored = read_json(state_path) or {}
     try:
@@ -1250,36 +1424,78 @@ def run_acp_turn(
                     f"acp set {config_id} {value!r} failed: {res['error']} — agent default stays\n"
                 )
 
-        buffered: list[str] = []
+        pieces: list[str] = []
 
         def _on_update(params: dict[str, Any]) -> None:
             update = params.get("update") or {}
             kind = update.get("sessionUpdate")
             if kind == "agent_message_chunk":
                 text = str((update.get("content") or {}).get("text") or "")
+                pieces.append(text)
                 if deliver == "stream":
                     sys.stdout.write(text)
                     sys.stdout.flush()
-                else:
-                    buffered.append(text)
 
         conn.on_update = _on_update
-        res = conn.request(
-            "session/prompt",
-            {
-                "sessionId": acp_sid,
-                "prompt": [{"type": "text", "text": message}],
-            },
-        )
-        if deliver != "stream" and buffered:
-            sys.stdout.write("".join(buffered))
+        trace_kwargs = {
+            "session": key,
+            "channel": channel or "http",
+            "user": user or "anonymous",
+            "user_id": user_id,
+            "project": project,
+            "workspace": workspace_id,
+            "persona": persona,
+            "sync_scope": sync_scope,
+        }
+        _record_acp_chat(trace_store, role="user", content=message, **trace_kwargs)
+        prompt_error = ""
+        try:
+            res = conn.request(
+                "session/prompt",
+                {
+                    "sessionId": acp_sid,
+                    "prompt": [{"type": "text", "text": message}],
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - preserve partial streamed output
+            prompt_error = " ".join(str(exc).split()) or exc.__class__.__name__
+            res = {"error": prompt_error}
+        reply_text = "".join(pieces)
+        if deliver != "stream" and reply_text:
+            sys.stdout.write(reply_text)
         if deliver == "stream":
             sys.stdout.write("\n")
         if "error" in res:
+            error_text = str(res.get("error") or prompt_error or "session/prompt failed")
+            if reply_text.strip():
+                _record_acp_chat(
+                    trace_store,
+                    role="assistant",
+                    content=reply_text,
+                    provider=provider,
+                    model=model,
+                    interrupted=True,
+                    error=error_text,
+                    **trace_kwargs,
+                )
             sys.stderr.write(f"acp session/prompt failed: {res['error']}\n")
             return 1
+        if reply_text.strip():
+            _record_acp_chat(
+                trace_store,
+                role="assistant",
+                content=reply_text,
+                provider=provider,
+                model=model,
+                **trace_kwargs,
+            )
+        trailer = {"session": key}
+        if user_id:
+            trailer["user_id"] = user_id
+        if alias:
+            trailer["alias"] = alias
         sys.stdout.write(
-            f"\n---agents-loop-trailer---\n{json.dumps({'session': key})}\n"
+            f"\n---agents-loop-trailer---\n{json.dumps(trailer)}\n"
         )
         sys.stdout.flush()
         return 0
@@ -1329,4 +1545,12 @@ def acp_loop_main(args: Any, config: RelayConfig) -> int:
             str(getattr(args, "speed", "") or "").strip()
             or os.environ.get("AGENTS_ACP_SPEED", "").strip()
         ),
+        channel=str(getattr(args, "channel", "") or "").strip(),
+        user=str(getattr(args, "user", "") or "").strip(),
+        user_id=str(getattr(args, "user_id", "") or "").strip(),
+        persona=str(getattr(args, "persona", "") or "").strip(),
+        project=str(getattr(args, "project", "") or "").strip(),
+        workspace=os.environ.get("AGENTS_WORKSPACE", "").strip(),
+        sync_scope=os.environ.get("AGENTS_TRACE_SYNC_SCOPE", "").strip(),
+        new_session=bool(getattr(args, "new_session", False)),
     )

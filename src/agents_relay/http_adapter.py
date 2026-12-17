@@ -421,7 +421,7 @@ _WS_MEMBER_ALWAYS = frozenset({
 })
 _WS_MEMBER_TURN = frozenset({
     "/v1/turn", "/v1/chat/stream", "/v1/stream",
-    "/v1/runs/stream", "/v1/chat/stop",
+    "/v1/runs/stream", "/v1/runs/active", "/v1/chat/stop",
 })
 # Body keys a ws_member caller may never set — exec/policy escapes
 # (workdir, browser_profile, force-driven host switch) are host trust
@@ -1780,6 +1780,19 @@ def _turn_lease_conflict(handler, body: dict) -> bool:
         log.warning("turn lease hook failed: %s", exc)
         conflict = {"ok": False, "error": "lease_unavailable"}
     if conflict:
+        conflict = dict(conflict)
+        if "active_run_id" not in conflict:
+            try:
+                from .web import active_run_info
+
+                active = active_run_info(
+                    str(body.get("workspace") or ""),
+                    str(body.get("session") or ""),
+                )
+                if active and active.get("run_id"):
+                    conflict["active_run_id"] = active["run_id"]
+            except Exception as exc:  # noqa: BLE001 - best-effort enrichment only
+                log.debug("active run lookup for lease conflict failed: %s", exc)
         handler._write_json(conflict, int(conflict.get("status") or 409))  # type: ignore[attr-defined]
         return True
     return False
@@ -1842,8 +1855,11 @@ class TurnHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            log.debug("json response client disconnect: %s", exc)
 
     def send_error(self, code: int, message: str | None = None,
                    explain: str | None = None) -> None:
@@ -3679,7 +3695,11 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             cfg = self._cfg()
             if not (cfg.groq_api_key or "").strip():
-                self.send_error(503, "voice transcription not configured (missing GROQ_API_KEY)")
+                self._write_json({
+                    "ok": False,
+                    "error": "stt_not_configured",
+                    "detail": "GROQ_API_KEY not configured on host",
+                }, 503)
                 return
             raw_len = (self.headers.get("Content-Length") or "0").strip()
             try:
@@ -3698,16 +3718,17 @@ class TurnHandler(BaseHTTPRequestHandler):
             if not audio_bytes:
                 self.send_error(400, "audio body is required")
                 return
-            from .voice import transcribe_audio
+            from .voice import transcribe_audio_result
 
             with tempfile.TemporaryDirectory(prefix="relay_voice_") as tmp_dir:
                 audio_path = Path(tmp_dir) / f"audio{ext}"
                 audio_path.write_bytes(audio_bytes)
-                text = transcribe_audio(audio_path, cfg.groq_api_key)
-            if not text:
-                self.send_error(502, "voice transcription failed")
+                result = transcribe_audio_result(audio_path, cfg.groq_api_key)
+            if not result.get("ok"):
+                status = 503 if result.get("error") == "stt_not_configured" else 502
+                self._write_json(result, status)
                 return
-            self._write_json({"ok": True, "text": text}, 200)
+            self._write_json({"ok": True, "text": result.get("text", "")}, 200)
             return
 
         if path == "/v1/voice/speak":
@@ -4271,7 +4292,12 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(400, "invalid json")
                 return
             result = handle_a2a_mail(body, config=self._cfg())
-            self._write_json(result, 200 if result.get("ok", True) else 502)
+            status = 200 if result.get("ok", True) else 502
+            if result.get("error") == "board_not_configured":
+                status = 503
+            elif result.get("error") in ("invalid_mail_target", "unsupported_verb"):
+                status = 400
+            self._write_json(result, status)
             return
 
         if path == "/v1/stream":
@@ -4703,6 +4729,9 @@ class TurnHandler(BaseHTTPRequestHandler):
             merged_events = local_events
             known = bool(local_events)
         if not known or not merged_events:
+            if remote_query_dispatch is not None and remote_query_dispatch(
+                    self, self.path.split("?", 1)[0], query_params):
+                return
             self._write_json({"ok": False, "error": "session not found"}, 404)
             return
 
@@ -4768,8 +4797,12 @@ class TurnHandler(BaseHTTPRequestHandler):
                 query_params.get("include_empty") or query_params.get("all") or ""
             ).strip().lower() in ("1", "true", "yes")
             try:
+                include_internal = str(
+                    query_params.get("include_internal") or ""
+                ).strip().lower() in ("1", "true", "yes")
                 rows = list_sessions(
-                    ws, persona=persona, user=user, include_empty=include_empty)
+                    ws, persona=persona, user=user, include_empty=include_empty,
+                    include_internal=include_internal)
             except RuntimeError as exc:
                 self.send_error(501, str(exc))
                 return
@@ -4787,6 +4820,9 @@ class TurnHandler(BaseHTTPRequestHandler):
             self.send_error(501, str(exc))
             return
         if rec is None:
+            if remote_query_dispatch is not None and remote_query_dispatch(
+                    self, self.path.split("?", 1)[0], query_params):
+                return
             self.send_error(404, "unknown session")
             return
         payload = {"ok": True, "session": rec}
@@ -5710,6 +5746,38 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             self._handle_traces(query_params)
             return
+        if path == "/v1/runs/active":
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            rctx = self._auth_ctx()
+            ws_ref = str(query_params.get("workspace") or "")
+            sid = str(query_params.get("session") or "")
+            if not _ws_allowed(rctx, ws_ref):
+                self.send_error(403, "workspace not in allowlist")
+                return
+            if rctx.get("role") == "ws_member":
+                guest_denied = _guest_execution_denied(ws_ref)
+                if guest_denied:
+                    self.send_error(403, guest_denied)
+                    return
+            if not sid:
+                self.send_error(400, "session is required")
+                return
+            from .web import active_run_info
+
+            info = active_run_info(ws_ref, sid)
+            if info is None and remote_query_dispatch is not None and remote_query_dispatch(
+                    self, path, query_params):
+                return
+            payload = {
+                "ok": True,
+                "active": bool((info or {}).get("active")),
+                "run": info,
+            }
+            self._write_json(payload, 200)
+            return
+
         if path == "/v1/runs/stream":
             if not _check_secret(self, self.relay_secret, query_params):
                 self.send_error(401, "unauthorized")
@@ -6111,7 +6179,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             from .store_api import relay_capabilities
 
-            self._write_json({"ok": True, **relay_capabilities()}, 200)
+            self._write_json({"ok": True, **relay_capabilities(self._cfg())}, 200)
             return
         # GET /v1/remote/<id>/<upstream-path> — authenticated remote mount.
         if path.startswith("/v1/remote/"):
@@ -6658,7 +6726,10 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             proj = query_params.get("project", "")
             result = list_peers(project=proj, config=self._cfg())
-            self._write_json(result, 200 if result.get("ok", True) else 502)
+            status = 200 if result.get("ok", True) else 502
+            if result.get("error") == "board_not_configured":
+                status = 503
+            self._write_json(result, status)
             return
         self.send_error(404)
 

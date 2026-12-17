@@ -306,7 +306,7 @@ class TestU13AllowlistAndVoice(unittest.TestCase):
             conn.close()
 
             with (
-                patch("agents_relay.voice.transcribe_audio", return_value="hello from mic") as mock_stt,
+                patch("agents_relay.voice.transcribe_audio_result", return_value={"ok": True, "text": "hello from mic"}) as mock_stt,
                 patch("agents_relay.voice.synthesize_speech", return_value=b"ID3-MP3-DATA") as mock_tts,
             ):
                 # Raw audio upload

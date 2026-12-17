@@ -268,6 +268,7 @@ def _meta_from(session_id: str, attrs: dict[str, str],
         "user_name": user_name,
         "conversation": str(attrs.get("conversation") or ""),
         "channel": str(attrs.get("channel") or ""),
+        "origin_channel": str(attrs.get("origin_channel") or ""),
     }
 
 

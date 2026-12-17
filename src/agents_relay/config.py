@@ -118,6 +118,7 @@ class RelayConfig:
     board_url: str = ""
     board_project: str = ""
     board_key_slug: str = ""
+    board_token: str = ""
     allow_anyone: bool = False
     state_dir: str = ""
     max_jobs: int = 8
@@ -167,7 +168,12 @@ class RelayConfig:
             webhook_secret=_clean(_secret("WEBHOOK_SECRET")),
             board_url=_clean(os.environ.get("BOARD_URL", "")).rstrip("/"),
             board_project=_clean(os.environ.get("BOARD_PROJECT", "")),
-            board_key_slug=_clean(os.environ.get("BOARD_KEY_SLUG", "gateway")),
+            board_key_slug=_clean(
+                os.environ.get("BOARD_KEY_SLUG", "")
+                or os.environ.get("AGENTS_BOARD_KEY", "")
+                or "gateway"
+            ),
+            board_token=_clean(os.environ.get("BOARD_TOKEN", "")),
             allow_anyone=_allow_anyone(),
             state_dir=_clean(read_alias(None, "AGENTS_RELAY_DIR", "AGENTS_RELAY_STATE")),
             max_jobs=max(1, _int(os.environ.get("AGENTS_RELAY_MAX_JOBS", "8"), 8)),

@@ -257,10 +257,17 @@ def caldav_config_for_host(host: Any | None = None) -> dict[str, Any] | None:
     }
 
 
-def relay_capabilities() -> dict[str, bool]:
+def relay_capabilities(config=None) -> dict:
     """Optional suite capabilities exposed by this relay instance."""
+    if config is None:
+        from .config import RelayConfig
+
+        config = RelayConfig.from_env()
+    from .voice import stt_status
+
     return {
         "store": importlib.util.find_spec("agents_store") is not None,
         "voice": importlib.util.find_spec("agents_voice") is not None,
         "caldav": caldav_config_for_host() is not None,
+        **stt_status(getattr(config, "groq_api_key", "") or ""),
     }
