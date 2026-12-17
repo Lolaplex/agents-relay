@@ -11,9 +11,11 @@ from typing import Any, Callable
 from .config import RelayConfig
 from .turn import (
     TurnParams,
+    _acp_idle_timeout_sec,
     _approval_binding_kwargs,
     _container_rewrite,
     _emit_turn_session_changed,
+    _is_acp_run_argv,
     build_loop_argv,
     prepare_loop,
     turn_approval_env,
@@ -140,6 +142,12 @@ def run_loop_turn(
         extra["AGENTS_INTERRUPT_FILE"] = interrupt_file
     argv = build_loop_argv(params, cfg)
     wait = timeout_sec if timeout_sec and timeout_sec > 0 else None
+    if _is_acp_run_argv(argv):
+        acp_idle = _acp_idle_timeout_sec(float(wait or 900))
+        extra["AGENTS_ACP_TIMEOUT_SEC"] = f"{acp_idle:g}"
+        # The ACP child resets this watchdog on session/update progress. An
+        # outer fixed wall clock cannot tell research apart from a hang.
+        wait = None
     ttl_sec = max(float(wait or 0), 300.0) + 60.0 if wait else 3600.0
 
     with turn_approval_env(

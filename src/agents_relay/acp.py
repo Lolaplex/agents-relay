@@ -37,7 +37,7 @@ from typing import Any, Callable, Iterator, TextIO
 from .approvals import decide_approval
 from .config import RelayConfig
 from .state import approval_dir, read_json, write_json_atomic
-from .turn import TurnParams, iter_loop_stream_live
+from .turn import SIDEBAND_PREFIX, TurnParams, _acp_idle_timeout_sec, iter_loop_stream_live
 
 PROTOCOL_VERSION = 1
 
@@ -708,6 +708,7 @@ class _AgentConn:
         self.replies: dict[Any, "threading.Event"] = {}
         self.results: dict[Any, dict[str, Any]] = {}
         self.on_update: Callable[[dict[str, Any]], None] | None = None
+        self.last_activity = time.monotonic()
         self._reader = threading.Thread(target=self._pump, daemon=True)
         self._reader.start()
 
@@ -731,9 +732,11 @@ class _AgentConn:
                     self.replies[mid].set()
                 continue
             if msg.get("method") == "session/update" and self.on_update:
+                self.last_activity = time.monotonic()
                 self.on_update(msg.get("params") or {})
                 continue
             if msg.get("method") and mid is not None:
+                self.last_activity = time.monotonic()
                 self._handle_client_request(msg)
 
     def _handle_client_request(self, msg: dict[str, Any]) -> None:
@@ -757,7 +760,11 @@ class _AgentConn:
             )
 
     def request(
-        self, method: str, params: dict[str, Any], timeout: float = 0
+        self,
+        method: str,
+        params: dict[str, Any],
+        timeout: float = 0,
+        idle_timeout: float = 0,
     ) -> dict[str, Any]:
         rid = next(self._id)
         ev = threading.Event()
@@ -765,8 +772,22 @@ class _AgentConn:
         self.writer.send(
             {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
         )
-        if not ev.wait(timeout if timeout > 0 else None):
-            raise TimeoutError(f"{method}: no response")
+        hard_deadline = time.monotonic() + timeout if timeout > 0 else None
+        idle_deadline = time.monotonic() + idle_timeout if idle_timeout > 0 else None
+        seen_activity = self.last_activity
+        while not ev.wait(0.05):
+            now = time.monotonic()
+            if idle_deadline is not None:
+                activity = self.last_activity
+                if activity != seen_activity:
+                    seen_activity = activity
+                    idle_deadline = now + idle_timeout
+                elif now >= idle_deadline:
+                    self.replies.pop(rid, None)
+                    raise TimeoutError(f"{method}: no progress for {idle_timeout:g}s")
+            if hard_deadline is not None and now >= hard_deadline:
+                self.replies.pop(rid, None)
+                raise TimeoutError(f"{method}: no response")
         self.replies.pop(rid, None)
         return self.results.pop(rid, {})
 
@@ -1220,6 +1241,52 @@ def _resolve_acp_identity(
         return fallback, user_id, "", persona, channel
 
 
+def _acp_timeout_sec() -> float:
+    """Idle watchdog for one ACP prompt; progress updates reset it."""
+    return _acp_idle_timeout_sec(900.0)
+
+
+def _emit_acp_sideband(event_type: str, **fields: Any) -> None:
+    """Emit one runner.loop-compatible structured progress line on stderr."""
+    payload = {"type": event_type, **fields}
+    sys.stderr.write(SIDEBAND_PREFIX + json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stderr.flush()
+
+
+def _json_preview(value: Any, limit: int = 300) -> str:
+    if value is None or value == "":
+        return ""
+    if isinstance(value, str):
+        raw = value
+    else:
+        try:
+            raw = json.dumps(value, ensure_ascii=False, sort_keys=True)
+        except (TypeError, ValueError):
+            raw = str(value)
+    return raw[:limit]
+
+
+def _acp_content_text(content: Any) -> str:
+    """Flatten ACP text/content-block shapes used by chunks and tool output."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        inner = content.get("content")
+        if isinstance(inner, dict):
+            return _acp_content_text(inner)
+        return str(content.get("text") or "")
+    if isinstance(content, list):
+        return "".join(_acp_content_text(item) for item in content)
+    return ""
+
+
+def _tool_result_preview(update: dict[str, Any]) -> str:
+    text = _acp_content_text(update.get("content"))
+    if text:
+        return text[:400]
+    return _json_preview(update.get("rawOutput"), 400)
+
+
 def _record_acp_chat(
     store,
     *,
@@ -1425,16 +1492,86 @@ def run_acp_turn(
                 )
 
         pieces: list[str] = []
+        tool_calls: dict[str, dict[str, Any]] = {}
+        terminal_statuses = {"completed", "failed", "cancelled"}
+
+        def _merge_tool_state(update: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            tool_id = str(update.get("toolCallId") or "")
+            state = tool_calls.setdefault(tool_id, {})
+            for field in ("title", "name", "kind", "status", "rawInput", "rawOutput", "content"):
+                if field in update and update[field] is not None:
+                    state[field] = update[field]
+            return tool_id, state
+
+        def _tool_labels(state: dict[str, Any]) -> tuple[str, str]:
+            title = str(state.get("title") or state.get("name") or state.get("kind") or "tool")
+            tool = str(state.get("name") or title)
+            return title, tool
+
+        def _emit_tool_start(tool_id: str, state: dict[str, Any]) -> None:
+            title, tool = _tool_labels(state)
+            _emit_acp_sideband(
+                "tool_start",
+                id=tool_id,
+                tool=tool,
+                title=title,
+                args_preview=_json_preview(state.get("rawInput")),
+            )
+
+        def _emit_tool_progress(tool_id: str, state: dict[str, Any]) -> None:
+            title, tool = _tool_labels(state)
+            _emit_acp_sideband(
+                "tool_progress",
+                id=tool_id,
+                tool=tool,
+                title=title,
+                status=str(state.get("status") or ""),
+                result_preview=_tool_result_preview(state),
+            )
+
+        def _emit_tool_end(tool_id: str, state: dict[str, Any]) -> None:
+            title, tool = _tool_labels(state)
+            status = str(state.get("status") or "")
+            error = ""
+            if status in {"failed", "cancelled"}:
+                error = _tool_result_preview(state) or status
+            _emit_acp_sideband(
+                "tool_end",
+                id=tool_id,
+                tool=tool,
+                title=title,
+                ok=status == "completed",
+                result_preview=_tool_result_preview(state),
+                error=error,
+            )
 
         def _on_update(params: dict[str, Any]) -> None:
             update = params.get("update") or {}
             kind = update.get("sessionUpdate")
             if kind == "agent_message_chunk":
-                text = str((update.get("content") or {}).get("text") or "")
+                text = _acp_content_text(update.get("content"))
                 pieces.append(text)
                 if deliver == "stream":
                     sys.stdout.write(text)
                     sys.stdout.flush()
+            elif kind == "agent_thought_chunk":
+                text = _acp_content_text(update.get("content"))
+                if text:
+                    _emit_acp_sideband("thought", text=text)
+            elif kind in ("tool_call", "tool_call_update"):
+                tool_id, state = _merge_tool_state(update)
+                if not tool_id:
+                    return
+                if not state.get("started"):
+                    state["started"] = True
+                    _emit_tool_start(tool_id, state)
+                status = str(state.get("status") or "")
+                if status in terminal_statuses:
+                    if not state.get("ended"):
+                        state["ended"] = True
+                        _emit_tool_end(tool_id, state)
+                elif kind == "tool_call_update":
+                    _emit_tool_progress(tool_id, state)
 
         conn.on_update = _on_update
         trace_kwargs = {
@@ -1449,6 +1586,7 @@ def run_acp_turn(
         }
         _record_acp_chat(trace_store, role="user", content=message, **trace_kwargs)
         prompt_error = ""
+        timed_out = False
         try:
             res = conn.request(
                 "session/prompt",
@@ -1456,7 +1594,12 @@ def run_acp_turn(
                     "sessionId": acp_sid,
                     "prompt": [{"type": "text", "text": message}],
                 },
+                idle_timeout=_acp_timeout_sec(),
             )
+        except TimeoutError:
+            timed_out = True
+            prompt_error = "timeout"
+            res = {"error": "timeout"}
         except Exception as exc:  # noqa: BLE001 - preserve partial streamed output
             prompt_error = " ".join(str(exc).split()) or exc.__class__.__name__
             res = {"error": prompt_error}
@@ -1465,8 +1608,14 @@ def run_acp_turn(
             sys.stdout.write(reply_text)
         if deliver == "stream":
             sys.stdout.write("\n")
+            sys.stdout.flush()
+        trailer = {"session": key}
+        if user_id:
+            trailer["user_id"] = user_id
+        if alias:
+            trailer["alias"] = alias
         if "error" in res:
-            error_text = str(res.get("error") or prompt_error or "session/prompt failed")
+            error_text = "timeout" if timed_out else str(res.get("error") or prompt_error or "session/prompt failed")
             if reply_text.strip():
                 _record_acp_chat(
                     trace_store,
@@ -1478,7 +1627,14 @@ def run_acp_turn(
                     error=error_text,
                     **trace_kwargs,
                 )
+            trailer["error"] = error_text
+            trailer["interrupted"] = True
             sys.stderr.write(f"acp session/prompt failed: {res['error']}\n")
+            sys.stderr.flush()
+            sys.stdout.write(
+                f"\n---agents-loop-trailer---\n{json.dumps(trailer)}\n"
+            )
+            sys.stdout.flush()
             return 1
         if reply_text.strip():
             _record_acp_chat(
@@ -1489,11 +1645,6 @@ def run_acp_turn(
                 model=model,
                 **trace_kwargs,
             )
-        trailer = {"session": key}
-        if user_id:
-            trailer["user_id"] = user_id
-        if alias:
-            trailer["alias"] = alias
         sys.stdout.write(
             f"\n---agents-loop-trailer---\n{json.dumps(trailer)}\n"
         )

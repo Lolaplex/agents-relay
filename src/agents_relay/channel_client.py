@@ -837,7 +837,7 @@ def _rpc_turn_stream(params: dict, cfg: RelayConfig) -> Iterator[dict]:
             yield {"delta": evt.text}
         elif evt.type == "status":
             yield {"status": evt.text}
-        elif evt.type in ("thought", "tool_start", "tool_end", "usage"):
+        elif evt.type in ("thought", "tool_start", "tool_progress", "tool_end", "usage"):
             d = dict(getattr(evt, "data", None) or {})
             d.setdefault("type", evt.type)
             if evt.text and "text" not in d:
