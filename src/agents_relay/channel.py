@@ -826,10 +826,22 @@ def handle_hub_stream(handler: BaseHTTPRequestHandler, device_id: str,
 
 def handle_hub_send(handler: BaseHTTPRequestHandler, device_id: str,
                     body: dict[str, Any]) -> dict[str, Any]:
+    mgr = hub()
+    ch = str(body.get("ch") or device_id)
+    downstream_connected = bool(
+        ch == device_id and mgr.is_connected(device_id))
     msgs = body.get("msgs")
     if not isinstance(msgs, list) or len(msgs) > 512:
-        return {"ok": False, "error": "msgs must be a list (<=512)"}
-    return {"ok": True, **hub().handle_upstream(device_id, msgs)}
+        return {
+            "ok": False,
+            "error": "msgs must be a list (<=512)",
+            "downstream_connected": downstream_connected,
+        }
+    return {
+        "ok": True,
+        **mgr.handle_upstream(device_id, msgs),
+        "downstream_connected": downstream_connected,
+    }
 
 
 def device_id_from_headers(handler: BaseHTTPRequestHandler) -> str:

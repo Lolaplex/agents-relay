@@ -617,6 +617,8 @@ def _ws_member_gate(ctx: dict, method: str, path: str,
         return ""
     if path in _WS_MEMBER_TURN:
         return ""
+    if path == "/v1/sidebar" and method == "GET":
+        return ""
     if path.startswith("/v1/remote/"):
         if method == "POST":
             rparts = path.split("/", 4)
@@ -1716,6 +1718,121 @@ def _ws_hosts_payload(ws, ctx: dict, spoke_hosts_fn=None) -> dict:
         "owner": owner, "default_host": default,
         "hub_offline": hub_offline,
         "hosts": hosts,
+    }
+
+
+def _sidebar_payload(ctx: dict, query_params: dict,
+                     spoke_hosts_fn=None) -> tuple[int, dict]:
+    """Aggregate the sidebar's first paint into one authenticated read."""
+    from .workspaces import (
+        list_personas,
+        list_sessions,
+        list_workspaces,
+        select_workspace,
+        workspace_row,
+    )
+
+    requested = str((query_params or {}).get("workspace") or "").strip()
+    if requested and not valid_id(requested):
+        return 400, {"ok": False, "error": f"invalid workspace id: {requested!r}"}
+    try:
+        all_ws = list_workspaces()
+    except Exception as exc:  # noqa: BLE001 - workspace registry unavailable
+        return 500, {"ok": False, "error": f"workspaces unavailable: {exc}"}
+
+    visible_ws = list(all_ws)
+    if ctx.get("role") == "ws_member":
+        allowed = set(ctx.get("allowlist") or ())
+        if requested and requested not in allowed:
+            return 403, {"ok": False, "error": "workspace not in allowlist"}
+        visible_ws = [ws for ws in visible_ws if str(ws.id) in allowed]
+
+    objects: dict[str, Any] = {}
+    rows: list[dict] = []
+    for ws in visible_ws:
+        row = workspace_row(ws)
+        rows.append(row)
+        objects[str(ws.id)] = ws
+    rows = _workspace_rows_for_caller(rows, ctx)
+
+    active = None
+    if requested:
+        matched = next((ws for ws in all_ws if str(ws.id) == requested), None)
+        if matched is not None:
+            if requested not in objects:
+                return 403, {"ok": False, "error": "workspace not in allowlist"}
+            active = objects[requested]
+    if active is None:
+        home_id = next(
+            (str(row.get("id") or "") for row in rows if row.get("is_home")), "")
+        if home_id and home_id in objects:
+            active = objects[home_id]
+    if active is None:
+        try:
+            selected = select_workspace()
+        except Exception:  # noqa: BLE001 - no configured/default selection
+            selected = None
+        selected_id = str(getattr(selected, "id", "") or "")
+        if selected_id and selected_id in objects:
+            active = objects[selected_id]
+    if active is None and "default" in objects:
+        active = objects["default"]
+    if active is None and visible_ws:
+        active = visible_ws[0]
+
+    active_id = str(getattr(active, "id", "") or "")
+    personas: list[dict] = []
+    sessions_by_persona: dict[str, list] = {}
+    if active is not None:
+        try:
+            personas = list_personas(active)
+        except Exception:  # noqa: BLE001 - one bad persona projection must not blank the sidebar
+            personas = []
+        for persona in personas:
+            pid = str((persona or {}).get("id") or "")
+            if not pid:
+                continue
+            try:
+                sessions_by_persona[pid] = list_sessions(active, persona=pid)
+            except Exception:  # noqa: BLE001 - fail this persona empty, not the aggregate
+                sessions_by_persona[pid] = []
+
+    hosts_by_workspace: dict[str, list] = {}
+    inbox_counts: dict[str, int] = {}
+    try:
+        from .wake import team_inbox
+    except Exception:  # noqa: BLE001 - inbox projection is optional
+        team_inbox = None
+    for ws in visible_ws:
+        ws_id = str(ws.id)
+        try:
+            host_payload = _ws_hosts_payload(
+                ws, ctx, spoke_hosts_fn=spoke_hosts_fn)
+            hosts = host_payload.get("hosts")
+            hosts_by_workspace[ws_id] = list(hosts) if isinstance(hosts, list) else []
+        except Exception:  # noqa: BLE001 - missing host metadata fails empty per workspace
+            hosts_by_workspace[ws_id] = []
+        count = 0
+        if team_inbox is not None:
+            try:
+                feed = team_inbox(ws)
+                persona_counts = feed.get("personas") if isinstance(feed, dict) else {}
+                if isinstance(persona_counts, dict):
+                    for counts in persona_counts.values():
+                        if isinstance(counts, dict):
+                            count += int(counts.get("open") or 0)
+            except Exception:  # noqa: BLE001 - inbox failures fail safe to zero
+                count = 0
+        inbox_counts[ws_id] = count
+
+    return 200, {
+        "ok": True,
+        "active_workspace": active_id,
+        "workspaces": rows,
+        "personas": personas,
+        "sessions_by_persona": sessions_by_persona,
+        "hosts_by_workspace": hosts_by_workspace,
+        "inbox_counts": inbox_counts,
     }
 
 
@@ -5675,6 +5792,17 @@ class TurnHandler(BaseHTTPRequestHandler):
 
             self._write_json(
                 {"ok": True, "workspaces": list_archived_workspaces()}, 200)
+            return
+        if path == "/v1/sidebar":
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            ctx = self._auth_ctx()
+            fn = getattr(self.server, "spoke_hosts_fn", None) \
+                or spoke_hosts_fn
+            status_code, payload = _sidebar_payload(
+                ctx, query_params, spoke_hosts_fn=fn)
+            self._write_json(payload, status_code)
             return
         if path == "/v1/workspaces":
             if not _check_secret(self, self.relay_secret, query_params):

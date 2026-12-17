@@ -9,9 +9,11 @@ v0 methods: ``ping``, ``status``, ``http``, ``turn.stream``, ``blob.fetch``.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import queue
+import socket
 import threading
 import time
 import urllib.error
@@ -888,6 +890,11 @@ class ChannelClient:
         self._stop = threading.Event()
         self.revoked = False  # set on HTTP 401 — permanent, no reconnect
         self._seq_dirty = 0
+        self.stream_connected = False
+        self.last_stream_rx_at = 0.0
+        self.reconnect_count = 0
+        self._active_resp = None
+        self._active_resp_lock = threading.Lock()
         self.on_op = None    # fn(payload) — wired by the sync layer
         self.on_ack = None   # fn(payload) — wired by the sync layer
         self.on_user_op = None   # fn(payload) — user-plane ops (host devices only)
@@ -989,6 +996,74 @@ class ChannelClient:
             except Exception:  # noqa: BLE001 - hook never kills the stop
                 log.exception("on_revoked hook failed")
 
+    def _resp_lock(self) -> threading.Lock:
+        lock = getattr(self, "_active_resp_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._active_resp_lock = lock
+        return lock
+
+    def _set_active_resp(self, resp) -> None:
+        with self._resp_lock():
+            self._active_resp = resp
+
+    def _clear_active_resp(self, resp) -> None:
+        with self._resp_lock():
+            if getattr(self, "_active_resp", None) is resp:
+                self._active_resp = None
+
+    def _close_active_resp(self) -> bool:
+        with self._resp_lock():
+            resp = getattr(self, "_active_resp", None)
+            if resp is None:
+                return False
+            self._active_resp = None
+        fp = getattr(resp, "fp", None)
+        raw = getattr(fp, "raw", None)
+        sock = None
+        for obj in (raw, fp):
+            sock = getattr(obj, "_sock", None)
+            if sock is not None:
+                break
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:  # noqa: BLE001 - already-closed sockets still close below
+                pass
+        if raw is not None:
+            try:
+                raw.close()
+            except Exception:  # noqa: BLE001 - fallback close paths still apply
+                pass
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:  # noqa: BLE001 - raw.close above is the real force-close
+                pass
+        try:
+            resp.close()
+        except Exception:  # noqa: BLE001 - force-close is best-effort
+            pass
+        return True
+
+    def _safe_call(self, label: str, fn, *args):
+        try:
+            return fn(*args)
+        except Exception:  # noqa: BLE001 - callbacks never kill the stream
+            log.exception("channel %s callback failed", label)
+            return None
+
+    def status(self) -> dict:
+        return {
+            "hub_id": str(getattr(self, "hub_id", "")),
+            "device_id": str(getattr(self, "device_id", "")),
+            "stream_connected": bool(getattr(self, "stream_connected", False)),
+            "last_stream_rx_at": float(getattr(self, "last_stream_rx_at", 0.0) or 0.0),
+            "reconnect_count": int(getattr(self, "reconnect_count", 0) or 0),
+            "revoked": bool(getattr(self, "revoked", False)),
+            "last_seq": int(getattr(self, "last_seq", 0) or 0),
+        }
+
     def _post_send(self, msgs: list[dict]) -> bool:
         req = urllib.request.Request(
             f"{self.hub_url}/v1/hub/send",
@@ -997,7 +1072,24 @@ class ChannelClient:
             method="POST",
         )
         try:
-            urllib.request.urlopen(req, timeout=15).read()
+            resp = urllib.request.urlopen(req, timeout=15)
+            try:
+                raw = resp.read()
+            finally:
+                try:
+                    resp.close()
+                except Exception:  # noqa: BLE001 - response close is best-effort
+                    pass
+            try:
+                body = json.loads(raw) if raw else {}
+            except (TypeError, ValueError, json.JSONDecodeError):
+                body = {}
+            if (isinstance(body, dict)
+                    and body.get("downstream_connected") is False
+                    and bool(getattr(self, "stream_connected", False))):
+                log.warning(
+                    "hub reports downstream_connected=False while local stream appears open — forcing SSE reconnect")
+                self._close_active_resp()
             return True
         except urllib.error.HTTPError as exc:
             if exc.code == 401:
@@ -1094,12 +1186,14 @@ class ChannelClient:
         # Read timeout > server heartbeat (25s): a half-open TCP would
         # otherwise block read1 forever and look "connected" while dead.
         resp = urllib.request.urlopen(req, timeout=90)
+        self._set_active_resp(resp)
+        self.stream_connected = True
         # One upstream identity hello per successful (re)connect.  This is
         # deliberately after urlopen() succeeds: failed connects must not
         # queue repeated control frames into the retry backlog.  ws_member
         # invite links are workspace guests and never volunteer owner-plane
         # identity; legacy rows without a role default to host above.
-        if self.device_role == "host":
+        if getattr(self, "device_role", "host") == "host":
             try:
                 self.send("hello", local_owner_hello_payload())
             except Exception as exc:  # noqa: BLE001 - control hello never kills the stream
@@ -1110,6 +1204,7 @@ class ChannelClient:
                 chunk = resp.read1(4096)  # incremental — read() would wait for a full buffer
                 if not chunk:
                     return
+                self.last_stream_rx_at = time.time()
                 buf += chunk
                 while b"\n\n" in buf:
                     block, buf = buf.split(b"\n\n", 1)
@@ -1125,6 +1220,8 @@ class ChannelClient:
                         except json.JSONDecodeError:
                             continue
         finally:
+            self.stream_connected = False
+            self._clear_active_resp(resp)
             # Always release the socket — on _stop, on generator close,
             # on reader exit (agents-relay#44).
             try:
@@ -1145,28 +1242,35 @@ class ChannelClient:
                         self.last_seq = seq
                         self._persist_seq()
                     if kind == "rpc-req":
-                        self._dispatch_rpc(msg)
+                        self._safe_call("rpc dispatch", self._dispatch_rpc, msg)
                     elif kind == "hello":
-                        if self.on_hello is not None:
-                            self.on_hello(msg.get("payload") or {})
+                        fn = getattr(self, "on_hello", None)
+                        if fn is not None:
+                            self._safe_call("on_hello", fn, msg.get("payload") or {})
                     elif kind == "op":
-                        if self.on_op is not None:
-                            self.on_op(msg.get("payload") or {})
+                        fn = getattr(self, "on_op", None)
+                        if fn is not None:
+                            self._safe_call("on_op", fn, msg.get("payload") or {})
                     elif kind == "ack":
-                        if self.on_ack is not None:
-                            self.on_ack(msg.get("payload") or {})
+                        fn = getattr(self, "on_ack", None)
+                        if fn is not None:
+                            self._safe_call("on_ack", fn, msg.get("payload") or {})
                     elif kind == "user:op":
-                        if self.on_user_op is not None:
-                            self.on_user_op(msg.get("payload") or {})
+                        fn = getattr(self, "on_user_op", None)
+                        if fn is not None:
+                            self._safe_call("on_user_op", fn, msg.get("payload") or {})
                     elif kind == "user:ack":
-                        if self.on_user_ack is not None:
-                            self.on_user_ack(msg.get("payload") or {})
+                        fn = getattr(self, "on_user_ack", None)
+                        if fn is not None:
+                            self._safe_call("on_user_ack", fn, msg.get("payload") or {})
                     elif kind in ("ws:announce", "ws:revoke"):
-                        if self.on_ws is not None:
-                            self.on_ws(kind, msg.get("payload") or {})
+                        fn = getattr(self, "on_ws", None)
+                        if fn is not None:
+                            self._safe_call("on_ws", fn, kind, msg.get("payload") or {})
                     elif kind in ("approval-req", "approval-res"):
-                        if self.on_approval is not None:
-                            self.on_approval(kind, msg.get("payload") or {})
+                        fn = getattr(self, "on_approval", None)
+                        if fn is not None:
+                            self._safe_call("on_approval", fn, kind, msg.get("payload") or {})
                     elif kind == "resync":
                         self.last_seq = 0  # full resync handled by op-log layer
                     # hello/presence are informational only
@@ -1178,10 +1282,18 @@ class ChannelClient:
                     self._mark_revoked()
                     break
                 log.warning("channel disconnected: %s", exc)
+            except (http.client.IncompleteRead,
+                    http.client.RemoteDisconnected,
+                    http.client.BadStatusLine,
+                    http.client.HTTPException) as exc:
+                log.exception("channel stream error — reconnecting: %s", exc)
             except (urllib.error.URLError, OSError, TimeoutError) as exc:
                 log.warning("channel disconnected: %s", exc)
+            except Exception as exc:  # noqa: BLE001 - the channel must never die permanently
+                log.exception("channel stream error — reconnecting: %s", exc)
             if self._stop.is_set():
                 break
+            self.reconnect_count = int(getattr(self, "reconnect_count", 0) or 0) + 1
             time.sleep(backoff)
             backoff = min(backoff * 2, _RECONNECT_MAX)
 
