@@ -645,6 +645,20 @@ def _device_can_user_sync(device_id: str) -> bool:
         return False
 
 
+def _hub_device_did() -> str:
+    try:
+        from agents_keys.store import key_path, load
+
+        from .devicekeys import DEVICE_KEY_SLUG
+
+        if not key_path(DEVICE_KEY_SLUG).is_file():
+            return ""
+        _key, did, _path = load(DEVICE_KEY_SLUG)
+        return str(did or "") if str(did or "").startswith("did:key:z") else ""
+    except Exception:  # noqa: BLE001 - additive hello metadata never blocks transport
+        return ""
+
+
 def _owner_hello_fields(device_id: str) -> dict[str, Any]:
     """Owner identity additive fields for a downstream host-device hello.
 
@@ -795,7 +809,8 @@ def handle_hub_stream(handler: BaseHTTPRequestHandler, device_id: str,
             handler.wfile.flush()
         hello_payload = {"device_id": device_id,
                          "generation": link.generation,
-                         "seq": link.seq}
+                         "seq": link.seq,
+                         "hub_did": _hub_device_did()}
         hello_payload.update(_owner_hello_fields(device_id))
         handler.wfile.write(_fmt_sse(envelope("hello", hello_payload)))
         handler.wfile.flush()

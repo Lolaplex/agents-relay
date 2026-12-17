@@ -497,7 +497,7 @@ def connect_hub(hub_url: str, credential: str, *, label: str = "",
     device_role = str(
         res.get("role")
         or ("ws_member" if res.get("mode") == "ws" else "host"))
-    rows[hub_id] = {
+    row_out = {
         "hub_url": base,
         "device_id": device_id,
         "label": resolved_hub_label,
@@ -505,6 +505,10 @@ def connect_hub(hub_url: str, credential: str, *, label: str = "",
         "last_seq": int(prev_row.get("last_seq") or 0),
         "connected_at": int(time.time()),
     }
+    pinned_hub_did = str(prev_row.get("hub_did") or "").strip()
+    if pinned_hub_did:
+        row_out["hub_did"] = pinned_hub_did
+    rows[hub_id] = row_out
     _store_hubs(rows)
     token = str(res.get("token") or "")
     if token:
@@ -884,6 +888,7 @@ class ChannelClient:
         # fail open for those legacy rows, while newly minted ws_member
         # invite links never volunteer owner-plane identity upstream.
         self.device_role = str(row.get("role") or "host")
+        self.hub_did = str(row.get("hub_did") or "").strip()
         self.last_seq = int(row.get("last_seq") or 0)
         self.cfg = config or RelayConfig.from_env()
         self._outbox: "queue.Queue[dict]" = queue.Queue(maxsize=512)
@@ -919,6 +924,51 @@ class ChannelClient:
                 _store_hubs(rows)
         except Exception:  # noqa: BLE001 - cursor loss only replays the ring
             pass
+
+    def _observe_hub_did(self, raw_did: str) -> str:
+        """TOFU-pin the hub device DID; refuse conflicting identities."""
+        did = str(raw_did or "").strip()
+        current = str(getattr(self, "hub_did", "") or "").strip()
+        if not did.startswith("did:key:z"):
+            return current
+        try:
+            rows = _load_hubs()
+        except Exception as exc:  # noqa: BLE001 - unreadable pinstore means untrusted
+            log.warning(
+                "hub %s: hub_did pin read failed (%s) — refusing hub_did",
+                self.hub_id, exc)
+            return ""
+        raw_row = rows.get(self.hub_id)
+        row = raw_row if isinstance(raw_row, dict) else None
+        file_pin = str((row or {}).get("hub_did") or "").strip()
+        pins = []
+        for pin in (file_pin, current):
+            if pin and pin not in pins:
+                pins.append(pin)
+        conflict = next((pin for pin in pins if pin != did), "")
+        if conflict:
+            log.warning(
+                "hub %s: hub_did mismatch (pinned=%s, got=%s) — refusing to overwrite pin",
+                self.hub_id, conflict, did)
+            return ""
+        if pins:
+            self.hub_did = pins[0]
+            return pins[0]
+        if row is None:
+            log.warning(
+                "hub %s: hub row missing — refusing unpersistable hub_did pin",
+                self.hub_id)
+            return ""
+        row["hub_did"] = did
+        try:
+            _store_hubs(rows)
+        except Exception as exc:  # noqa: BLE001 - unpersisted TOFU is not a pin
+            log.warning(
+                "hub %s: hub_did pin write failed (%s) — refusing hub_did",
+                self.hub_id, exc)
+            return ""
+        self.hub_did = did
+        return did
 
     # -- wire -----------------------------------------------------------
 
@@ -1244,9 +1294,17 @@ class ChannelClient:
                     if kind == "rpc-req":
                         self._safe_call("rpc dispatch", self._dispatch_rpc, msg)
                     elif kind == "hello":
+                        payload = dict(msg.get("payload") or {})
+                        raw_hub_did = payload.get("hub_did")
+                        observed = self._observe_hub_did(raw_hub_did or "")
+                        if raw_hub_did and observed == "":
+                            payload["hub_did"] = ""
+                            payload["hub_did_mismatch"] = True
+                        elif observed:
+                            payload["hub_did"] = observed
                         fn = getattr(self, "on_hello", None)
                         if fn is not None:
-                            self._safe_call("on_hello", fn, msg.get("payload") or {})
+                            self._safe_call("on_hello", fn, payload)
                     elif kind == "op":
                         fn = getattr(self, "on_op", None)
                         if fn is not None:
