@@ -632,7 +632,9 @@ class TestChannelE2E(unittest.TestCase):
     def _wait_connected(self, did: str, timeout: float = 5.0) -> None:
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if channel.hub().is_connected(did):
+            if (channel.hub().is_connected(did)
+                    and self.client is not None
+                    and self.client.stream_connected):
                 return
             time.sleep(0.05)
         self.fail(f"device {did} never connected")
