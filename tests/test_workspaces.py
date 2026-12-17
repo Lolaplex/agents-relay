@@ -437,8 +437,13 @@ class TestWorkspaceRoutes(unittest.TestCase):
         self.assertEqual(resp.status, 200)
         ids = {r["id"] for r in json.loads(resp.read().decode())["sessions"]}
         self.assertEqual(ids, {fresh})
-        # include_empty=1: everything listed
+        # include_empty=1 keeps stale empties visible; internal delegate rows
+        # still require the explicit include_internal escape hatch.
         resp = self.srv.request("GET", base + "/sessions?include_empty=1")
+        self.assertEqual(resp.status, 200)
+        ids = {r["id"] for r in json.loads(resp.read().decode())["sessions"]}
+        self.assertEqual(ids, {fresh, stale})
+        resp = self.srv.request("GET", base + "/sessions?include_empty=1&include_internal=1")
         self.assertEqual(resp.status, 200)
         ids = {r["id"] for r in json.loads(resp.read().decode())["sessions"]}
         self.assertEqual(ids, {fresh, dlg, stale})

@@ -799,6 +799,26 @@ def _approval_binding_kwargs(params: TurnParams) -> dict[str, str]:
     }
 
 
+def _emit_session_changed_event(session: str, workspace: str = "", persona: str = "") -> None:
+    """Completion event for runner.loop and foreign-ACP loop turns."""
+    if not session:
+        return
+    try:
+        from .events import emit_event
+
+        emit_event(
+            "session.changed",
+            {"action": "update", "session": session, "persona": persona},
+            workspace=workspace,
+        )
+    except Exception:  # noqa: BLE001 - event fanout never fails a turn
+        pass
+
+
+def _emit_turn_session_changed(params: TurnParams, session: str) -> None:
+    _emit_session_changed_event(session, params.workspace, params.persona)
+
+
 def run_loop_turn(
     *,
     channel: str,
@@ -885,6 +905,7 @@ def run_loop_turn(
                 env=env,
             )
     parsed = parse_loop_stdout(proc.stdout or "")
+    _emit_turn_session_changed(params, str(parsed.get("session") or ""))
     from .attachments import apply_notes
 
     return LoopTurnResult(
@@ -978,6 +999,8 @@ def _finish_stream(
     meta: dict[str, Any] | None,
     returncode: int,
     stderr_lines: Iterable[str] = (),
+    workspace: str = "",
+    persona: str = "",
 ) -> Iterator[StreamEvent]:
     """Tail delta + attachment notes + trailer — shared by both iterators."""
     marker = LOOP_TRAILER_MARKER
@@ -995,6 +1018,8 @@ def _finish_stream(
             "alias": parsed["alias"],
         }
     yield from _note_deltas(notes, body)
+    _emit_session_changed_event(
+        str(meta.get("session") or ""), workspace=workspace, persona=persona)
     error = _stream_failure_reason(returncode, body, stderr_lines)
     if error:
         yield StreamEvent(type="error", text=error, data={"error": error})
@@ -1094,7 +1119,7 @@ def iter_loop_stream(
                     emitted = len(body)
                     rc = int(proc.wait(timeout=timeout_sec))
                     stderr_thread.join(timeout=1)
-                    yield from _finish_stream(pending, emitted, notes, meta, rc, stderr_lines)
+                    yield from _finish_stream(pending, emitted, notes, meta, rc, stderr_lines, params.workspace, params.persona)
                     return
                 safe = len(pending) - len(marker)
                 if safe > emitted:
@@ -1103,7 +1128,7 @@ def iter_loop_stream(
                     yield StreamEvent(type="delta", text=piece)
             rc = int(proc.wait(timeout=timeout_sec))
             stderr_thread.join(timeout=1)
-            yield from _finish_stream(pending, emitted, notes, None, rc, stderr_lines)
+            yield from _finish_stream(pending, emitted, notes, None, rc, stderr_lines, params.workspace, params.persona)
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -1309,7 +1334,7 @@ def iter_loop_stream_live(
                     emitted = len(body)
                     meta = _parse_trailer(trailer_part)
                     rc = proc.wait(timeout=5) if proc.poll() is None else int(proc.returncode or 0)
-                    yield from _finish_stream(pending, emitted, notes, meta, rc, stderr_lines)
+                    yield from _finish_stream(pending, emitted, notes, meta, rc, stderr_lines, params.workspace, params.persona)
                     return
                 safe = len(pending) - len(marker)
                 if safe > emitted:
@@ -1321,7 +1346,7 @@ def iter_loop_stream_live(
                     yield StreamEvent(type="delta", text=piece)
 
             rc = proc.wait(timeout=5) if proc.poll() is None else int(proc.returncode or 0)
-            yield from _finish_stream(pending, emitted, notes, None, rc, stderr_lines)
+            yield from _finish_stream(pending, emitted, notes, None, rc, stderr_lines, params.workspace, params.persona)
         finally:
             if proc.poll() is None:
                 _kill()

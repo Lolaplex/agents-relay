@@ -1304,9 +1304,47 @@ def set_session_title(ws: Workspace, session_id: str, title: str) -> bool:
     return True
 
 
+def _delegate_session_row(row: dict, overlay: dict | None = None) -> bool:
+    sid = str((row or {}).get("id") or "")
+    meta = (overlay or {}).get(sid)
+    meta = meta if isinstance(meta, dict) else {}
+    return (
+        str((row or {}).get("channel") or "") == "delegate"
+        or str((row or {}).get("origin_channel") or "") == "delegate"
+        or str(meta.get("channel") or "") == "delegate"
+        or str(meta.get("origin_channel") or "") == "delegate"
+        or sid.startswith("ses_dlg_")
+    )
+
+
+def _session_file_channel_meta(ws: Workspace, persona: str = "") -> dict[str, dict]:
+    """Channel markers straight from session JSON files.
+
+    agents-traces' typed SessionRecord drops portable extension fields such
+    as origin_channel; delegate filtering must happen before display overlay
+    normalization, so read those two small fields directly.
+    """
+    root = Path(ws.personas)
+    dirs = [root / persona] if persona else [p for p in root.iterdir() if p.is_dir()] if root.is_dir() else []
+    out: dict[str, dict] = {}
+    for pdir in dirs:
+        sdir = pdir / "sessions"
+        if not sdir.is_dir():
+            continue
+        for path in sdir.glob("*.json"):
+            row = _read_json_object(path)
+            sid = str(row.get("id") or path.stem)
+            out[sid] = {
+                "channel": str(row.get("channel") or ""),
+                "origin_channel": str(row.get("origin_channel") or ""),
+            }
+    return out
+
+
 def list_sessions(ws: Workspace, persona: str = "", user: str = "",
                   include_empty: bool = False,
-                  empty_grace_sec: int = 900) -> list[dict]:
+                  empty_grace_sec: int = 900,
+                  include_internal: bool = False) -> list[dict]:
     try:
         store = _session_store(ws)
     except RuntimeError:
@@ -1326,10 +1364,23 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
     dead = synced.get("dead") or set()
     if dead:
         rows = [r for r in rows if str(r.get("id") or "") not in dead]
+    overlay = _read_session_meta(ws)
+    delegate_marks = _session_file_channel_meta(ws, persona)
+    for sid, meta in overlay.items():
+        if isinstance(meta, dict):
+            merged = delegate_marks.setdefault(sid, {})
+            for key in ("channel", "origin_channel"):
+                value = str(meta.get(key) or "")
+                if value:
+                    merged[key] = value
+    # Delegate ids are captured before filtering so a dropped local row
+    # cannot resurrect through the synced extras union either.
+    delegate_ids = {str(r.get("id") or "") for r in rows
+                    if _delegate_session_row(r, delegate_marks)}
+    if not include_internal:
+        rows = [r for r in rows if not _delegate_session_row(r, delegate_marks)]
     # Delegate-channel worker records dropped by the grace filter must
     # not resurrect via the synced extras union either (agents-relay#45).
-    delegate_ids = {str(r.get("id") or "") for r in rows
-                    if str(r.get("channel") or "") == "delegate"}
     want = {str(r.get("id") or "") for r in rows} - {""}
     # One pass over the trace store: first user message per session becomes
     # the sidebar title, so clients need no per-session history fetch.
@@ -1413,7 +1464,7 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
             rid = str(r.get("id") or "")
             # delegate rows stay dropped even when the synced
             # projection still holds their msgs (agents-relay#45)
-            if str(r.get("channel") or "") == "delegate":
+            if not include_internal and _delegate_session_row(r, delegate_marks):
                 continue
             if rid in live_synced:
                 kept.append(r)
@@ -1441,6 +1492,12 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
             reverse=True):
         if sid in have or sid in delegate_ids:
             continue
+        if not include_internal and (
+            sid.startswith("ses_dlg_")
+            or str(meta.get("channel") or "") == "delegate"
+            or str(meta.get("origin_channel") or "") == "delegate"
+        ):
+            continue
         mu = str(meta.get("user") or "")
         # under a user= filter an unstamped synced row leaks — its owner
         # is unknown, so it must not surface (agents-relay#45)
@@ -1450,7 +1507,6 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
         if persona and row["persona"] != persona:
             continue
         extras.append(row)
-    overlay = _read_session_meta(ws)
     out = [_apply_session_overlay(ws, dict(row), overlay) for row in rows + extras]
     out.sort(
         key=lambda r: str(r.get("last_active") or r.get("created_at") or ""),
