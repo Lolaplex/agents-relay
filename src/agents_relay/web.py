@@ -969,7 +969,18 @@ def _event_payload(entry: dict[str, Any], event: Any) -> dict[str, Any] | None:
             "type": "tool_start",
             "id": str(d.get("id") or ""),
             "tool": str(d.get("tool") or ""),
+            "title": str(d.get("title") or ""),
             "args_preview": str(d.get("args_preview") or ""),
+        }
+    if event.type == "tool_progress":
+        d = getattr(event, "data", None) or {}
+        return {
+            "type": "tool_progress",
+            "id": str(d.get("id") or ""),
+            "tool": str(d.get("tool") or ""),
+            "title": str(d.get("title") or ""),
+            "status": str(d.get("status") or ""),
+            "result_preview": str(d.get("result_preview") or ""),
         }
     if event.type == "tool_end":
         d = getattr(event, "data", None) or {}
@@ -977,6 +988,7 @@ def _event_payload(entry: dict[str, Any], event: Any) -> dict[str, Any] | None:
             "type": "tool_end",
             "id": str(d.get("id") or ""),
             "tool": str(d.get("tool") or ""),
+            "title": str(d.get("title") or ""),
             "ok": bool(d.get("ok", True)),
             "duration_ms": d.get("duration_ms"),
             "result_preview": str(d.get("result_preview") or ""),
@@ -1061,6 +1073,8 @@ def _event_payload(entry: dict[str, Any], event: Any) -> dict[str, Any] | None:
         error = str(d.get("error") or "")
         if error:
             payload["error"] = error
+        if d.get("interrupted") is True:
+            payload["interrupted"] = True
         ws_ref = str((entry.get("meta") or {}).get("workspace") or "")
         if ws_ref and isinstance(d.get("artifacts"), list):
             from .artifacts import sanitize_artifact_refs

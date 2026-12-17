@@ -79,4 +79,5 @@ cached in `<state>/acp_models/<name>.json` (24 h, `?refresh=1` re-probes).
 
 Env: `AGENTS_ACP_CMD` (required for acp-run), `AGENTS_ACP_API_KEY`,
 `AGENTS_ACP_CMD_<NAME>` (per-provider command, `acp.devin` → `AGENTS_ACP_CMD_DEVIN`),
-`AGENTS_ACP_NAME` (provider name pin).
+`AGENTS_ACP_NAME` (provider name pin), `AGENTS_ACP_TIMEOUT_SEC`
+(progress-resetting idle watchdog, default 900).

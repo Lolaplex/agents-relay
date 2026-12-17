@@ -20,7 +20,7 @@ from .config import RelayConfig
 LOOP_TRAILER_MARKER = "---agents-loop-trailer---"
 SIDEBAND_PREFIX = "__KLANKER_EVT__ "
 STRUCTURED_EVENT_TYPES = frozenset({
-    "thought", "tool_start", "tool_end", "usage", "tier",
+    "thought", "tool_start", "tool_progress", "tool_end", "usage", "tier",
     "artifact", "artifacts",
 })
 TURN_MODES = frozenset({"auto", "fast", "agent", "deep"})
@@ -60,6 +60,49 @@ def _decode(dec, data) -> str:
 
 def _utf8_decoder():
     return codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+
+def _trailer_safe_length(text: str, marker: str = LOOP_TRAILER_MARKER) -> int:
+    """Length safe to emit without leaking a partially arrived trailer marker.
+
+    Withholding ``len(marker)`` bytes freezes the tail of a partial model
+    sentence whenever the child switches to a long tool call. Only a suffix
+    that is itself a prefix of the marker needs withholding.
+    """
+    if not text:
+        return 0
+    longest = min(len(text), len(marker) - 1)
+    for size in range(longest, 0, -1):
+        if text.endswith(marker[:size]):
+            return len(text) - size
+    return len(text)
+
+
+def _positive_seconds(raw: str, default: float) -> float:
+    try:
+        value = float(str(raw or "").strip())
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+def _acp_idle_timeout_sec(default: float = 900.0) -> float:
+    raw = (
+        os.environ.get("AGENTS_ACP_TIMEOUT_SEC", "").strip()
+        or os.environ.get("AGENTS_RELAY_TURN_TIMEOUT", "").strip()
+    )
+    return _positive_seconds(raw, default)
+
+
+def _is_acp_run_argv(argv: list[str]) -> bool:
+    items = [str(part) for part in argv]
+    return any(
+        items[idx] == "-m"
+        and idx + 2 < len(items)
+        and items[idx + 1] == "agents_relay"
+        and items[idx + 2] == "acp-run"
+        for idx in range(len(items) - 2)
+    )
 
 
 @dataclass
@@ -882,6 +925,14 @@ def run_loop_turn(
     if interrupt_file:
         extra["AGENTS_INTERRUPT_FILE"] = interrupt_file
     argv = build_loop_argv(params, cfg)
+    acp_turn = _is_acp_run_argv(argv)
+    run_timeout = timeout_sec
+    if acp_turn:
+        acp_idle = _acp_idle_timeout_sec(float(timeout_sec or 900))
+        extra["AGENTS_ACP_TIMEOUT_SEC"] = f"{acp_idle:g}"
+        # acp-run owns a progress-resetting idle watchdog. A fixed outer wall
+        # clock here would still kill an active research turn mid-stream.
+        run_timeout = 0
     ttl_sec = max(float(timeout_sec or 0), 300.0) + 60.0 if timeout_sec and timeout_sec > 0 else 3600.0
     with turn_approval_env(
         params.workspace,
@@ -894,13 +945,13 @@ def run_loop_turn(
         if ws is not None:
             from agents_workspace.runtime import run as ws_run
 
-            proc = ws_run(ws, argv, env, capture=True, timeout=timeout_sec)
+            proc = ws_run(ws, argv, env, capture=True, timeout=int(run_timeout or 0))
         else:
             proc = subprocess.run(
                 argv,
                 capture_output=True,
                 encoding="utf-8", errors="replace",
-                timeout=timeout_sec,
+                timeout=run_timeout or None,
                 shell=False,
                 env=env,
             )
@@ -1020,12 +1071,14 @@ def _finish_stream(
     yield from _note_deltas(notes, body)
     _emit_session_changed_event(
         str(meta.get("session") or ""), workspace=workspace, persona=persona)
-    error = _stream_failure_reason(returncode, body, stderr_lines)
+    error = str(meta.get("error") or "") or _stream_failure_reason(returncode, body, stderr_lines)
     if error:
         yield StreamEvent(type="error", text=error, data={"error": error})
     trailer_data: dict[str, Any] = {}
     if error:
         trailer_data["error"] = error
+    if meta.get("interrupted") is True:
+        trailer_data["interrupted"] = True
     if isinstance(meta.get("reactions"), list):
         trailer_data["reactions"] = [row for row in meta["reactions"] if isinstance(row, dict)]
     if isinstance(meta.get("artifacts"), list):
@@ -1121,7 +1174,7 @@ def iter_loop_stream(
                     stderr_thread.join(timeout=1)
                     yield from _finish_stream(pending, emitted, notes, meta, rc, stderr_lines, params.workspace, params.persona)
                     return
-                safe = len(pending) - len(marker)
+                safe = _trailer_safe_length(pending, marker)
                 if safe > emitted:
                     piece = pending[emitted:safe]
                     emitted = safe
@@ -1174,15 +1227,21 @@ def iter_loop_stream_live(
     process tree, which is what a browser stop button needs.
 
     The wall-clock cap is the whole turn (spawn to trailer), not one tool call.
-    ``AGENTS_RELAY_TURN_TIMEOUT`` overrides the 900s default.
+    ``AGENTS_RELAY_TURN_TIMEOUT`` overrides the 900s default. ACP turns use
+    that value (or ``AGENTS_ACP_TIMEOUT_SEC``) as a progress-resetting idle
+    watchdog instead, because one research turn can legitimately exceed the
+    wall-clock cap while still streaming updates.
     """
-    try:
-        timeout_sec = int(os.environ.get("AGENTS_RELAY_TURN_TIMEOUT", "") or timeout_sec)
-    except ValueError:
-        pass
+    timeout_sec = _positive_seconds(
+        os.environ.get("AGENTS_RELAY_TURN_TIMEOUT", ""), float(timeout_sec or 900)
+    )
     cfg = config or RelayConfig.from_env()
     params, notes, extra = prepare_loop(params, cfg)
     argv = build_loop_argv(replace(params, deliver="stream"), cfg)
+    acp_turn = _is_acp_run_argv(argv)
+    if acp_turn:
+        timeout_sec = _acp_idle_timeout_sec(timeout_sec)
+        extra["AGENTS_ACP_TIMEOUT_SEC"] = f"{timeout_sec:g}"
     ttl_sec = max(float(timeout_sec or 0), 300.0) + 60.0 if timeout_sec and timeout_sec > 0 else 3600.0
     with turn_approval_env(
         params.workspace,
@@ -1250,9 +1309,15 @@ def iter_loop_stream_live(
         emitted = 0
         out_eof = False
         err_eof = False
-        deadline = time.monotonic() + max(1, int(timeout_sec))
+        started = time.monotonic()
+        deadline = started + max(1.0, float(timeout_sec))
+        # The acp-run child applies its own exact idle timeout after the ACP
+        # handshake. The parent watchdog is a slightly later backstop in case
+        # the child itself wedges; every stdout/stderr progress byte resets it.
+        acp_idle_sec = float(timeout_sec) + 5.0
+        last_progress = started
         outbuf = ""
-        last_emit = time.monotonic()
+        last_emit = started
 
         def _kill() -> None:
             from .jobs import kill_process_tree
@@ -1265,11 +1330,26 @@ def iter_loop_stream_live(
                 if cancel is not None and cancel.is_set():
                     _kill()
                     return
-                if time.monotonic() > deadline:
+                now = time.monotonic()
+                timed_out = (
+                    now - last_progress > acp_idle_sec
+                    if acp_turn
+                    else now > deadline
+                )
+                if timed_out:
                     _kill()
                     from .attachments import apply_notes
 
-                    yield StreamEvent(type="error", text=apply_notes("Turn timed out.", notes))
+                    body = pending.partition(marker)[0] if marker in pending else pending
+                    tail = outbuf + body[emitted:]
+                    outbuf = ""
+                    if tail:
+                        yield StreamEvent(type="delta", text=tail)
+                    if acp_turn:
+                        text = f"Turn timed out after {timeout_sec:g}s without progress."
+                    else:
+                        text = "Turn timed out."
+                    yield StreamEvent(type="error", text=apply_notes(text, notes), data={"error": "timeout"})
                     return
                 try:
                     tag, data = events.get(timeout=_BATCH_WAIT)
@@ -1287,6 +1367,8 @@ def iter_loop_stream_live(
                         break
                     continue
 
+                if tag in ("out", "err") and data:
+                    last_progress = time.monotonic()
                 if tag == "err":
                     if outbuf:
                         piece, outbuf = outbuf, ""
@@ -1336,7 +1418,7 @@ def iter_loop_stream_live(
                     rc = proc.wait(timeout=5) if proc.poll() is None else int(proc.returncode or 0)
                     yield from _finish_stream(pending, emitted, notes, meta, rc, stderr_lines, params.workspace, params.persona)
                     return
-                safe = len(pending) - len(marker)
+                safe = _trailer_safe_length(pending, marker)
                 if safe > emitted:
                     outbuf += pending[emitted:safe]
                     emitted = safe
