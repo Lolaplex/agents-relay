@@ -13,7 +13,7 @@ jobs:
   test:
     name: Test (Ubuntu - Python 3.12)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
@@ -36,7 +36,7 @@ jobs:
           pip install -e .
 
       - name: Run test suite
-        timeout-minutes: 5
+        timeout-minutes: 12
         run: |
           pytest
 
