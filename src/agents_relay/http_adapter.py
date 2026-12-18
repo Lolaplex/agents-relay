@@ -7498,6 +7498,14 @@ def serve_http(
         ensure_device_key()
     except Exception as exc:  # noqa: BLE001
         log.warning("device key ensure failed (DID grace continues): %s", exc)
+    try:
+        from .web import reconcile_runs_on_boot
+
+        reattached_runs = reconcile_runs_on_boot(effective_cfg)
+        if reattached_runs:
+            log.info("reattached %d detached run(s)", len(reattached_runs))
+    except Exception as exc:  # noqa: BLE001 - reconciliation never blocks boot
+        log.warning("run supervisor reconciliation failed: %s", exc)
     boot_env = dict(os.environ)
     if on_bound is not None:
         on_bound()

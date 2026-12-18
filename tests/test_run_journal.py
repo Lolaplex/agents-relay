@@ -56,6 +56,20 @@ def test_journal_restart_persists_and_continues_monotonic_seq(tmp_path):
     restarted.close()
 
 
+def test_journal_first_append_rescans_externally_extended_tail(tmp_path):
+    writer = RunJournal(tmp_path)
+    reader = RunJournal(tmp_path)
+    assert reader.latest_seq("run-shared") == 0
+    writer.append("run-shared", "delta", {"index": 0})
+    writer.append("run-shared", "delta", {"index": 1})
+
+    assert reader.latest_seq("run-shared") == 2
+    assert reader.append("run-shared", "run_orphaned", {"type": "run_orphaned"}) == 3
+
+    writer.close()
+    reader.close()
+
+
 def _cfg(**overrides) -> RelayConfig:
     base = dict(
         loop_cmd=("python", "-c", "print('skip')"),
