@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import RelayConfig
+from .run_journal import RunJournal
 from .turn import TurnParams, iter_loop_stream_live, turn_directive_error
 
 log = logging.getLogger("agents_relay.web")
@@ -65,18 +66,21 @@ run_done_hook = None
 # running turn or the SSE steer signal.
 steer_record_hook = None
 
-# Event buffer cap per run: deltas are small but long turns are not bounded;
-# an attach that starts mid-run replays only the tail. Trailer/start/meta are
-# always kept (replayed first, marked replayed).
-_RUN_EVENT_CAP = 2000
-
-
+# Run events are durable first: the journal write happens inside the publish
+# critical section, so followers can coordinate replay-then-tail without a
+# lost-notification race. The in-memory mirror stays only for legacy embedders
+# and introspection; it has no 2000-event truncation cap.
 def _new_run_entry() -> dict[str, Any]:
     return {
         "cancel": threading.Event(),
         "cond": threading.Condition(),
         "meta": {},
         "events": [],
+        "event_seqs": [],
+        "next_seq": 0,
+        "version": 0,
+        "run_id": "",
+        "journal": None,
         "steer_queue": [],
         "done": False,
         "started_at": time.time(),
@@ -87,11 +91,16 @@ def _new_run_entry() -> dict[str, Any]:
 def _publish(entry: dict[str, Any], payload: dict[str, Any]) -> None:
     cond = entry["cond"]
     with cond:
-        events = entry["events"]
-        events.append(payload)
-        if len(events) > _RUN_EVENT_CAP:
-            keep = [e for e in events[:8] if e.get("type") in ("start", "meta")]
-            events[:] = keep + events[-(_RUN_EVENT_CAP - len(keep)) :]
+        journal = entry.get("journal")
+        run_id = str(entry.get("run_id") or payload.get("run") or "")
+        if journal is not None and run_id:
+            seq = journal.append(run_id, str(payload.get("type") or "event"), payload)
+        else:
+            seq = int(entry.get("next_seq") or 0) + 1
+            entry["next_seq"] = seq
+        entry["events"].append(payload)
+        entry.setdefault("event_seqs", []).append(seq)
+        entry["version"] = int(entry.get("version") or 0) + 1
         cond.notify_all()
 
 
@@ -292,10 +301,14 @@ def disconnect_stream_tag(tag: str) -> int:
 
 def handle_runs_attach(handler: BaseHTTPRequestHandler, query: dict[str, Any],
                        *, tag: str = "") -> None:
-    """SSE attach to a running turn: replay buffered events, then live fan-out.
+    """SSE attach to a running turn: replay durable events, then live fan-out.
 
     ``tag`` binds the attach to a caller identity (device id) so
     revocation can tear it down (agents-relay#44)."""
+    cursor, cursor_error = _sse_cursor(handler, query)
+    if cursor_error:
+        handler._write_json({"ok": False, "error": cursor_error}, 400)  # type: ignore[attr-defined]
+        return
     run_id, entry = _find_run(
         run=str(query.get("run") or "").strip(),
         session=str(query.get("session") or "").strip(),
@@ -312,35 +325,16 @@ def handle_runs_attach(handler: BaseHTTPRequestHandler, query: dict[str, Any],
     handler.send_header("X-Accel-Buffering", "no")
     handler.end_headers()
 
-    index = 0
     cond = entry["cond"]
     cancel = threading.Event()
     register_stream_tag(tag, cancel, cond)
     try:
-        handler.wfile.write(_sse({"type": "attach", "run": run_id, "meta": entry.get("meta") or {}}))
+        handler.wfile.write(_sse(
+            {"type": "attach", "run": run_id, "meta": entry.get("meta") or {}},
+            seq=cursor,
+        ))
         handler.wfile.flush()
-        while not cancel.is_set():
-            ping = False
-            with cond:
-                pending = entry["events"][index:]
-                index = len(entry["events"])
-                if not pending and not entry["done"] and not cancel.is_set():
-                    cond.wait(timeout=15.0)
-                    pending = entry["events"][index:]
-                    index = len(entry["events"])
-                    ping = not pending and not entry["done"]
-                finished = entry["done"] and index >= len(entry["events"])
-            if cancel.is_set():
-                break
-            if ping:
-                handler.wfile.write(b": ping\n\n")
-                handler.wfile.flush()
-                continue
-            for payload in pending:
-                handler.wfile.write(_sse(payload))
-                handler.wfile.flush()
-            if finished:
-                break
+        _follow_entry(handler, entry, after_seq=cursor, cancel=cancel)
     except (BrokenPipeError, ConnectionResetError):
         log.info("attached client disconnected (run %s)", run_id)
     finally:
@@ -788,8 +782,29 @@ def serve_static(handler: BaseHTTPRequestHandler, path: str) -> bool:
 # --- chat -----------------------------------------------------------------
 
 
-def _sse(payload: dict[str, Any]) -> bytes:
-    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+def _sse(payload: dict[str, Any], seq: int | None = None) -> bytes:
+    lines: list[str] = []
+    if seq is not None:
+        lines.append(f"id: {int(seq)}")
+    lines.append(f"data: {json.dumps(payload, ensure_ascii=False)}")
+    return ("\n".join(lines) + "\n\n").encode("utf-8")
+
+
+def _sse_cursor(handler: BaseHTTPRequestHandler, query: dict[str, Any] | None = None) -> tuple[int, str]:
+    """Resume cursor from explicit ``after_seq`` or the SSE Last-Event-ID header."""
+    raw = str((query or {}).get("after_seq") or "").strip()
+    if not raw:
+        headers = getattr(handler, "headers", {})
+        raw = str(headers.get("Last-Event-ID") or "").strip()
+    if not raw:
+        return 0, ""
+    try:
+        cursor = int(raw)
+    except (TypeError, ValueError):
+        return 0, "after_seq must be a non-negative integer"
+    if cursor < 0:
+        return 0, "after_seq must be a non-negative integer"
+    return cursor, ""
 
 
 def _status_text(raw: str) -> str:
@@ -809,10 +824,19 @@ def _status_text(raw: str) -> str:
     return line
 
 
-def handle_chat_stream(handler: BaseHTTPRequestHandler, body: dict) -> bool:
+def handle_chat_stream(
+    handler: BaseHTTPRequestHandler,
+    body: dict,
+    *,
+    query: dict[str, Any] | None = None,
+) -> bool:
     """Start-or-follow the run and stream SSE; returns True when a turn
     is (or stays) running — False on a validation 400 so lease holders
     can release (agents-relay#44)."""
+    cursor, cursor_error = _sse_cursor(handler, query)
+    if cursor_error:
+        handler._write_json({"ok": False, "error": cursor_error}, 400)  # type: ignore[attr-defined]
+        return False
     config = handler._cfg()  # type: ignore[attr-defined]
     directive_error = turn_directive_error(body)
     if directive_error:
@@ -832,7 +856,7 @@ def handle_chat_stream(handler: BaseHTTPRequestHandler, body: dict) -> bool:
         # never start a second turn -- follow the one already running.
         _send_sse_headers(handler)
         try:
-            _follow_entry(handler, existing)
+            _follow_entry(handler, existing, after_seq=cursor)
         except (BrokenPipeError, ConnectionResetError, OSError):
             log.info("web stream client disconnected (run %s)", run)
         return True
@@ -922,6 +946,13 @@ def handle_chat_stream(handler: BaseHTTPRequestHandler, body: dict) -> bool:
     # the reader only -- the turn keeps running, stays listed in _ACTIVE
     # until its process ends, and can be re-attached. Only
     # POST /v1/chat/stop cancels.
+    entry["run_id"] = run
+    entry["journal"] = RunJournal(state_dir / "runs")
+    try:
+        entry["journal"].mark_active(run)
+    except ValueError as exc:
+        handler._write_json({"ok": False, "error": str(exc)}, 400)  # type: ignore[attr-defined]
+        return False
     with _ACTIVE_LOCK:
         _ACTIVE[run] = entry  # registered only once the turn really starts
     # Optional host-app execution seam.  The relay owns the wire/registry
@@ -937,7 +968,7 @@ def handle_chat_stream(handler: BaseHTTPRequestHandler, body: dict) -> bool:
     _send_sse_headers(handler)
 
     try:
-        _follow_entry(handler, entry)
+        _follow_entry(handler, entry, after_seq=cursor)
     except (BrokenPipeError, ConnectionResetError, OSError):
         log.info("web stream client disconnected (run %s); turn continues", run)
     return True
@@ -1095,6 +1126,8 @@ def _drive_run(run: str, entry: dict[str, Any], params: Any, config: Any) -> Non
     """
     saw_output = False
     saw_terminal = False
+    if not str(entry.get("run_id") or ""):
+        entry["run_id"] = run
     try:
         _publish(entry, {"type": "start", "run": run})
         for note in entry.pop("pending_notes", []) or []:
@@ -1118,6 +1151,9 @@ def _drive_run(run: str, entry: dict[str, Any], params: Any, config: Any) -> Non
             entry["done_at"] = time.monotonic()
             entry["finished_at"] = time.time()
             entry["cond"].notify_all()
+        journal = entry.get("journal")
+        if journal is not None and str(entry.get("run_id") or ""):
+            journal.mark_done(str(entry.get("run_id") or ""))
         steer_raw = str(entry.get("steer_path") or "")
         if steer_raw:
             steer_path = Path(steer_raw)
@@ -1166,26 +1202,83 @@ def _schedule_reap(run: str, entry: dict[str, Any]) -> None:
     timer.start()
 
 
-def _follow_entry(handler: BaseHTTPRequestHandler, entry: dict[str, Any], index: int = 0) -> None:
-    """Write every published payload of ``entry`` to the client until done."""
+def _follow_entry(
+    handler: BaseHTTPRequestHandler,
+    entry: dict[str, Any],
+    index: int = 0,
+    *,
+    after_seq: int = 0,
+    cancel: threading.Event | None = None,
+) -> None:
+    """Write published payloads to the client until done, resuming by seq."""
     cond = entry["cond"]
-    while True:
+    journal = entry.get("journal")
+    run_id = str(entry.get("run_id") or "")
+    if journal is not None and run_id:
+        cursor = max(0, int(after_seq or 0))
+        while cancel is None or not cancel.is_set():
+            with cond:
+                version = int(entry.get("version") or 0)
+                done_before_read = bool(entry.get("done"))
+            rows = journal.read_after(run_id, cursor)
+            if rows:
+                for row in rows:
+                    try:
+                        seq = int(row.get("seq") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    payload = row.get("data")
+                    if not isinstance(payload, dict):
+                        payload = {
+                            "type": str(row.get("event") or "event"),
+                            "data": payload,
+                        }
+                    handler.wfile.write(_sse(payload, seq=seq))
+                    handler.wfile.flush()
+                    cursor = max(cursor, seq)
+                continue
+            if done_before_read:
+                break
+            ping = False
+            with cond:
+                if cancel is not None and cancel.is_set():
+                    break
+                if not entry["done"] and int(entry.get("version") or 0) == version:
+                    cond.wait(timeout=_KEEPALIVE_WAIT_SEC)
+                    ping = (
+                        int(entry.get("version") or 0) == version
+                        and not entry["done"]
+                        and (cancel is None or not cancel.is_set())
+                    )
+            if ping:
+                handler.wfile.write(b": ping\n\n")
+                handler.wfile.flush()
+        return
+
+    index = max(index, max(0, int(after_seq or 0)))
+    while cancel is None or not cancel.is_set():
         ping = False
         with cond:
             pending = entry["events"][index:]
-            index = len(entry["events"])
-            if not pending and not entry["done"]:
+            index = max(index, len(entry["events"]))
+            if not pending and not entry["done"] and (cancel is None or not cancel.is_set()):
                 cond.wait(timeout=_KEEPALIVE_WAIT_SEC)
                 pending = entry["events"][index:]
-                index = len(entry["events"])
+                index = max(index, len(entry["events"]))
                 ping = not pending and not entry["done"]
             finished = entry["done"] and index >= len(entry["events"])
+        if cancel is not None and cancel.is_set():
+            break
         if ping:
             handler.wfile.write(b": ping\n\n")
             handler.wfile.flush()
             continue
-        for payload in pending:
-            handler.wfile.write(_sse(payload))
+        seqs = entry.get("event_seqs") or []
+        base = index - len(pending)
+        for offset, payload in enumerate(pending):
+            pos = base + offset
+            seq = seqs[pos] if 0 <= pos < len(seqs) else pos + 1
+            handler.wfile.write(_sse(payload, seq=seq))
             handler.wfile.flush()
         if finished:
             break

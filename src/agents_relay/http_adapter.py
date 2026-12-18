@@ -4294,7 +4294,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             started = False
             try:
-                started = bool(handle_chat_stream(self, body))
+                started = bool(handle_chat_stream(self, body, query=query_params))
             finally:
                 # A validation 400 after acquire must not pin the
                 # (ws, session) run lock forever (agents-relay#44).
