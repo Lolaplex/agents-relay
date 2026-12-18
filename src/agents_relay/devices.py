@@ -9,6 +9,7 @@ the one-time redeem response.
 
 from __future__ import annotations
 
+import copy
 import re
 import secrets
 import threading
@@ -56,13 +57,8 @@ _cache: dict = {"key": "", "mtime_ns": -2, "rows": {}}
 
 
 def _copy_rows(rows: dict) -> dict:
-    """Deep copy — the allowlist list must never be shared by reference."""
-    return {
-        k: {**v,
-            "allowlist": list(v.get("allowlist") or []),
-            "revoked_keys": list(v.get("revoked_keys") or [])}
-        for k, v in rows.items()
-    }
+    """Deep copy — nested key/attestation metadata is never shared by reference."""
+    return copy.deepcopy(rows)
 
 
 def load_devices() -> dict:
@@ -94,7 +90,7 @@ def load_devices() -> dict:
             for did, meta in rows.items():
                 if not isinstance(meta, dict):
                     continue
-                out[did] = {
+                row = {
                     "label": str(meta.get("label") or ""),
                     "host_id": str(meta.get("host_id") or ""),
                     "role": str(meta.get("role") or "host"),
@@ -106,6 +102,10 @@ def load_devices() -> dict:
                     "pubkey_did": str(meta.get("pubkey_did") or ""),
                     "revoked_keys": list(meta.get("revoked_keys") or []),
                 }
+                attestation = meta.get("operates_attestation")
+                if isinstance(attestation, dict):
+                    row["operates_attestation"] = copy.deepcopy(attestation)
+                out[did] = row
         _cache["mtime_ns"] = mtime
         _cache["rows"] = out
         return _copy_rows(out)
@@ -168,6 +168,75 @@ def all_revoked_keys() -> set:
     return out
 
 
+def _owner_operates_slug(host) -> str:
+    """Existing local owner-user key slug, else the existing host device key."""
+    try:
+        from agents_keys.store import key_path
+
+        from .devicekeys import DEVICE_KEY_SLUG, user_key_slug
+    except Exception:  # noqa: BLE001 - key discovery is best-effort only
+        return ""
+
+    owner_fn = getattr(host, "owner_user_id", None)
+    uid = ""
+    if callable(owner_fn):
+        try:
+            uid = str(owner_fn(create=False) or "").strip()
+        except Exception:  # noqa: BLE001 - owner lookup never blocks device fallback
+            uid = ""
+    if uid:
+        try:
+            slug = user_key_slug(uid)
+            if key_path(slug).is_file():
+                return slug
+        except Exception:  # noqa: BLE001 - malformed owner ids never mint/attest
+            pass
+    try:
+        if key_path(DEVICE_KEY_SLUG).is_file():
+            return DEVICE_KEY_SLUG
+    except Exception:  # noqa: BLE001 - key discovery is best-effort only
+        pass
+    return ""
+
+
+def _mint_operates_for_device(device_id: str, pubkey_did: str) -> dict | None:
+    """Best-effort local owner attestation; pairing/registration never fails."""
+    import logging
+
+    try:
+        from agents_workspace import Host
+
+        from .attestation import mint_operates_attestation
+
+        host = Host.from_env()
+        slug = _owner_operates_slug(host)
+        if not slug:
+            return None
+        return mint_operates_attestation(
+            slug,
+            pubkey_did,
+            value=f"device:{device_id}",
+        )
+    except Exception as exc:  # noqa: BLE001 - attestation is additive metadata
+        logging.getLogger("agents_relay.devices").warning(
+            "operates attestation mint failed for %s (device registration continues): %s",
+            device_id, exc)
+        return None
+
+
+def _refresh_operates_attestation(meta: dict, device_id: str) -> None:
+    if str(meta.get("role") or "host") != "host":
+        return
+    pubkey = str(meta.get("pubkey_did") or "")
+    if not pubkey:
+        return
+    doc = _mint_operates_for_device(device_id, pubkey)
+    if isinstance(doc, dict):
+        meta["operates_attestation"] = doc
+    else:
+        meta.pop("operates_attestation", None)
+
+
 def apply_device_key(device_id: str, pubkey_did: str) -> str:
     """DID wave D1/D2 key registry transitions for ``pubkey_did``.
 
@@ -192,9 +261,16 @@ def apply_device_key(device_id: str, pubkey_did: str) -> str:
             return ""
         current = str(meta.get("pubkey_did") or "")
         if current == new_key:
+            if (str(meta.get("role") or "host") == "host"
+                    and not isinstance(meta.get("operates_attestation"), dict)):
+                _refresh_operates_attestation(meta, did)
+                if isinstance(meta.get("operates_attestation"), dict):
+                    rows[did] = meta
+                    _store(rows)
             return "unchanged"
         if not current:
             meta["pubkey_did"] = new_key
+            _refresh_operates_attestation(meta, did)
             rows[did] = meta
             _store(rows)
             log.warning(
@@ -206,6 +282,7 @@ def apply_device_key(device_id: str, pubkey_did: str) -> str:
             revoked.append(current)
         meta["pubkey_did"] = new_key
         meta["revoked_keys"] = revoked
+        _refresh_operates_attestation(meta, did)
         rows[did] = meta
         _store(rows)
         log.warning(
@@ -240,16 +317,19 @@ def mint_device(device_id: str = "", *, label: str = "", host_id: str = "",
         prev = rows.get(did) or {}
         token = secrets.token_urlsafe(24)
         _write_secret(did, token)
-        rows[did] = {
-        "label": label or prev.get("label") or did,
-        "host_id": host_id or prev.get("host_id") or "",
-        "role": role or prev.get("role") or "host",
-        "created_at": prev.get("created_at") or int(time.time()),
-        "last_seen": 0,
+        row = {
+            "label": label or prev.get("label") or did,
+            "host_id": host_id or prev.get("host_id") or "",
+            "role": role or prev.get("role") or "host",
+            "created_at": prev.get("created_at") or int(time.time()),
+            "last_seen": 0,
             "allowlist": allowlist if allowlist is not None else prev.get("allowlist", []),
             "pubkey_did": str(prev.get("pubkey_did") or ""),
             "revoked_keys": list(prev.get("revoked_keys") or []),
         }
+        if isinstance(prev.get("operates_attestation"), dict):
+            row["operates_attestation"] = copy.deepcopy(prev["operates_attestation"])
+        rows[did] = row
         _store(rows)
     if pubkey_did:
         apply_device_key(did, pubkey_did)
@@ -286,6 +366,31 @@ def update_device(device_id: str, *, label: str = "", host_id: str = "",
         rows[did] = meta
         _store(rows)
         return {**meta, "allowlist": list(next_allowlist)}
+
+
+def verify_device_operates(
+    device_id: str,
+    *,
+    expected_owner_did: str = "",
+) -> tuple[bool, str]:
+    """Verify the stored owner-operates-device attestation for one row."""
+    did = (device_id or "").strip()
+    meta = load_devices().get(did)
+    if meta is None:
+        return (False, "unknown_device")
+    doc = meta.get("operates_attestation")
+    if not isinstance(doc, dict):
+        return (False, "missing_attestation")
+    subject = str(meta.get("pubkey_did") or "")
+    if not subject:
+        return (False, "missing_pubkey")
+    from .attestation import verify_operates_attestation
+
+    return verify_operates_attestation(
+        doc,
+        expected_issuer=expected_owner_did,
+        expected_subject=subject,
+    )
 
 
 def verify_device(device_id: str, token: str) -> bool:
