@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import mimetypes
@@ -31,6 +32,7 @@ from typing import Any
 
 from .config import RelayConfig
 from .run_journal import RunJournal
+from .run_supervisor import RunSupervisor, pid_alive
 from .turn import TurnParams, iter_loop_stream_live, turn_directive_error
 
 log = logging.getLogger("agents_relay.web")
@@ -947,11 +949,23 @@ def handle_chat_stream(
     # until its process ends, and can be re-attached. Only
     # POST /v1/chat/stop cancels.
     entry["run_id"] = run
-    entry["journal"] = RunJournal(state_dir / "runs")
+    runs_dir = state_dir / "runs"
+    entry["journal"] = RunJournal(runs_dir)
+    entry["supervisor"] = RunSupervisor(runs_dir)
     try:
+        entry["supervisor"].register(
+            run,
+            pid=0,
+            ws_id=str(ws.id if ws is not None else ""),
+            persona=persona_ref,
+            session_id=str(body.get("session") or "").strip(),
+        )
         entry["journal"].mark_active(run)
     except ValueError as exc:
         handler._write_json({"ok": False, "error": str(exc)}, 400)  # type: ignore[attr-defined]
+        return False
+    except OSError as exc:
+        handler._write_json({"ok": False, "error": f"run state unavailable: {exc}"}, 500)  # type: ignore[attr-defined]
         return False
     with _ACTIVE_LOCK:
         _ACTIVE[run] = entry  # registered only once the turn really starts
@@ -1117,6 +1131,69 @@ def _event_payload(entry: dict[str, Any], event: Any) -> dict[str, Any] | None:
     return {"type": "error", "text": event.text or "turn failed"}
 
 
+def _record_run_pid(run: str, entry: dict[str, Any], pid: int) -> None:
+    entry["pid"] = int(pid or 0)
+    supervisor = entry.get("supervisor")
+    if supervisor is None:
+        return
+    try:
+        supervisor.update_pid(run, int(pid or 0))
+    except KeyError:
+        meta = entry.get("meta") or {}
+        supervisor.register(
+            run,
+            pid=int(pid or 0),
+            ws_id=str(meta.get("workspace") or ""),
+            persona=str(meta.get("persona") or ""),
+            session_id=str(meta.get("session") or ""),
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("run supervisor pid update failed for %s: %s", run, exc)
+
+
+def _loop_stream_events(run: str, entry: dict[str, Any], params: Any, config: Any):
+    kwargs: dict[str, Any] = {"cancel": entry["cancel"], "run_id": run}
+    try:
+        parameters = inspect.signature(iter_loop_stream_live).parameters
+        accepts_pid = "on_pid" in parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_pid = True
+    if accepts_pid:
+        kwargs["on_pid"] = lambda pid: _record_run_pid(run, entry, pid)
+    return iter_loop_stream_live(params, config, **kwargs)
+
+
+def _finish_supervised_run(
+    run: str,
+    entry: dict[str, Any],
+    *,
+    status: str,
+    exit_code: int | None,
+) -> None:
+    supervisor = entry.get("supervisor")
+    if supervisor is None:
+        return
+    journal = entry.get("journal")
+    last_seq = 0
+    if journal is not None:
+        try:
+            last_seq = journal.latest_seq(run)
+        except Exception:
+            last_seq = 0
+    try:
+        supervisor.mark_finished(
+            run,
+            status=status,
+            exit_code=exit_code,
+            last_seq=last_seq,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("run supervisor finish update failed for %s: %s", run, exc)
+
+
 def _drive_run(run: str, entry: dict[str, Any], params: Any, config: Any) -> None:
     """Run one turn to completion, publishing every event into ``entry``.
 
@@ -1126,26 +1203,53 @@ def _drive_run(run: str, entry: dict[str, Any], params: Any, config: Any) -> Non
     """
     saw_output = False
     saw_terminal = False
+    saw_error = False
+    trailer_returncode: int | None = None
     if not str(entry.get("run_id") or ""):
         entry["run_id"] = run
     try:
         _publish(entry, {"type": "start", "run": run})
         for note in entry.pop("pending_notes", []) or []:
             _publish(entry, note)
-        for event in iter_loop_stream_live(params, config, cancel=entry["cancel"], run_id=run):
+        for event in _loop_stream_events(run, entry, params, config):
             payload = _event_payload(entry, event)
             if payload is not None:
-                if payload.get("type") == "delta":
+                payload_type = payload.get("type")
+                if payload_type == "delta":
                     saw_output = True
-                if payload.get("type") in ("trailer", "error"):
+                if payload_type in ("trailer", "error"):
                     saw_terminal = True
+                if payload_type == "error" or (payload_type == "trailer" and payload.get("error")):
+                    saw_error = True
+                if payload_type == "trailer":
+                    try:
+                        trailer_returncode = int(payload.get("returncode") or 0)
+                    except (TypeError, ValueError):
+                        trailer_returncode = 1
                 _publish(entry, payload)
         if not saw_terminal and not saw_output and not entry["cancel"].is_set():
+            saw_error = True
             _publish(entry, {"type": "error", "text": "turn ended before completing"})
     except Exception as exc:  # noqa: BLE001
+        saw_error = True
         log.exception("web turn failed (run %s)", run)
         _publish(entry, {"type": "error", "text": str(exc) or exc.__class__.__name__})
     finally:
+        if entry["cancel"].is_set() and trailer_returncode is None:
+            final_status = "canceled"
+            final_exit_code = None
+        elif saw_error or trailer_returncode is None or trailer_returncode != 0:
+            final_status = "failed"
+            final_exit_code = trailer_returncode if trailer_returncode not in (None, 0) else 1
+        else:
+            final_status = "done"
+            final_exit_code = trailer_returncode or 0
+        _finish_supervised_run(
+            run,
+            entry,
+            status=final_status,
+            exit_code=final_exit_code,
+        )
         with entry["cond"]:
             entry["done"] = True
             entry["done_at"] = time.monotonic()
@@ -1189,6 +1293,11 @@ _DONE_GRACE_SEC = 600.0
 
 
 def _schedule_reap(run: str, entry: dict[str, Any]) -> None:
+    with entry["cond"]:
+        if entry.get("reap_scheduled"):
+            return
+        entry["reap_scheduled"] = True
+
     def _reap() -> None:
         with _ACTIVE_LOCK:
             if _ACTIVE.get(run) is entry:
@@ -1200,6 +1309,71 @@ def _schedule_reap(run: str, entry: dict[str, Any]) -> None:
     timer = threading.Timer(_DONE_GRACE_SEC, _reap)
     timer.daemon = True
     timer.start()
+
+
+def _note_journal_terminal(entry: dict[str, Any], run_id: str, payload: dict[str, Any]) -> None:
+    payload_type = str(payload.get("type") or "")
+    if payload_type not in ("trailer", "run_orphaned"):
+        return
+    with entry["cond"]:
+        if entry.get("done"):
+            return
+        detached = bool(entry.get("detached"))
+    if detached:
+        if payload_type == "run_orphaned":
+            status = "orphaned"
+            exit_code = None
+        else:
+            try:
+                exit_code = int(payload.get("returncode") or 0)
+            except (TypeError, ValueError):
+                exit_code = 1
+            status = "done" if exit_code == 0 and not payload.get("error") else "failed"
+        _finish_supervised_run(run_id, entry, status=status, exit_code=exit_code)
+        journal = entry.get("journal")
+        if journal is not None:
+            journal.mark_done(run_id)
+    with entry["cond"]:
+        if entry.get("done"):
+            return
+        entry["done"] = True
+        entry["done_at"] = time.monotonic()
+        entry["finished_at"] = time.time()
+        entry["detached"] = False
+        entry["cond"].notify_all()
+    _schedule_reap(run_id, entry)
+
+
+def _orphan_detached_entry(run_id: str, entry: dict[str, Any]) -> bool:
+    lock = entry.setdefault("orphan_lock", threading.Lock())
+    with lock:
+        with entry["cond"]:
+            if entry.get("done") or not entry.get("detached"):
+                return False
+        journal = entry.get("journal")
+        pid = int(entry.get("pid") or 0)
+        if journal is not None:
+            try:
+                journal.append(run_id, "run_orphaned", {
+                    "type": "run_orphaned",
+                    "run": run_id,
+                    "run_id": run_id,
+                    "pid": pid,
+                    "reason": "worker process is no longer running",
+                })
+            except Exception as exc:  # noqa: BLE001
+                log.warning("detached run orphan append failed for %s: %s", run_id, exc)
+        _finish_supervised_run(run_id, entry, status="orphaned", exit_code=None)
+        if journal is not None:
+            journal.mark_done(run_id)
+        entry["detached"] = False
+        with entry["cond"]:
+            entry["done"] = True
+            entry["done_at"] = time.monotonic()
+            entry["finished_at"] = time.time()
+            entry["cond"].notify_all()
+        _schedule_reap(run_id, entry)
+        return True
 
 
 def _follow_entry(
@@ -1216,12 +1390,14 @@ def _follow_entry(
     run_id = str(entry.get("run_id") or "")
     if journal is not None and run_id:
         cursor = max(0, int(after_seq or 0))
+        last_ping = time.monotonic()
         while cancel is None or not cancel.is_set():
             with cond:
                 version = int(entry.get("version") or 0)
                 done_before_read = bool(entry.get("done"))
             rows = journal.read_after(run_id, cursor)
             if rows:
+                terminal_payload: dict[str, Any] | None = None
                 for row in rows:
                     try:
                         seq = int(row.get("seq") or 0)
@@ -1236,23 +1412,48 @@ def _follow_entry(
                     handler.wfile.write(_sse(payload, seq=seq))
                     handler.wfile.flush()
                     cursor = max(cursor, seq)
+                    if payload.get("type") in ("trailer", "run_orphaned"):
+                        terminal_payload = payload
+                if terminal_payload is not None:
+                    _note_journal_terminal(entry, run_id, terminal_payload)
+                last_ping = time.monotonic()
                 continue
             if done_before_read:
                 break
+            if entry.get("detached"):
+                try:
+                    detached_pid = int(entry.get("pid") or 0)
+                except (TypeError, ValueError):
+                    detached_pid = 0
+                if pid_alive(detached_pid):
+                    entry.pop("detached_dead_since", None)
+                else:
+                    dead_since = entry.get("detached_dead_since")
+                    now = time.monotonic()
+                    if dead_since is None:
+                        entry["detached_dead_since"] = now
+                    elif now - float(dead_since) >= _DETACHED_ORPHAN_GRACE_SEC:
+                        if _orphan_detached_entry(run_id, entry):
+                            continue
             ping = False
+            wait_sec = _DETACHED_POLL_SEC if entry.get("detached") else _KEEPALIVE_WAIT_SEC
             with cond:
                 if cancel is not None and cancel.is_set():
                     break
                 if not entry["done"] and int(entry.get("version") or 0) == version:
-                    cond.wait(timeout=_KEEPALIVE_WAIT_SEC)
+                    cond.wait(timeout=wait_sec)
                     ping = (
                         int(entry.get("version") or 0) == version
                         and not entry["done"]
                         and (cancel is None or not cancel.is_set())
                     )
+            if ping and entry.get("detached") and \
+                    time.monotonic() - last_ping < _KEEPALIVE_WAIT_SEC:
+                ping = False
             if ping:
                 handler.wfile.write(b": ping\n\n")
                 handler.wfile.flush()
+                last_ping = time.monotonic()
         return
 
     index = max(index, max(0, int(after_seq or 0)))
@@ -1285,6 +1486,8 @@ def _follow_entry(
 
 
 _KEEPALIVE_WAIT_SEC = 12.0
+_DETACHED_POLL_SEC = 0.5
+_DETACHED_ORPHAN_GRACE_SEC = 2.0
 
 
 def handle_chat_stop(handler: BaseHTTPRequestHandler, body: dict) -> None:
@@ -1347,6 +1550,104 @@ def active_run_info(workspace: str, session: str) -> dict[str, Any] | None:
         "finished_at": entry.get("finished_at"),
         "event_count": len(entry.get("events") or []),
     }
+
+
+def _candidate_runs_dirs(config: RelayConfig) -> list[Path]:
+    from .state import resolve_state_dir
+
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def add(path: Path) -> None:
+        key = os.path.normcase(os.path.abspath(str(path)))
+        if key not in seen:
+            seen.add(key)
+            roots.append(path)
+
+    if getattr(config, "state_dir", None) or os.environ.get("AGENTS_RELAY_DIR", "").strip():
+        add(resolve_state_dir(config) / "runs")
+    try:
+        from agents_workspace import Host
+
+        for workspace in Host.from_env().list_workspaces():
+            add(workspace.relay_state / "runs")
+    except Exception as exc:  # noqa: BLE001
+        log.debug("workspace run manifest scan unavailable: %s", exc)
+    return roots
+
+
+def _entry_from_manifest(row: dict[str, Any], runs_dir: Path, *, done: bool) -> dict[str, Any]:
+    entry = _new_run_entry()
+    rid = str(row.get("run_id") or "")
+    entry["run_id"] = rid
+    entry["journal"] = RunJournal(runs_dir)
+    entry["supervisor"] = RunSupervisor(runs_dir)
+    entry["meta"] = {
+        "session": str(row.get("session_id") or ""),
+        "workspace": str(row.get("ws_id") or ""),
+        "persona": str(row.get("persona") or ""),
+        "user": "",
+    }
+    entry["pid"] = int(row.get("pid") or 0)
+    entry["detached"] = not done
+    try:
+        entry["started_at"] = float(row.get("started_at") or time.time())
+    except (TypeError, ValueError):
+        entry["started_at"] = time.time()
+    if done:
+        entry["done"] = True
+        entry["done_at"] = time.monotonic()
+        try:
+            entry["finished_at"] = float(row.get("updated_at") or time.time())
+        except (TypeError, ValueError):
+            entry["finished_at"] = time.time()
+    return entry
+
+
+def reconcile_runs_on_boot(config: RelayConfig) -> list[dict[str, Any]]:
+    """Adopt live persisted workers and expose freshly orphaned runs once."""
+    adopted: list[dict[str, Any]] = []
+    for runs_dir in _candidate_runs_dirs(config):
+        try:
+            supervisor = RunSupervisor(runs_dir)
+            running_before = {
+                str(row.get("run_id") or "")
+                for row in supervisor.list_runs(status="running")
+                if str(row.get("run_id") or "")
+            }
+            live_rows = supervisor.reconcile_on_boot()
+            live_ids = {str(row.get("run_id") or "") for row in live_rows}
+            for row in live_rows:
+                rid = str(row.get("run_id") or "")
+                if not rid:
+                    continue
+                entry = _entry_from_manifest(row, runs_dir, done=False)
+                inserted = False
+                with _ACTIVE_LOCK:
+                    if rid not in _ACTIVE:
+                        _ACTIVE[rid] = entry
+                        inserted = True
+                if inserted:
+                    try:
+                        entry["journal"].mark_active(rid)
+                    except (OSError, ValueError):
+                        pass
+                    adopted.append(dict(row))
+            for rid in sorted(running_before - live_ids):
+                row = supervisor.get_run(rid)
+                if row is None or row.get("status") != "orphaned":
+                    continue
+                entry = _entry_from_manifest(row, runs_dir, done=True)
+                inserted = False
+                with _ACTIVE_LOCK:
+                    if rid not in _ACTIVE:
+                        _ACTIVE[rid] = entry
+                        inserted = True
+                if inserted:
+                    _schedule_reap(rid, entry)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("run supervisor reconciliation failed for %s: %s", runs_dir, exc)
+    return adopted
 
 
 def active_runs() -> list[str]:

@@ -91,6 +91,7 @@ class RunJournal:
             run_dir.mkdir(parents=True, exist_ok=True)
             events_path = self._events_path(rid)
             if state.writer is None:
+                state.seq = max(state.seq, self._scan_latest_seq(events_path))
                 needs_newline = False
                 try:
                     if events_path.stat().st_size:
@@ -148,6 +149,7 @@ class RunJournal:
                         seq = int(row.get("seq") or 0)
                     except (TypeError, ValueError):
                         continue
+                    state.seq = max(state.seq, seq)
                     if seq <= after_seq:
                         continue
                     rows.append(row)
@@ -159,6 +161,7 @@ class RunJournal:
         """Return the last persisted sequence number for ``run_id`` (0 if absent)."""
         state = self._state(run_id)
         with state.lock:
+            state.seq = max(state.seq, self._scan_latest_seq(self._events_path(run_id)))
             return int(state.seq)
 
     def close_run(self, run_id: str) -> None:
