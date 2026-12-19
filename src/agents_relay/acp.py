@@ -20,8 +20,10 @@ Wire: NDJSON JSON-RPC 2.0 — one message per line, no framing headers.
 
 from __future__ import annotations
 
+import base64
 import itertools
 import json
+import mimetypes
 import ntpath
 import os
 import re
@@ -34,7 +36,17 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterator, TextIO
 
+from .acp_caps import (
+    image_from_initialize,
+    record_image_capability,
+)
 from .approvals import decide_approval
+from .attachments import (
+    MAX_ATTACHMENT_BYTES,
+    is_image_path,
+    vision_mode,
+    vision_notice,
+)
 from .config import RelayConfig
 from .state import approval_dir, read_json, write_json_atomic
 from .turn import SIDEBAND_PREFIX, TurnParams, _acp_idle_timeout_sec, iter_loop_stream_live
@@ -959,6 +971,9 @@ def probe_acp_agent(
         if "error" in init:
             out["error"] = str(init["error"])
             return out
+        image = image_from_initialize(init.get("result") or {})
+        out["image"] = bool(image)
+        out["image_capabilities"] = {"*": bool(image)}
         auth_methods = (init.get("result") or {}).get("authMethods") or []
         out["auth_methods"] = [
             str(m.get("id") or "") for m in auth_methods if m.get("id")
@@ -1363,6 +1378,80 @@ def _record_acp_chat(
         return False
 
 
+def _acp_prompt_blocks(
+    message: str,
+    attachments: list[str] | tuple[str, ...],
+    *,
+    image_active: bool,
+) -> list[dict[str, Any]]:
+    """Build ACP prompt blocks; images cross as base64 only when permitted."""
+    text = message or ""
+    paths = [str(path) for path in attachments if str(path or "").strip()]
+    if not image_active:
+        notice = vision_notice(paths, active=False)
+        if notice and notice not in text:
+            text = f"{text}\n\n{notice}".strip() if text else notice
+    blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
+    if not image_active:
+        return blocks
+    notes: list[str] = []
+    for raw in paths:
+        if not is_image_path(raw):
+            continue
+        path = Path(raw).expanduser()
+        try:
+            if not path.is_file():
+                raise OSError("file not found")
+            size = path.stat().st_size
+            if size > MAX_ATTACHMENT_BYTES:
+                raise OSError(f"larger than {MAX_ATTACHMENT_BYTES} bytes")
+            blob = path.read_bytes()
+        except OSError as exc:
+            notes.append(f"Attachment dropped: {path.name}: {exc}.")
+            continue
+        mime = mimetypes.guess_type(path.name)[0] or "image/png"
+        blocks.append(
+            {
+                "type": "image",
+                "mimeType": mime,
+                "data": base64.b64encode(blob).decode("ascii"),
+            }
+        )
+    if notes:
+        note_text = "\n".join(notes)
+        blocks[0]["text"] = (
+            f"{blocks[0]['text']}\n\n{note_text}".strip()
+            if blocks[0].get("text")
+            else note_text
+        )
+    return blocks
+
+
+def _acp_image_decision(
+    config: RelayConfig,
+    *,
+    provider: str,
+    model: str,
+    initialize_result: dict[str, Any],
+) -> bool:
+    """Resolve the live initialize probe, then the manual relay override."""
+    live = image_from_initialize(initialize_result)
+    probed = bool(live)
+    if provider.startswith("acp."):
+        try:
+            record_image_capability(
+                provider, model=model, supported=probed, config=config
+            )
+        except Exception as exc:
+            sys.stderr.write(f"ACP vision cache warning: {exc}\n")
+    mode = vision_mode(config)
+    if mode == "on":
+        return True
+    if mode == "off":
+        return False
+    return probed
+
+
 def run_acp_turn(
     *,
     agent_argv: list[str],
@@ -1383,6 +1472,7 @@ def run_acp_turn(
     project: str = "",
     workspace: str = "",
     sync_scope: str = "",
+    attachments: list[str] | tuple[str, ...] = (),
     new_session: bool = False,
 ) -> int:
     """One loop-shaped turn against a foreign ACP agent.
@@ -1428,7 +1518,14 @@ def run_acp_turn(
                 "clientInfo": {"name": "agents-relay", "version": "0.1.0"},
             },
         )
-        auth_methods = (init.get("result") or {}).get("authMethods") or []
+        init_result = init.get("result") or {}
+        image_active = _acp_image_decision(
+            config,
+            provider=provider,
+            model=model,
+            initialize_result=init_result,
+        )
+        auth_methods = init_result.get("authMethods") or []
         api_key = acp_api_key(provider)
         if auth_methods and api_key:
             res = conn.request(
@@ -1592,7 +1689,9 @@ def run_acp_turn(
                 "session/prompt",
                 {
                     "sessionId": acp_sid,
-                    "prompt": [{"type": "text", "text": message}],
+                    "prompt": _acp_prompt_blocks(
+                        message, attachments, image_active=image_active
+                    ),
                 },
                 idle_timeout=_acp_timeout_sec(),
             )
@@ -1703,5 +1802,6 @@ def acp_loop_main(args: Any, config: RelayConfig) -> int:
         project=str(getattr(args, "project", "") or "").strip(),
         workspace=os.environ.get("AGENTS_WORKSPACE", "").strip(),
         sync_scope=os.environ.get("AGENTS_TRACE_SYNC_SCOPE", "").strip(),
+        attachments=list(getattr(args, "attach", []) or []),
         new_session=bool(getattr(args, "new_session", False)),
     )

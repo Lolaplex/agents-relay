@@ -356,12 +356,16 @@ def vision_mode(config: RelayConfig | None) -> str:
     return "auto"
 
 
-def vision_active(config: RelayConfig | None, provider: str) -> bool:
+def vision_active(
+    config: RelayConfig | None, provider: str, *, model: str = ""
+) -> bool:
     """Whether this turn should send image parts.
 
     `AGENTS_RELAY_VISION=on|off` forces it. Otherwise `AGENTS_VISION` is the
     harness override. `auto` reads the provider manifest: `vision: true` or a
-    `capabilities` list containing `vision`. No such claim means unsupported.
+    `capabilities` list containing `vision`. Foreign ACP agents do not carry
+    a static manifest capability; their probed ``promptCapabilities.image``
+    cache is authoritative instead. No such claim means unsupported.
     """
     mode = vision_mode(config)
     if mode == "on":
@@ -373,10 +377,25 @@ def vision_active(config: RelayConfig | None, provider: str) -> bool:
         return True
     if flag in _OFF:
         return False
+    if provider.startswith("acp."):
+        from .acp_caps import cached_image_capability
+
+        return bool(cached_image_capability(provider, model=model, config=config))
     manifest = find_provider_manifest(provider)
     if manifest is None:
         return False
     return _manifest_has_vision(manifest)
+
+
+def acp_image_capability_unknown(
+    config: RelayConfig | None, provider: str, *, model: str = ""
+) -> bool:
+    """True when an ACP provider has no cached prompt-capability probe yet."""
+    if not provider.startswith("acp."):
+        return False
+    from .acp_caps import cached_image_capability
+
+    return cached_image_capability(provider, model=model, config=config) is None
 
 
 def vision_notice(paths: list[str] | tuple[str, ...], *, active: bool) -> str:
