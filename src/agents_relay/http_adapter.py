@@ -1579,6 +1579,25 @@ federation_card_fn = None   # fn() -> dict | None (signed a2a-card/1)
 federation_inbox_fn = None  # fn(body, headers) -> (status, payload)
 federation_ack_fn = None    # fn(body, headers) -> (status, payload)
 
+# Full-duplex voice / screen teleport hooks (agents-relay#367). Wired by
+# klanker serve; when unset the built-in TeleportController fails closed.
+teleport_screen_fn = None   # fn(body) -> (status, payload)
+barge_in_fn = None          # fn(body) -> (status, payload)
+
+# Frozen external share snapshot store (agents-relay#374). Lazily created
+# per-process; tests can inject a custom instance before serve_http.
+_share_store_instance = None  # ShareStore | None
+
+
+def _share_store():
+    """Lazily create or return the process-level ShareStore."""
+    global _share_store_instance
+    if _share_store_instance is None:
+        from .shares import ShareStore
+
+        _share_store_instance = ShareStore()
+    return _share_store_instance
+
 
 def _ws_hosts_payload(ws, ctx: dict, spoke_hosts_fn=None) -> dict:
     """GET /v1/workspaces/<ws>/hosts body (agents-relay#43, #45).
@@ -2667,6 +2686,43 @@ class TurnHandler(BaseHTTPRequestHandler):
                              {"ok": False, "error": "federation_internal_error"},
                              int(status))
             return
+
+        # Public guest comments on frozen shares — never RELAY_SECRET-gated (#374).
+        if path.startswith("/s/") and path.endswith("/comments"):
+            parts = path.split("/")
+            if len(parts) == 4 and parts[2]:
+                token = parts[2]
+                store = _share_store()
+                snap = store.get_snapshot(token)
+                if snap is None:
+                    self._write_json({"ok": False, "error": "not_found"}, 404)
+                    return
+                st = store.snapshot_status(snap)
+                if st == "revoked":
+                    self._write_json({"ok": False, "error": "share_revoked"}, 410)
+                    return
+                if st == "expired":
+                    self._write_json({"ok": False, "error": "share_expired"}, 410)
+                    return
+                body = self._read_json()
+                if body is None:
+                    return
+                author = str(body.get("author") or "").strip()
+                text = str(body.get("body") or "").strip()
+                anchor = body.get("anchor") if isinstance(body.get("anchor"), dict) else {}
+                if not author or not text:
+                    self._write_json(
+                        {"ok": False, "error": "author_and_body_required"}, 400)
+                    return
+                client_ip = self.client_address[0] if self.client_address else ""
+                result = store.add_comment(
+                    token, author, text, anchor, client_ip=client_ip)
+                if result == "rate_limited":
+                    self._write_json(
+                        {"ok": False, "error": "rate_limited"}, 429)
+                    return
+                self._write_json({"ok": True, "comment": result}, 201)
+                return
 
         if self._gate_ws_member("POST", path, query_params):
             return
@@ -4019,6 +4075,98 @@ class TurnHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(audio)))
             self.end_headers()
             self.wfile.write(audio)
+            return
+
+        # POST /v1/shares — create frozen external share snapshot (#374).
+        if path == "/v1/shares":
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            body = self._read_json()
+            if body is None:
+                return
+            ws_id = str(body.get("workspace_id") or "").strip()
+            title = str(body.get("title") or "").strip()
+            kind = str(body.get("kind") or "snapshot").strip()
+            payload = body.get("payload")
+            if not ws_id or not title or not isinstance(payload, dict):
+                self._write_json(
+                    {"ok": False, "error": "workspace_id_title_payload_required"}, 400)
+                return
+            expires_in = body.get("expires_in_sec")
+            if expires_in is not None:
+                try:
+                    expires_in = int(expires_in)
+                except (TypeError, ValueError):
+                    expires_in = None
+            store = _share_store()
+            result = store.create_snapshot(
+                ws_id, title, kind, payload, expires_in_sec=expires_in)
+            self._write_json({
+                "ok": True,
+                "token": result["token"],
+                "sha256": result["sha256"],
+                "url": f"/s/{result['token']}",
+            }, 201)
+            return
+
+        # POST /v1/teleport/screen — remote screen teleport (#367).
+        if path == "/v1/teleport/screen":
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            body = self._read_json()
+            if body is None:
+                return
+            hook = getattr(self.server, "teleport_screen_fn", None) or teleport_screen_fn
+            if callable(hook):
+                try:
+                    status, payload = hook(body)
+                except Exception:  # noqa: BLE001
+                    log.exception("teleport_screen_fn failed")
+                    self._write_json(
+                        {"ok": False, "error": "teleport_internal_error"}, 500)
+                    return
+                self._write_json(
+                    payload if isinstance(payload, dict) else {"ok": False, "error": "teleport_internal_error"},
+                    int(status))
+                return
+            # Default: built-in controller (fails closed).
+            from .teleport import TeleportController
+
+            ctrl = TeleportController()
+            target = str(body.get("target_host") or "").strip()
+            status, payload = ctrl.request_screen(target)
+            self._write_json(payload, status)
+            return
+
+        # POST /v1/voice/barge-in — full-duplex voice barge-in (#367).
+        if path == "/v1/voice/barge-in":
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            body = self._read_json()
+            if body is None:
+                return
+            hook = getattr(self.server, "barge_in_fn", None) or barge_in_fn
+            if callable(hook):
+                try:
+                    status, payload = hook(body)
+                except Exception:  # noqa: BLE001
+                    log.exception("barge_in_fn failed")
+                    self._write_json(
+                        {"ok": False, "error": "barge_in_internal_error"}, 500)
+                    return
+                self._write_json(
+                    payload if isinstance(payload, dict) else {"ok": False, "error": "barge_in_internal_error"},
+                    int(status))
+                return
+            # Default: built-in controller.
+            from .teleport import TeleportController
+
+            ctrl = TeleportController()
+            status, payload = ctrl.trigger_barge_in()
+            self._write_json(payload, status)
             return
 
         # POST /v1/approvals/request — turn-authenticated via Bearer AGENTS_APPROVAL_TOKEN
@@ -5897,6 +6045,42 @@ class TurnHandler(BaseHTTPRequestHandler):
             self._write_json(
                 {"ok": False, "error": "federation_not_configured"}, 404)
             return
+        # Public frozen share snapshots — never RELAY_SECRET-gated (#374).
+        if path.startswith("/s/") and len(path.split("/")) == 3:
+            token = path.split("/")[2]
+            if not token:
+                self._write_json({"ok": False, "error": "not_found"}, 404)
+                return
+            store = _share_store()
+            snap = store.get_snapshot(token)
+            if snap is None:
+                self._write_json({"ok": False, "error": "not_found"}, 404)
+                return
+            status = store.snapshot_status(snap)
+            if status == "revoked":
+                self._write_json({"ok": False, "error": "share_revoked"}, 410)
+                return
+            if status == "expired":
+                self._write_json({"ok": False, "error": "share_expired"}, 410)
+                return
+            comments = store.list_comments(token)
+            # Expose only the snapshot payload + guest lane — never
+            # internal workspace threads or op-logs.
+            self._write_json({
+                "ok": True,
+                "snapshot": {
+                    "token": snap["token"],
+                    "title": snap["title"],
+                    "kind": snap["kind"],
+                    "sha256": snap["sha256"],
+                    "payload": snap["payload"],
+                    "created_at": snap["created_at"],
+                    "expires_at": snap["expires_at"],
+                },
+                "comments": comments,
+            }, 200)
+            return
+
         if self._gate_ws_member("GET", path, query_params):
             return
         if path == "/v1/auth/status":
@@ -7210,6 +7394,21 @@ class TurnHandler(BaseHTTPRequestHandler):
         if self._gate_ws_member("DELETE", path, query_params):
             return
         parts = path.split("/")
+
+        # DELETE /v1/shares/<token> — revoke frozen share snapshot (#374).
+        if (len(parts) == 4 and parts[1] == "v1"
+                and parts[2] == "shares" and parts[3]):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            token = parts[3]
+            store = _share_store()
+            if not store.revoke_share(token):
+                self._write_json({"ok": False, "error": "not_found"}, 404)
+                return
+            self._write_json({"ok": True, "revoked": True}, 200)
+            return
+
         if (len(parts) == 5 and parts[1] == "v1"
                 and parts[2] == "auth" and parts[3] == "passkeys" and parts[4]):
             if not _check_secret(self, self.relay_secret, query_params,
