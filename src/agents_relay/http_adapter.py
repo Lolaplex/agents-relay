@@ -3776,6 +3776,44 @@ class TurnHandler(BaseHTTPRequestHandler):
             self._write_json({"ok": True, **out}, 200)
             return
 
+        # POST /v1/workspaces/<ws>/jobs/<run_id>/cancel — cancel a running
+        # background/supervised job: terminal run_canceled journal event,
+        # canceled manifest, worker process termination (DR-3).
+        if (len(parts) == 7 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "jobs"
+                and parts[6] == "cancel"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            ws = self._require_ws_access(parts[3])
+            if ws is None:
+                return
+            run_ref = parts[5]
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_ref)                     or ".." in run_ref:
+                self.send_error(400, f"invalid run id: {run_ref!r}")
+                return
+            from .web import cancel_run
+
+            outcome = cancel_run(run_ref, workspace=ws.id)
+            if outcome is None:
+                self.send_error(404, "unknown job")
+                return
+            if outcome.get("already_terminal"):
+                self._write_json({
+                    "ok": False,
+                    "error": "job is not running",
+                    "run_id": run_ref,
+                    "status": str(outcome.get("status") or ""),
+                }, 409)
+                return
+            self._write_json({
+                "ok": True,
+                "run_id": run_ref,
+                "status": "canceled",
+                "worker_terminated": bool(outcome.get("worker_terminated")),
+            }, 200)
+            return
+
         # POST /v1/hub/connect — live hub-link management (agents-relay#43):
         # redeem invite + write hubs.json + vault + spawn ChannelClient —
         # the klanker hook owns the lifecycle, no serve restart.
@@ -4286,6 +4324,16 @@ class TurnHandler(BaseHTTPRequestHandler):
             directive_error = turn_directive_error(body)
             if directive_error:
                 self.send_error(400, directive_error)
+                return
+            # DR-3: a background job must mint its isolated job_<hex> lane
+            # key BEFORE the (ws, session) lease acquisition — otherwise the
+            # job would pin the persona's interactive chat lane for hours.
+            try:
+                from .web import apply_job_mode
+
+                apply_job_mode(body)
+            except ValueError as exc:
+                self.send_error(400, str(exc))
                 return
             if remote_turn_dispatch is not None and remote_turn_dispatch(
                     self, path, body):
@@ -6481,6 +6529,33 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             self._write_json({"ok": True, "links": out.get("links") or []},
                              200)
+            return
+        # GET /v1/workspaces/<ws>/jobs — active + recent supervised runs
+        # (DR-3 background jobs alongside interactive ones) for one ws.
+        if (len(parts) == 5 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "jobs"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            ws = self._require_ws_access(parts[3])
+            if ws is None:
+                return
+            from .run_supervisor import RunSupervisor
+
+            supervisor = RunSupervisor(ws.relay_state / "runs")
+            rows = []
+            for row in supervisor.list_runs(ws_id=ws.id):
+                rows.append({
+                    "run_id": str(row.get("run_id") or ""),
+                    "persona": str(row.get("persona") or ""),
+                    "mode": str(row.get("mode") or "interactive"),
+                    "status": str(row.get("status") or ""),
+                    "started_at": row.get("started_at"),
+                    "updated_at": row.get("updated_at"),
+                    "last_seq": int(row.get("last_seq") or 0),
+                })
+            self._write_json(
+                {"ok": True, "workspace": ws.id, "jobs": rows}, 200)
             return
         # GET /v1/workspaces/<ws>/inbox — team feed: counts + recent handoffs
         if (len(parts) == 5 and parts[1] == "v1"

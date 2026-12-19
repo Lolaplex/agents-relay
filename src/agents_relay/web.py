@@ -826,6 +826,36 @@ def _status_text(raw: str) -> str:
     return line
 
 
+_RUN_MODES = frozenset({"interactive", "background"})
+
+
+def apply_job_mode(body: dict) -> str:
+    """Normalize ``body["mode"]`` and isolate background jobs on a job key.
+
+    Idempotent: the HTTP adapter applies the rewrite before the (ws,
+    session) lease acquisition so a background job never contends with
+    the persona's interactive chat lane, and ``handle_chat_stream``
+    re-applies it for direct embedders.  The minted ``job_<hex>`` key
+    becomes both the run id (unless the caller pinned one) and the
+    session key, so session-keyed lookups (steer/stop/active-run) never
+    collide with the interactive lane.
+    """
+    mode = str((body or {}).get("mode") or "interactive").strip().lower()
+    if mode not in _RUN_MODES:
+        raise ValueError(f"invalid mode: {(body or {}).get('mode')!r}")
+    if mode != "background":
+        return mode
+    key = str(body.get("_job_key") or "").strip()
+    if not key:
+        key = "job_" + uuid.uuid4().hex
+        body["_job_key"] = key
+    body["session"] = key
+    body["new_session"] = True
+    if not str(body.get("run") or "").strip():
+        body["run"] = key
+    return mode
+
+
 def handle_chat_stream(
     handler: BaseHTTPRequestHandler,
     body: dict,
@@ -835,6 +865,11 @@ def handle_chat_stream(
     """Start-or-follow the run and stream SSE; returns True when a turn
     is (or stays) running — False on a validation 400 so lease holders
     can release (agents-relay#44)."""
+    try:
+        mode = apply_job_mode(body)
+    except ValueError as exc:
+        handler._write_json({"ok": False, "error": str(exc)}, 400)  # type: ignore[attr-defined]
+        return False
     cursor, cursor_error = _sse_cursor(handler, query)
     if cursor_error:
         handler._write_json({"ok": False, "error": cursor_error}, 400)  # type: ignore[attr-defined]
@@ -915,18 +950,23 @@ def handle_chat_stream(
         "workspace": ws_ref,
         "persona": persona_ref,
         "user": config.web_user,
+        "mode": mode,
     }
     from .state import resolve_state_dir
 
     state_dir = ws.relay_state if ws is not None else resolve_state_dir(config)
     steer_path = state_dir / "interrupts" / f"web-{run}.steer.jsonl"
     entry["steer_path"] = str(steer_path)
+    # A background job's lane key is lease/lookup surface only — it is
+    # not a runner thread id, so the loop always mints a fresh session
+    # rather than resuming a nonexistent job_<hex> thread (DR-3).
+    background = mode == "background"
     params = TurnParams(
         channel="web",
         user=config.web_user,
         message=text or ("(attachment)" if attach_paths else ""),
-        session=str(body.get("session") or "").strip(),
-        new_session=bool(body.get("new_session")),
+        session="" if background else str(body.get("session") or "").strip(),
+        new_session=bool(body.get("new_session")) or background,
         provider=str(body.get("provider") or "").strip(),
         model=str(body.get("model") or "").strip(),
         persona=persona_ref,
@@ -959,6 +999,7 @@ def handle_chat_stream(
             ws_id=str(ws.id if ws is not None else ""),
             persona=persona_ref,
             session_id=str(body.get("session") or "").strip(),
+            mode=mode,
         )
         entry["journal"].mark_active(run)
     except ValueError as exc:
@@ -979,6 +1020,17 @@ def handle_chat_stream(
         driver_factory(run, entry, params, config, handler)
     else:
         _start_run_driver(run, entry, params, config)
+    if mode == "background":
+        # Background jobs never hold the request open: the caller gets
+        # the run handle immediately and attaches via the stream url.
+        handler._write_json({  # type: ignore[attr-defined]
+            "ok": True,
+            "run_id": run,
+            "mode": "background",
+            "status": "running",
+            "stream_url": f"/v1/runs/{run}/stream",
+        }, 202)
+        return True
     _send_sse_headers(handler)
 
     try:
@@ -1146,6 +1198,7 @@ def _record_run_pid(run: str, entry: dict[str, Any], pid: int) -> None:
             ws_id=str(meta.get("workspace") or ""),
             persona=str(meta.get("persona") or ""),
             session_id=str(meta.get("session") or ""),
+            mode=str(meta.get("mode") or "interactive"),
         )
     except Exception as exc:  # noqa: BLE001
         log.warning("run supervisor pid update failed for %s: %s", run, exc)
@@ -1519,6 +1572,119 @@ def handle_chat_stop(handler: BaseHTTPRequestHandler, body: dict) -> None:
         if item not in stopped:
             stopped.append(item)
     handler._write_json({"ok": True, "stopped": stopped}, 200)  # type: ignore[attr-defined]
+
+
+def _terminate_pid(pid: int) -> bool:
+    """Best-effort worker process termination for a canceled job."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0 or not pid_alive(pid_int):
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x0001, False, pid_int)  # PROCESS_TERMINATE
+            if not handle:
+                return False
+            try:
+                return bool(kernel32.TerminateProcess(handle, 1))
+            finally:
+                kernel32.CloseHandle(handle)
+        except (AttributeError, OSError, ValueError):
+            return False
+    try:
+        import signal
+
+        os.kill(pid_int, signal.SIGTERM)
+        return True
+    except (OSError, OverflowError):
+        return False
+
+
+def cancel_run(run_id: str, *, workspace: str = "") -> dict[str, Any] | None:
+    """Cancel one supervised run: worker down, journal + manifest terminal.
+
+    Returns the cancel outcome row, or ``None`` when no durable manifest
+    matches.  Live in-process entries are canceled through their cancel
+    event (the loop driver tears down its own process tree); detached or
+    reattached workers are killed by pid.  The terminal ``run_canceled``
+    journal event and the supervisor transition are written here so the
+    cancel is durable even when the worker outlives the relay.
+    """
+    rid = str(run_id or "").strip()
+    if not rid:
+        return None
+    ws_ref = str(workspace or "").strip()
+    _rid, entry = _find_run(run=rid, workspace=ws_ref)
+    if entry is not None:
+        with entry["cond"]:
+            already_done = bool(entry.get("done"))
+        if not already_done:
+            entry["cancel"].set()
+    journal = entry.get("journal") if entry is not None else None
+    supervisor = entry.get("supervisor") if entry is not None else None
+    if supervisor is None:
+        # Detached/unknown in-memory entry: resolve durable state from the
+        # workspace runs directory directly.
+        if not ws_ref:
+            return None
+        try:
+            from .workspaces import get_workspace
+
+            ws = get_workspace(ws_ref)
+        except Exception:  # noqa: BLE001 - unknown workspace means unknown run
+            return None
+        runs_dir = ws.relay_state / "runs"
+        supervisor = RunSupervisor(runs_dir)
+        journal = RunJournal(runs_dir)
+    row = supervisor.get_run(rid)
+    if row is None:
+        return None
+    if str(row.get("ws_id") or "") and ws_ref and str(row.get("ws_id") or "") != ws_ref:
+        return None
+    if str(row.get("status") or "") != "running":
+        return {
+            "run_id": rid,
+            "status": str(row.get("status") or ""),
+            "already_terminal": True,
+        }
+    killed = False
+    if entry is None or bool(entry.get("done")):
+        killed = _terminate_pid(int(row.get("pid") or 0))
+    else:
+        killed = True  # cancel event tears the worker tree down in the driver
+    payload = {
+        "type": "run_canceled",
+        "run": rid,
+        "run_id": rid,
+        "pid": int(row.get("pid") or 0),
+        "reason": "canceled by operator",
+    }
+    seq = 0
+    if journal is not None:
+        try:
+            seq = journal.append(rid, "run_canceled", payload)
+        except Exception as exc:  # noqa: BLE001 - manifest transition still applies
+            log.warning("run_canceled journal append failed for %s: %s", rid, exc)
+    try:
+        supervisor.mark_finished(
+            rid,
+            status="canceled",
+            exit_code=None,
+            last_seq=max(int(seq or 0), int(row.get("last_seq") or 0)),
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("run supervisor cancel update failed for %s: %s", rid, exc)
+    return {
+        "run_id": rid,
+        "status": "canceled",
+        "worker_terminated": bool(killed),
+        "already_terminal": False,
+    }
 
 
 def active_run_info(workspace: str, session: str) -> dict[str, Any] | None:
