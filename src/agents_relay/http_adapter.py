@@ -1572,6 +1572,12 @@ spoke_hosts_fn = None
 # The relay owns authentication and byte serving; klanker owns lookup,
 # fan-out, digest verification, and cache placement.
 blob_fetch_fn = None
+# Federation surface (agents-relay#351): signed a2a-card discovery plus the
+# cryptographically authenticated inbox/ack pair. Wired by klanker serve;
+# these routes never require RELAY_SECRET — the hook owns authentication.
+federation_card_fn = None   # fn() -> dict | None (signed a2a-card/1)
+federation_inbox_fn = None  # fn(body, headers) -> (status, payload)
+federation_ack_fn = None    # fn(body, headers) -> (status, payload)
 
 
 def _ws_hosts_payload(ws, ctx: dict, spoke_hosts_fn=None) -> dict:
@@ -2634,6 +2640,34 @@ class TurnHandler(BaseHTTPRequestHandler):
             _invalidate_provider_reads()
         if path.startswith("/v1/workspaces"):
             _invalidate_workspace_reads()
+        if path in ("/v1/federation/inbox", "/v1/federation/ack"):
+            # Public federation endpoints — authenticated cryptographically
+            # by the hook, never by RELAY_SECRET.
+            hook_name = ("federation_inbox_fn" if path.endswith("/inbox")
+                         else "federation_ack_fn")
+            hook = getattr(self.server, hook_name, None) or globals()[hook_name]
+            if not callable(hook):
+                self._write_json(
+                    {"ok": False, "error": "federation_not_configured"}, 503)
+                return
+            try:
+                body, _raw = _read_json_body(self)
+            except ValueError:
+                self._write_json({"ok": False, "error": "invalid_json"}, 400)
+                return
+            try:
+                status, payload = hook(
+                    body, {k.lower(): v for k, v in self.headers.items()})
+            except Exception:  # noqa: BLE001 - never leak tracebacks
+                log.exception("federation hook failed: %s", path)
+                self._write_json(
+                    {"ok": False, "error": "federation_internal_error"}, 500)
+                return
+            self._write_json(payload if isinstance(payload, dict) else
+                             {"ok": False, "error": "federation_internal_error"},
+                             int(status))
+            return
+
         if self._gate_ws_member("POST", path, query_params):
             return
 
@@ -5846,6 +5880,23 @@ class TurnHandler(BaseHTTPRequestHandler):
         if self._warming_gate(path):
             return
         cfg = self._cfg()
+        if path == "/.well-known/klanker-agent.json":
+            # Public federation discovery — never RELAY_SECRET-gated.
+            fn = getattr(self.server, "federation_card_fn", None) \
+                or federation_card_fn
+            card = fn() if callable(fn) else None
+            if isinstance(card, dict):
+                data = json.dumps(card).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "public, max-age=60")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self._write_json(
+                {"ok": False, "error": "federation_not_configured"}, 404)
+            return
         if self._gate_ws_member("GET", path, query_params):
             return
         if path == "/v1/auth/status":
