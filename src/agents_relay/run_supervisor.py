@@ -20,6 +20,7 @@ from .run_journal import RunJournal
 
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _RUN_STATUSES = {"running", "done", "failed", "orphaned", "canceled"}
+_RUN_MODES = {"interactive", "background"}
 _STILL_ACTIVE = 259
 
 
@@ -175,9 +176,13 @@ class RunSupervisor:
         ws_id: str = "",
         persona: str = "",
         session_id: str = "",
+        mode: str = "interactive",
     ) -> dict[str, Any]:
         """Register a newly started worker and durably write its manifest."""
         rid = self._clean_run_id(run_id)
+        clean_mode = str(mode or "interactive").strip().lower()
+        if clean_mode not in _RUN_MODES:
+            raise ValueError(f"invalid run mode: {mode!r}")
         now = time.time()
         with self._lock:
             meta = {
@@ -185,6 +190,7 @@ class RunSupervisor:
                 "ws_id": str(ws_id or ""),
                 "persona": str(persona or ""),
                 "session_id": str(session_id or ""),
+                "mode": clean_mode,
                 "pid": int(pid or 0),
                 "started_at": now,
                 "updated_at": now,
