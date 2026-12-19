@@ -12,7 +12,7 @@ import json
 from typing import Any
 
 from .config import RelayConfig
-from .turn import TurnParams, run_loop_turn
+from .turn import external_default_persona, run_loop_turn
 
 
 def _verify_secret(raw_body: bytes, header: str, expected: str) -> bool:
@@ -81,13 +81,18 @@ def handle_webhook(
         # Alert fan-out must never change the webhook response contract.
         pass
     if notify_turn:
+        workspace = str(body.get("workspace") or "").strip()
+        persona = str(body.get("persona") or "").strip()
+        if not persona:
+            persona = external_default_persona(explicit_workspace=workspace)
         result = run_loop_turn(
             channel=f"webhook:{source}",
             user="alerts",
             message=text,
             config=cfg,
             new_session=True,
-            workspace=str(body.get("workspace") or ""),
+            workspace=workspace,
+            persona=persona,
         )
         out["turn"] = {
             "reply": result.reply,

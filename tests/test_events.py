@@ -182,6 +182,41 @@ class TestEventsSSE(unittest.TestCase):
             events.unsubscribe(sub)
             events.unsubscribe(sub_all)
 
+    def test_delegation_and_mission_event_contracts_reach_sse(self):
+        sub = events.subscribe(workspace="ws-a")
+        try:
+            delegation = events.emit_delegation_event(
+                events.DELEGATION_STARTED,
+                {
+                    "mission_id": "mis_1",
+                    "task_id": "tsk_1",
+                    "specialist": "cos",
+                    "summary": "research started",
+                },
+                workspace="ws-a",
+            )
+            mission = events.emit_mission_updated(
+                {"mission_id": "mis_1", "status": "running", "summary": "one task open"},
+                workspace="ws-a",
+            )
+            got = [sub.queue.get(timeout=1.0), sub.queue.get(timeout=1.0)]
+            self.assertEqual([row["kind"] for row in got], [events.DELEGATION_STARTED, events.MISSION_UPDATED])
+            self.assertEqual(got[0]["payload"]["specialist"], "cos")
+            framed = events.format_sse_event(delegation).decode("utf-8")
+            self.assertIn("event: delegation.started\n", framed)
+            self.assertIn('"mission_id": "mis_1"', framed)
+            replay = events.replay_after(0, workspace="ws-a")
+            self.assertEqual([row["kind"] for row in replay[-2:]], [events.DELEGATION_STARTED, events.MISSION_UPDATED])
+            self.assertEqual(mission["payload"]["status"], "running")
+        finally:
+            events.unsubscribe(sub)
+        with self.assertRaises(ValueError):
+            events.emit_delegation_event("delegation.unknown", {}, workspace="ws-a")
+        with self.assertRaises(ValueError):
+            events.emit_delegation_event(events.DELEGATION_DONE, {"mission_id": "mis_1"}, workspace="ws-a")
+        with self.assertRaises(ValueError):
+            events.emit_mission_updated({}, workspace="ws-a")
+
     def test_inbox_changed_create_handoff_wake_and_workspace_filter(self):
         from agents_workspace import Host
 

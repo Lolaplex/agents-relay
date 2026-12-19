@@ -40,6 +40,7 @@ from .jobs import Job, JobRegistry, get_registry
 from .loop_client import LoopTurnResult, run_loop_turn
 from .state import inbox_dir, read_json, write_json_atomic
 from .telegram_format import extract_traces, humanize_status, visible_reply
+from .turn import MAIN_CLIENT_PERSONA, external_default_persona
 
 log = logging.getLogger("agents_relay.discord")
 
@@ -790,6 +791,10 @@ def handle_inbound_text(
             runner_kwargs["model"] = model_pref
         if persona:
             runner_kwargs["persona"] = persona
+        else:
+            default_persona = external_default_persona(explicit_workspace=str(ws_pref or ""))
+            if default_persona:
+                runner_kwargs["persona"] = default_persona
         if ws_pref:
             runner_kwargs["workspace"] = ws_pref
         try:
@@ -988,16 +993,17 @@ def _persona_text(chat_id: int, arg: str, config: RelayConfig) -> str:
         return "No workspace resolved."
     personas = list_personas(ws)
     names = [str(p.get("id") or "") for p in personas]
-    current = _chat_persona(chat_id) or ws.default_persona or "default"
+    current = external_default_persona(_chat_persona(chat_id), _chat_ws(chat_id)) or ws.default_persona or "default"
     if not arg:
-        listing = ", ".join(names) if names else "none"
+        listing = ", ".join([MAIN_CLIENT_PERSONA, *names])
         return f"persona: {current}\navailable: {listing}\nworkspace: {ws.id}"
     if arg == "default":
         _set_chat_pref(chat_id, "persona", "")
-        return "persona: default"
+        current = external_default_persona("", _chat_ws(chat_id)) or ws.default_persona or "default"
+        return f"persona: {current}"
     if arg == current:
         return f"persona: {arg}"
-    if get_persona(ws, arg) is None:
+    if arg != MAIN_CLIENT_PERSONA and get_persona(ws, arg) is None:
         listing = ", ".join(names) if names else "none"
         return f"unknown persona: {arg}\navailable: {listing}"
     _set_chat_pref(chat_id, "persona", arg)

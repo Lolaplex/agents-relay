@@ -43,6 +43,7 @@ handle_a2a_mail = _lazy_call("a2a", "handle_a2a_mail")
 list_peers = _lazy_call("a2a", "list_peers")
 run_loop_turn = _lazy_call("loop_client", "run_loop_turn")
 iter_loop_stream = _lazy_call("turn", "iter_loop_stream")
+external_default_persona = _lazy_call("turn", "external_default_persona")
 resolve_workspace_id = _lazy_call("turn", "resolve_workspace_id")
 turn_directive_error = _lazy_call("turn", "turn_directive_error")
 turn_params_from_body = _lazy_call("turn", "turn_params_from_body")
@@ -4834,6 +4835,11 @@ class TurnHandler(BaseHTTPRequestHandler):
                 val = str(body.get(key) or "").strip()
                 if val:
                     turn_kwargs[key] = val
+            if is_alert and "persona" not in turn_kwargs:
+                default_persona = external_default_persona(
+                    explicit_workspace=str(turn_kwargs.get("workspace") or ""))
+                if default_persona:
+                    turn_kwargs["persona"] = default_persona
             attachment_notes: list[str] = []
             if raw_attachments:
                 from .attachments import AttachmentRejected, materialize_for_turn
