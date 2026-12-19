@@ -609,7 +609,13 @@ def prepare_loop(params: TurnParams, config: RelayConfig) -> tuple[TurnParams, l
     becomes `AGENTS_VISION` so the harness shows or withholds image parts
     the same way the reply explains.
     """
-    from .attachments import prepare_turn_files, vision_active, vision_env, vision_notice
+    from .attachments import (
+        acp_image_capability_unknown,
+        prepare_turn_files,
+        vision_active,
+        vision_env,
+        vision_notice,
+    )
 
     prepared = prepare_turn_files(
         params.attachments,
@@ -619,7 +625,10 @@ def prepare_loop(params: TurnParams, config: RelayConfig) -> tuple[TurnParams, l
     )
     provider = (params.provider or config.loop_provider).strip() or config.loop_provider
     active = vision_active(config, provider)
-    notice = vision_notice(prepared.paths, active=active)
+    acp_probe_pending = provider.startswith("acp.") and acp_image_capability_unknown(
+        config, provider
+    )
+    notice = "" if acp_probe_pending else vision_notice(prepared.paths, active=active)
     notes = list(prepared.notes)
     message = params.message
     if notice:
