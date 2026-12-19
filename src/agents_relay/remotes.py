@@ -406,7 +406,14 @@ def _read_proxy_body(handler: BaseHTTPRequestHandler) -> bytes | None:
 
     if length > MAX_HTTP_BODY_BYTES:
         raise ValueError("request body too large")
-    return handler.rfile.read(length) if length else None
+    raw_body = handler.rfile.read(length) if length else None
+    try:
+        from .http_adapter import _mark_request_body_read
+
+        _mark_request_body_read(handler, len(raw_body or b""))
+    except Exception:
+        pass
+    return raw_body
 
 
 def handle_proxy(handler: BaseHTTPRequestHandler, rid: str, rest: str) -> None:

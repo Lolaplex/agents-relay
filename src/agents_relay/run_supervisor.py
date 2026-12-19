@@ -96,6 +96,21 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+def _emit_run_event(kind: str, row: dict[str, Any]) -> None:
+    """Best-effort workspace delta fan-out for durable run lifecycle rows."""
+    try:
+        from .events import emit_event
+
+        payload = dict(row)
+        rid = str(payload.get("run_id") or "")
+        ws_id = str(payload.get("ws_id") or "")
+        payload.setdefault("run", rid)
+        payload.setdefault("workspace", ws_id)
+        emit_event(kind, payload, workspace=ws_id)
+    except Exception:  # noqa: BLE001 - SSE must never block run state writes
+        pass
+
+
 class RunSupervisor:
     """Persist and reconcile run lifecycle manifests under ``runs_dir``."""
 
@@ -199,7 +214,9 @@ class RunSupervisor:
                 "last_seq": 0,
             }
             self._write_meta(meta)
-            return self._copy(meta)
+            out = self._copy(meta)
+        _emit_run_event("run.started", out)
+        return out
 
     def update_pid(self, run_id: str, pid: int) -> dict[str, Any]:
         """Bind the real child pid after spawn without resetting start state."""
@@ -230,13 +247,17 @@ class RunSupervisor:
             row = self._read_meta_file(self._meta_path(rid))
             if row is None:
                 raise KeyError(f"unknown run: {rid}")
+            transitioned = str(row.get("status") or "") == "running"
             row["status"] = clean_status
             row["exit_code"] = exit_code
             row["last_seq"] = max(0, int(last_seq or 0))
             row["updated_at"] = time.time()
             row.pop("reattached", None)
             self._write_meta(row)
-            return self._copy(row)
+            out = self._copy(row)
+        if transitioned:
+            _emit_run_event("run.done", out)
+        return out
 
     def reconcile_on_boot(self) -> list[dict[str, Any]]:
         """Reconcile persisted ``running`` manifests after a relay restart.
@@ -247,6 +268,7 @@ class RunSupervisor:
         """
         journal = RunJournal(self.runs_dir)
         reattached: list[dict[str, Any]] = []
+        orphaned: list[dict[str, Any]] = []
         with self._lock:
             try:
                 children = sorted(self.runs_dir.iterdir())
@@ -287,7 +309,10 @@ class RunSupervisor:
                 row["updated_at"] = now
                 row.pop("reattached", None)
                 self._write_meta(row)
+                orphaned.append(self._copy(row))
                 journal.mark_done(rid)
+        for row in orphaned:
+            _emit_run_event("run.done", row)
         return reattached
 
     def list_runs(self, *, ws_id: str = "", status: str = "") -> list[dict[str, Any]]:
