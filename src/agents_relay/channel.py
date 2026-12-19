@@ -108,8 +108,32 @@ def _emit_device_event(kind: str, device_id: str,
         from .events import emit_event
 
         scopes = _device_workspaces(device_id) or [""]
+        peer_status = ""
+        peer_action = ""
+        if kind == "device.connected":
+            peer_status = "connected"
+            peer_action = "connect"
+        elif kind == "device.disconnected":
+            peer_status = "disconnected"
+            peer_action = "disconnect"
+        elif kind == "device.presence":
+            peer_status = str(payload.get("status") or "updated")
+            peer_action = "presence"
         for ws in scopes:
             emit_event(kind, payload, workspace=ws)
+            if peer_status:
+                peer_payload = dict(payload)
+                peer_payload.update({
+                    "device_id": device_id,
+                    "peer_id": device_id,
+                    "workspace": ws,
+                    "status": peer_status,
+                    "connected": peer_status != "disconnected",
+                    "action": peer_action,
+                    "source_event": kind,
+                    "ts": float(payload.get("ts") or time.time()),
+                })
+                emit_event("peer.status", peer_payload, workspace=ws)
     except Exception:  # noqa: BLE001 - events never block transport
         pass
 

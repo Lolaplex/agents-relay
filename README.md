@@ -197,7 +197,7 @@ HTTP secret headers supported: `X-Relay-Secret`, `Relay-Secret`, `X-Gateway-Secr
 | `/v1/hub/connect`, `/v1/hub/links`, `/v1/hub/links/<id>` | POST, GET, DELETE | Live hub-link management (admin-only, klanker hooks) |
 | `/v1/workspaces/<ws>/hosts` | GET | Member presence + active leases for the host picker |
 | `/v1/workspaces/<ws>/sessions/<sid>/host` | POST | Switch a session's host (`session_host_switch_fn` hook) |
-| `/v1/events` | GET | SSE bus (`?workspace=` filter): device/ws/lease/session/workspace changes |
+| `/v1/events` | GET | SSE bus (`?workspace=` filter, `?after=`/`Last-Event-ID` replay): device/peer/ws/lease/session/workspace/approval/inbox/run changes |
 | `/v1/approvals` | GET | List host approval records (operator-only) |
 | `/v1/approvals/<id>` | POST | Decide a pending approval `{"allow": true|false}` |
 | `/v1/approvals/request`, `/v1/approvals/<id>/wait` | POST, GET | Turn-token approval round-trip (mirrored across devices via `approval-req`/`approval-res` frames) |

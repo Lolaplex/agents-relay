@@ -306,6 +306,39 @@ def _notify_web_approval(record: dict[str, Any], *, resolved: bool = False) -> N
         pass
 
 
+def _emit_approval_changed(
+    record: dict[str, Any],
+    *,
+    action: str,
+    allow: bool | None = None,
+    remember: bool = False,
+) -> None:
+    """Best-effort workspace delta event for approval state transitions."""
+    try:
+        from .events import emit_event
+
+        payload: dict[str, Any] = {
+            "action": action,
+            "id": str(record.get("id") or ""),
+            "status": str(record.get("status") or ""),
+        }
+        if allow is not None:
+            payload["allow"] = bool(allow)
+            payload["remember"] = bool(remember)
+        session = str(record.get("session") or "").strip()
+        run_id = str(record.get("run_id") or "").strip()
+        if session:
+            payload["session"] = session
+        if run_id:
+            payload["run_id"] = run_id
+        workspace = str(record.get("workspace") or "")
+        if workspace:
+            payload["workspace"] = workspace
+        emit_event("approval.changed", payload, workspace=workspace)
+    except Exception:  # noqa: BLE001 - SSE never blocks approval files
+        pass
+
+
 def create_pending(
     config: RelayConfig,
     chat_id: int,
@@ -368,6 +401,7 @@ def create_pending(
 
     updated = _mutate(config, ident, _apply)
     if updated and updated.get("status") == _PENDING:
+        _emit_approval_changed(updated, action="pending")
         _notify_web_approval(updated)
         try:
             from .notifications import emit_notification
@@ -463,6 +497,12 @@ def record_decision(
     if not changed:
         return None
     if updated:
+        _emit_approval_changed(
+            updated,
+            action="decide",
+            allow=status == _APPROVED,
+            remember=bool(updated.get("remember")),
+        )
         _notify_web_approval(updated, resolved=True)
         try:
             from .notifications import resolve_by_ref
@@ -505,6 +545,7 @@ def expire_pending(config: RelayConfig, ident: str, *, note: str = "timeout") ->
     try:
         updated = _mutate(config, ident, _apply) or {}
         if transitioned and updated:
+            _emit_approval_changed(updated, action="timeout")
             _notify_web_approval(updated, resolved=True)
         return updated
     except TimeoutError:

@@ -1168,6 +1168,16 @@ def _extract_voice_audio(content_type: str, raw: bytes) -> tuple[bytes, str]:
     return raw, _AUDIO_EXT_BY_MIME.get(ctype, ".webm")
 
 
+def _mark_request_body_read(handler: BaseHTTPRequestHandler, count: int) -> None:
+    """Track consumed request-body bytes so early error responses can drain
+    the rest before close (Windows otherwise may RST the response away)."""
+    try:
+        prior = int(getattr(handler, "_relay_body_read", 0) or 0)
+        handler._relay_body_read = prior + max(0, int(count or 0))  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+
 def _read_json_body(handler: BaseHTTPRequestHandler) -> tuple[dict, bytes]:
     raw_len = (handler.headers.get("Content-Length") or "0").strip()
     try:
@@ -1179,6 +1189,7 @@ def _read_json_body(handler: BaseHTTPRequestHandler) -> tuple[dict, bytes]:
     if length > MAX_HTTP_BODY_BYTES:
         raise ValueError(f"body too large: {length} bytes")
     raw = handler.rfile.read(length)
+    _mark_request_body_read(handler, len(raw))
     try:
         body = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
     except json.JSONDecodeError as exc:
@@ -1454,6 +1465,29 @@ def _emit_relay_event(kind: str, payload: dict[str, Any] | None = None, *, works
         emit_event(kind, payload, workspace=workspace)
     except Exception:
         pass
+
+
+def _events_cursor(handler, query_params: dict[str, str]) -> int | None:
+    """Resume cursor for ``/v1/events``: explicit query wins over SSE header.
+
+    ``None`` means no cursor was supplied at all — a fresh subscriber receives
+    only live events, preserving the pre-cursor stream semantics.  A supplied
+    but malformed cursor degrades to 0 (full replay) rather than failing.
+    """
+    raw = str((query_params or {}).get("after") or "").strip()
+    if not raw:
+        raw = str((query_params or {}).get("after_seq") or "").strip()
+    if not raw:
+        try:
+            raw = str(handler.headers.get("Last-Event-ID") or "").strip()
+        except Exception:  # noqa: BLE001 - malformed headers never break SSE
+            raw = ""
+    if not raw:
+        return None
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _discovery_done(provider: str) -> None:
@@ -1926,15 +1960,44 @@ class TurnHandler(BaseHTTPRequestHandler):
     def handle_one_request(self) -> None:
         """Last error boundary: an unhandled exception must not drop the
         connection silently (client sees a bare RemoteDisconnected)."""
+        self._relay_body_read = 0
         try:
             super().handle_one_request()
+            self._drain_unread_request_body()
         except Exception:
             self.close_connection = True
             log.exception("unhandled handler error on %s", getattr(self, "path", ""))
             try:
+                self._drain_unread_request_body()
                 self._write_json({"ok": False, "error": "internal handler error"}, 500)
             except Exception:  # response already half-written or peer gone
                 pass
+
+    def _drain_unread_request_body(self) -> None:
+        """Consume the remainder of a framed request body before close.
+
+        Auth and validation can reject a POST before its JSON body is read.
+        Closing the socket with those bytes still unread can turn into a TCP
+        reset on Windows, racing the error response itself out of the client.
+        Draining the framed remainder keeps the close graceful and also keeps
+        persistent-connection framing aligned.
+        """
+        try:
+            headers = getattr(self, "headers", None)
+            if headers is None:
+                return
+            length = int((headers.get("Content-Length") or "0").strip())
+            if length < 0 or length > MAX_HTTP_BODY_BYTES:
+                return
+            remaining = max(0, length - int(getattr(self, "_relay_body_read", 0) or 0))
+            while remaining:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+            self._relay_body_read = length - remaining
+        except (OSError, ValueError, AttributeError):
+            pass
 
     def _read_json(self) -> dict | None:
         raw_len = (self.headers.get("Content-Length") or "0").strip()
@@ -1949,7 +2012,9 @@ class TurnHandler(BaseHTTPRequestHandler):
         if length > MAX_HTTP_BODY_BYTES:
             self.send_error(413, "request body too large")
             return None
-        raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        raw_bytes = self.rfile.read(length)
+        _mark_request_body_read(self, len(raw_bytes))
+        raw = raw_bytes.decode("utf-8", errors="replace")
         try:
             return json.loads(raw) if raw else {}
         except json.JSONDecodeError:
@@ -3869,6 +3934,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(413, "voice upload too large")
                 return
             raw = self.rfile.read(length) if length else b""
+            _mark_request_body_read(self, len(raw))
             audio_bytes, ext = _extract_voice_audio(self.headers.get("Content-Type") or "", raw)
             if not audio_bytes:
                 self.send_error(400, "audio body is required")
@@ -5445,7 +5511,6 @@ class TurnHandler(BaseHTTPRequestHandler):
 
             threading.Thread(target=_send_discord_prompt, name=f"approval-dc-{ident}", daemon=True).start()
 
-        _emit_relay_event("approval.changed", {"action": "pending", "id": ident}, workspace=tok_ws)
         self._write_json(
             {
                 "ok": True,
@@ -5670,11 +5735,6 @@ class TurnHandler(BaseHTTPRequestHandler):
         if code != 0:
             self.send_error(400 if note == "invalid approval id" else 404, note)
             return
-        _emit_relay_event(
-            "approval.changed",
-            {"action": "decide", "id": ident, "allow": allow, "remember": remember},
-            workspace=rec_ws or ws_ref,
-        )
         resp_body: dict[str, Any] = {"ok": True, "id": ident, "status": note, "remember": remember}
         if allow_pattern:
             resp_body["allow_pattern"] = allow_pattern
@@ -5826,7 +5886,8 @@ class TurnHandler(BaseHTTPRequestHandler):
             handle_events_sse(
                 self, workspace=ws_filter, heartbeat_sec=hb,
                 tag=str(self._auth_ctx().get("device_id") or ""),
-                exclude_user_notifications=self._auth_ctx().get("role") == "ws_member")
+                exclude_user_notifications=self._auth_ctx().get("role") == "ws_member",
+                after=_events_cursor(self, query_params))
             return
         # GET /v1/workspaces/archived — operator-only archive listing.
         if path == "/v1/workspaces/archived":
@@ -7544,9 +7605,9 @@ def serve_http(
     init_error_box: list[str] | None = None,
 ) -> ThreadingHTTPServer:
     try:
-        from .events import reset_bus
+        from .events import reopen_bus
 
-        reset_bus()
+        reopen_bus()
     except Exception:
         pass
     attrs: dict = {

@@ -169,6 +169,47 @@ def _passthrough_payload(body: dict[str, Any]) -> dict[str, Any]:
     return {str(k): v for k, v in body.items() if k not in {"verb", "project"}}
 
 
+def _emit_a2a_delta(verb: str, body: dict[str, Any], result: dict[str, Any]) -> None:
+    """Best-effort delta event for successful A2A state mutations."""
+    try:
+        if not isinstance(result, dict) or not result.get("ok", True):
+            return
+        from .events import emit_event
+
+        project = str(body.get("project") or "")
+        if verb in {"mail.put", "mail.ack"}:
+            payload: dict[str, Any] = {
+                "action": "create" if verb == "mail.put" else "ack",
+                "verb": verb,
+                "project": project,
+                "a2a": True,
+            }
+            for key in ("conversation_id", "to_did", "message_id", "id"):
+                value = str(body.get(key) or "").strip()
+                if value:
+                    payload[key] = value
+            emit_event("inbox.changed", payload)
+        elif verb == "presence":
+            raw_payload = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+            status = str(
+                body.get("status") or raw_payload.get("status") or "updated")
+            peer = str(
+                body.get("peer") or body.get("did") or body.get("agent")
+                or raw_payload.get("peer") or raw_payload.get("did") or "")
+            payload = {
+                "action": "presence",
+                "verb": verb,
+                "project": project,
+                "status": status,
+                "source": "a2a",
+            }
+            if peer:
+                payload["peer_id"] = peer
+            emit_event("peer.status", payload)
+    except Exception:  # noqa: BLE001 - SSE never blocks board proxying
+        pass
+
+
 def handle_a2a_mail(body: dict[str, Any], config: RelayConfig | None = None) -> dict[str, Any]:
     verb = str(body.get("verb") or "mail.put")
     project = str(body.get("project") or "")
@@ -179,7 +220,7 @@ def handle_a2a_mail(body: dict[str, Any], config: RelayConfig | None = None) -> 
         return list_peers(project=project, config=cfg)
     if verb == "mail.put":
         raw_payload = body.get("payload") if isinstance(body.get("payload"), dict) else body.get("body")
-        return mail_put(
+        result = mail_put(
             to_did=str(body.get("to_did") or ""),
             conversation_id=str(body.get("conversation_id") or ""),
             payload=raw_payload if isinstance(raw_payload, dict) else {"text": str(raw_payload or "")},
@@ -187,6 +228,10 @@ def handle_a2a_mail(body: dict[str, Any], config: RelayConfig | None = None) -> 
             config=cfg,
             to=str(body.get("to") or ""),
         )
+        _emit_a2a_delta(verb, body, result)
+        return result
     if verb in {"mail.ack", "presence", "thread.list", "thread.get"}:
-        return _board_request(cfg, verb=verb, project=project, payload=_passthrough_payload(body))
+        result = _board_request(cfg, verb=verb, project=project, payload=_passthrough_payload(body))
+        _emit_a2a_delta(verb, body, result)
+        return result
     return {"ok": False, "error": "unsupported_verb", "detail": verb}
