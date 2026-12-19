@@ -215,6 +215,43 @@ class TestDiscordInbound(unittest.TestCase):
         self.assertEqual(self.io.deleted, [("discord-token", 123, "1000")])
         self.assertEqual(self.io.sent[-1]["text"], "Calendar empty.")
 
+    def test_default_ingress_routes_to_main_client(self):
+        from agents_relay.discord_adapter import _pref_key, _set_chat_pref, inject_text
+
+        seen = []
+
+        def fake_turn(**kwargs):
+            seen.append(kwargs)
+            return _result("ok")
+
+        pref_key = _pref_key(123)
+        inject_text(channel_id=123, text="hello", config=self.cfg, on_turn=fake_turn)
+        _set_chat_pref(pref_key, "persona", "cos")
+        inject_text(channel_id=123, text="hello", config=self.cfg, on_turn=fake_turn)
+        _set_chat_pref(pref_key, "persona", "")
+        _set_chat_pref(pref_key, "ws", "ws-bound")
+        inject_text(channel_id=123, text="hello", config=self.cfg, on_turn=fake_turn)
+
+        self.assertEqual(seen[0]["persona"], "main_client")
+        self.assertEqual(seen[1]["persona"], "cos")
+        self.assertNotIn("persona", seen[2])
+        self.assertEqual(seen[2]["workspace"], "ws-bound")
+
+    def test_persona_command_accepts_main_client_binding(self):
+        from agents_workspace import Host
+
+        from agents_relay.discord_adapter import _chat_persona, _persona_text, _pref_key, _set_chat_pref
+
+        Host.from_env().create("ws-main")
+        pref_key = _pref_key(123)
+        shown = _persona_text(pref_key, "", self.cfg)
+        self.assertTrue(shown.startswith("persona: main_client\n"))
+        self.assertIn("available: main_client", shown)
+        _set_chat_pref(pref_key, "ws", "ws-main")
+        out = _persona_text(pref_key, "main_client", self.cfg)
+        self.assertEqual(out, "persona: main_client")
+        self.assertEqual(_chat_persona(pref_key), "main_client")
+
     def test_inject_denies_non_allowlisted_channel(self):
         from agents_relay.discord_adapter import inject_text
 

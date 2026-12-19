@@ -232,6 +232,7 @@ class TestHttpTurn(unittest.TestCase):
                     self.assertEqual(alert_resp.status, 200)
                     alert_data = json.loads(alert_resp.read().decode())
                     self.assertTrue(alert_data["notified"])
+                    self.assertEqual(turn_calls[-1].get("persona"), "main_client")
                     mock_send.assert_called_once()
                 finally:
                     tg_server.shutdown()
@@ -465,6 +466,43 @@ class TestTelegramFormat(unittest.TestCase):
         self.assertEqual(recorded[0]["message"], "Hallo")
         self.assertTrue(recorded[1]["new_session"])
         self.assertEqual(recorded[1]["message"], "Start working")
+
+    def test_telegram_default_ingress_routes_to_main_client(self):
+        from agents_relay.loop_client import LoopTurnResult
+        from agents_relay.telegram_adapter import _pref_key, _set_chat_pref, handle_inbound_text
+
+        cfg = RelayConfig(
+            loop_cmd=("python", "-m", "runner.loop"),
+            loop_provider="echo",
+            relay_secret="",
+            telegram_bot_token="fake_bot_token",
+            telegram_allowed_chat_ids=(12345,),
+            relay_host="127.0.0.1",
+            relay_port=8787,
+            telegram_poll_timeout=1,
+        )
+        recorded = []
+
+        def fake_turn(**kwargs):
+            recorded.append(kwargs)
+            return LoopTurnResult(
+                reply="ok", session="ses_x", user_id="u_1",
+                alias="telegram:12345", returncode=0, stderr="")
+
+        pref_key = _pref_key(12345)
+        with patch("agents_relay.telegram_adapter.send_message", return_value={"ok": True}):
+            handle_inbound_text(chat_id=12345, text="hello", config=cfg, on_turn=fake_turn)
+            _set_chat_pref(pref_key, "persona", "cos", cfg)
+            handle_inbound_text(chat_id=12345, text="hello", config=cfg, on_turn=fake_turn)
+            _set_chat_pref(pref_key, "persona", "", cfg)
+            _set_chat_pref(pref_key, "ws", "ws-bound", cfg)
+            handle_inbound_text(chat_id=12345, text="hello", config=cfg, on_turn=fake_turn)
+
+        self.assertEqual(recorded[0]["persona"], "main_client")
+        self.assertEqual(recorded[1]["persona"], "cos")
+        self.assertNotIn("persona", recorded[2])
+        self.assertEqual(recorded[2]["workspace"], "ws-bound")
+        _set_chat_pref(pref_key, "ws", "", cfg)
 
 
     def test_humanize_status_calendar_progress(self):
@@ -974,6 +1012,35 @@ class TestWebhook(unittest.TestCase):
             self.assertEqual(res, {"ok": False, "error": "unauthorized"})
             res2 = handle_webhook("ci", {"status": "failed"}, raw_body=b"{}", secret_header="anything", config=cfg, notify_turn=False)
             self.assertEqual(res2, {"ok": False, "error": "unauthorized"})
+
+    def test_webhook_default_ingress_routes_to_main_client(self):
+        from agents_relay.loop_client import LoopTurnResult
+
+        cfg = _test_config()
+        calls = []
+
+        def fake_turn(**kwargs):
+            calls.append(kwargs)
+            return LoopTurnResult(
+                reply="ok", session="ses_hook", user_id="u_1",
+                alias="webhook", returncode=0, stderr="")
+
+        with patch("agents_relay.webhooks.run_loop_turn", side_effect=fake_turn):
+            handle_webhook(
+                "ci", {"status": "failed"}, raw_body=b"{}",
+                secret_header="whsec", config=cfg)
+            handle_webhook(
+                "ci", {"status": "failed", "persona": "cos"}, raw_body=b"{}",
+                secret_header="whsec", config=cfg)
+            handle_webhook(
+                "ci", {"status": "failed", "workspace": "ws-bound"}, raw_body=b"{}",
+                secret_header="whsec", config=cfg)
+
+        self.assertEqual(calls[0]["persona"], "main_client")
+        self.assertTrue(calls[0]["new_session"])
+        self.assertEqual(calls[1]["persona"], "cos")
+        self.assertEqual(calls[2]["persona"], "")
+        self.assertEqual(calls[2]["workspace"], "ws-bound")
 
 
 class TestStream(unittest.TestCase):

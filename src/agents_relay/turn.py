@@ -28,6 +28,19 @@ REASONING_LEVELS = frozenset({"auto", "off", "low", "medium", "high"})
 ACP_OPTION_KEYS = ("acp_mode", "thought_level", "speed")
 ACP_OPTION_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 USER_ID_RE = re.compile(r"^u_[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
+MAIN_CLIENT_PERSONA = "main_client"
+
+
+def external_default_persona(explicit_persona: str = "", explicit_workspace: str = "") -> str:
+    """Ingress persona: explicit specialist, workspace-bound default, else main client."""
+    specialist = explicit_persona.strip()
+    if specialist:
+        return specialist
+    if explicit_workspace.strip():
+        return ""
+    return MAIN_CLIENT_PERSONA
+
+
 _STREAM_READ = 4096
 _BATCH_MAX = 256
 _BATCH_WAIT = 0.03

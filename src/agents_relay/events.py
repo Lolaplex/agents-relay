@@ -14,6 +14,18 @@ from typing import Any
 log = logging.getLogger("agents_relay.events")
 
 REPLAY_LIMIT = 512
+DELEGATION_STARTED = "delegation.started"
+DELEGATION_BLOCKED = "delegation.blocked"
+DELEGATION_DONE = "delegation.done"
+DELEGATION_FAILED = "delegation.failed"
+DELEGATION_EVENT_TYPES = frozenset({
+    DELEGATION_STARTED,
+    DELEGATION_BLOCKED,
+    DELEGATION_DONE,
+    DELEGATION_FAILED,
+})
+MISSION_UPDATED = "mission.updated"
+DELEGATION_PAYLOAD_KEYS = frozenset({"mission_id", "task_id", "specialist", "summary"})
 
 
 @dataclass
@@ -223,6 +235,43 @@ def emit_event(
     workspace: str = "",
 ) -> dict[str, Any]:
     return _BUS.emit(kind, payload, workspace=workspace)
+
+
+def emit_delegation_event(
+    kind: str,
+    payload: dict[str, Any],
+    *,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Emit one canonical delegation lifecycle event (klanker MAIN-2).
+
+    Producers may add detail fields, but the wire contract always carries
+    ``mission_id``, ``task_id``, ``specialist`` and ``summary``.
+    """
+    if kind not in DELEGATION_EVENT_TYPES:
+        raise ValueError(f"unknown delegation event type: {kind!r}")
+    row = dict(payload or {})
+    missing = sorted(key for key in DELEGATION_PAYLOAD_KEYS if key not in row)
+    if missing:
+        raise ValueError(f"delegation payload missing: {', '.join(missing)}")
+    for key in ("mission_id", "task_id", "specialist"):
+        if not str(row.get(key) or "").strip():
+            raise ValueError(f"delegation payload empty: {key}")
+    if not isinstance(row.get("summary"), str):
+        raise ValueError("delegation payload summary must be a string")
+    return emit_event(kind, row, workspace=workspace)
+
+
+def emit_mission_updated(
+    payload: dict[str, Any],
+    *,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Emit the canonical mission snapshot/update event."""
+    row = dict(payload or {})
+    if not str(row.get("mission_id") or "").strip():
+        raise ValueError("mission.updated payload requires mission_id")
+    return emit_event(MISSION_UPDATED, row, workspace=workspace)
 
 
 def shutdown_all() -> None:
