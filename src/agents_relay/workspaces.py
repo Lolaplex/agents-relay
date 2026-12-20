@@ -80,6 +80,131 @@ def _write_json_object(path: Path, data: dict) -> None:
         _atomic_json_write(path, data)
 
 
+def _canonical_uid(value: object) -> str:
+    """Canonical user-plane uid, never a malformed identity string."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        return _valid_id(text)
+    except ValueError:
+        return ""
+
+
+def workspace_owner_uid(ws: Workspace) -> str:
+    """Owner uid for legacy unstamped workspace sessions.
+
+    Shared workspaces may carry an explicit replicated ``owner_uid`` /
+    ``owner_user`` marker in ``workspace.json``.  Local workspaces fall
+    back to the host owner plane.  Malformed markers fail closed to the
+    host owner rather than inventing a second owner.
+    """
+    meta = _read_json_object(
+        Path(getattr(ws, "workspace_file", Path(ws.dir) / "workspace.json")))
+    for key in ("owner_uid", "owner_user"):
+        uid = _canonical_uid(meta.get(key))
+        if uid:
+            return uid
+    execution = getattr(ws, "execution", {})
+    if isinstance(execution, dict):
+        owner_ref = str(execution.get("owner") or "").strip()
+        # execution.owner is a peer/device id in the workspace contract,
+        # not user-plane evidence.  Resolve it through the member binding;
+        # only an actual user-plane id may stand as owner_uid directly.
+        uid = _canonical_uid(owner_ref)
+        if uid and uid.startswith("u_"):
+            return uid
+        if uid:
+            try:
+                if ws.host.user_exists(uid):
+                    return uid
+            except Exception:  # noqa: BLE001 - member/device resolution below
+                pass
+            try:
+                from agents_workspace.members import resolve_member_user_id
+
+                bound = _canonical_uid(resolve_member_user_id(ws, owner_ref))
+                if bound:
+                    return bound
+            except Exception:  # noqa: BLE001 - fail through to host owner
+                pass
+    try:
+        return _canonical_uid(ws.host.owner_user_id(create=True))
+    except Exception:  # noqa: BLE001 - owner lookup is best-effort
+        return ""
+
+
+def actor_uid_for_context(ctx: dict, ws: Workspace | None = None) -> str:
+    """Canonical end-user uid for one authenticated HTTP auth context.
+
+    Admin tokens are operator credentials, not a user actor, and therefore
+    deliberately resolve to no scoped uid.  ws_member devices resolve only
+    through the workspace member binding; an unbound member never inherits
+    the owner identity.
+    """
+    if not isinstance(ctx, dict):
+        return ""
+    kind = str(ctx.get("kind") or "")
+    if kind == "device":
+        device_id = str(ctx.get("device_id") or "").strip()
+        role = str(ctx.get("role") or "")
+        meta: dict = {}
+        if device_id:
+            try:
+                from .devices import load_devices
+
+                raw = load_devices().get(device_id)
+                meta = raw if isinstance(raw, dict) else {}
+            except Exception:  # noqa: BLE001 - device metadata is advisory
+                meta = {}
+        if role == "ws_member":
+            if ws is not None and device_id:
+                try:
+                    from agents_workspace.members import resolve_member_user_id
+
+                    uid = _canonical_uid(resolve_member_user_id(ws, device_id))
+                    if uid:
+                        return uid
+                except Exception:  # noqa: BLE001 - fail closed below
+                    pass
+            for key in ("user_id", "uid"):
+                uid = _canonical_uid(meta.get(key))
+                if uid:
+                    return uid
+            return ""
+        if role in ("host", "client", "hub"):
+            for key in ("user_id", "uid"):
+                uid = _canonical_uid(meta.get(key))
+                if uid:
+                    return uid
+            if ws is not None:
+                return workspace_owner_uid(ws)
+            try:
+                return _canonical_uid(Host.from_env().owner_user_id(create=True))
+            except Exception:  # noqa: BLE001
+                return ""
+        return ""
+    if kind == "cookie":
+        raw_user = str(ctx.get("user") or "").strip()
+        uid = _canonical_uid(raw_user)
+        if uid and raw_user.startswith("u_"):
+            return uid
+        if uid:
+            try:
+                host = ws.host if ws is not None else Host.from_env()
+                if host.user_exists(uid):
+                    return uid
+            except Exception:  # noqa: BLE001 - unknown users fall through to owner
+                pass
+        if ws is not None:
+            return workspace_owner_uid(ws)
+        try:
+            return _canonical_uid(Host.from_env().owner_user_id(create=True))
+        except Exception:  # noqa: BLE001
+            return ""
+    return ""
+
+
 def _ensure_workspace_origin(host: Host, ws: Workspace) -> None:
     """Backfill origin_host_id for older agents-workspace creates."""
     path = Path(getattr(ws, "workspace_file", Path(ws.dir) / "workspace.json"))
@@ -1199,6 +1324,8 @@ def _synced_row(ws: Workspace, sid: str, meta: dict, persona: str) -> dict:
         "workspace": getattr(ws, "id", ""),
         "synced": True,
     }
+    if _canonical_uid(meta.get("uid")):
+        row["uid"] = _canonical_uid(meta.get("uid"))
     for key in ("title", "last_active", "last_message", "last_role",
                 "host", "branch", "repo", "channel", "conversation"):
         if meta.get(key):
@@ -1216,6 +1343,109 @@ def session_meta_path(ws: Workspace) -> Path:
 
 def _read_session_meta(ws: Workspace) -> dict:
     return _read_json_object(session_meta_path(ws))
+
+
+def _stamped_session_uid(row: dict, overlay: dict | None = None,
+                         synced: dict | None = None) -> str:
+    """Canonical uid stamped on one session row, or ``""`` for legacy rows."""
+    sid = str((row or {}).get("id") or "")
+    meta = (overlay or {}).get(sid)
+    meta = meta if isinstance(meta, dict) else {}
+    synced = synced if isinstance(synced, dict) else {}
+    for value in (
+        meta.get("uid"),
+        (row or {}).get("uid"),
+        synced.get("uid"),
+    ):
+        uid = _canonical_uid(value)
+        if uid:
+            return uid
+    return ""
+
+
+def session_uid(ws: Workspace, session_id: str, persona: str = "") -> str:
+    """Effective owner uid of one session, with legacy owner fallback."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    row: dict = {"id": sid}
+    try:
+        rec = _session_store(ws).get(sid, persona=persona or None)
+        if rec is not None:
+            row = rec.to_dict()
+    except Exception:  # noqa: BLE001 - synced/overlay metadata still answer
+        pass
+    try:
+        from .storeproj import synced_session
+
+        synced = synced_session(ws, sid) or {}
+    except Exception:  # noqa: BLE001 - absent projection means no stamp
+        synced = {}
+    stamped = _stamped_session_uid(row, _read_session_meta(ws), synced)
+    return stamped or workspace_owner_uid(ws)
+
+
+def session_visible_to_uid(ws: Workspace, session_id: str, uid: str,
+                           persona: str = "") -> bool:
+    """True when canonical ``uid`` may read one session.
+
+    Durable conversation/room sessions are shared workspace context, not a
+    1:1 continuum lane, so uid ownership does not partition them.
+    """
+    wanted = _canonical_uid(uid)
+    try:
+        row = get_session(ws, persona, session_id)
+    except Exception:  # noqa: BLE001 - missing/corrupt rows fail closed below
+        row = None
+    if row is not None and str(row.get("conversation") or "").strip():
+        return bool(wanted)
+    return bool(wanted) and session_uid(ws, session_id, persona) == wanted
+
+
+def stamp_session_uid(ws: Workspace, session_id: str, uid: str) -> bool:
+    """Stamp canonical uid ownership in overlay + replicated session datom.
+
+    The overlay gives immediate local reads; ``session:uid`` rides the same
+    store projection as titles/tombstones so ws-share peers enforce the same
+    ownership boundary after replication.
+    """
+    sid = str(session_id or "").strip()
+    clean = _canonical_uid(uid)
+    if not sid or not clean:
+        return False
+    path = session_meta_path(ws)
+    data = _read_session_meta(ws)
+    row = data.get(sid) if isinstance(data.get(sid), dict) else {}
+    row["uid"] = clean
+    data[sid] = row
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_json_object(path, data)
+    except OSError:
+        return False
+    try:
+        from .storeproj import _connect_for_write, _fresh_ord, _next_seq, _node
+
+        conn = _connect_for_write(ws)
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO attr"
+                " (name, value_type, cardinality, doc)"
+                " VALUES ('session:uid', 'text', 'one', 'session owner uid')")
+            from agents_store.ingest import ingest
+
+            node = _node()
+            origin = f"relay@{node}:{sid}:uid"
+            ingest(
+                conn, origin, _next_seq(conn, origin), _fresh_ord(conn, node),
+                [(f"session:{sid}", "session:uid", clean, True)],
+            )
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - replicated projection is additive
+        pass
+    invalidate_workspace_read_cache()
+    return True
 
 
 def normalize_origin_channel(value: str, conversation: str = "") -> str:
@@ -1243,7 +1473,7 @@ def _apply_session_overlay(ws: Workspace, row: dict, overlay: dict | None = None
     all_meta = _read_session_meta(ws) if overlay is None else overlay
     meta = all_meta.get(sid)
     if isinstance(meta, dict):
-        for key in ("title", "origin_channel"):
+        for key in ("title", "origin_channel", "uid"):
             if str(meta.get(key) or "").strip():
                 row[key] = str(meta.get(key) or "").strip()
     if not str(row.get("origin_channel") or "").strip():
@@ -1342,6 +1572,7 @@ def _session_file_channel_meta(ws: Workspace, persona: str = "") -> dict[str, di
 
 
 def list_sessions(ws: Workspace, persona: str = "", user: str = "",
+                  uid: str = "",
                   include_empty: bool = False,
                   empty_grace_sec: int = 900,
                   include_internal: bool = False) -> list[dict]:
@@ -1508,6 +1739,18 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
             continue
         extras.append(row)
     out = [_apply_session_overlay(ws, dict(row), overlay) for row in rows + extras]
+    wanted_uid = _canonical_uid(uid)
+    if wanted_uid:
+        owner_uid = workspace_owner_uid(ws)
+
+        def _visible(row: dict) -> bool:
+            if str((row or {}).get("conversation") or "").strip():
+                return True
+            sid = str((row or {}).get("id") or "")
+            stamped = _stamped_session_uid(row, overlay, live_synced.get(sid))
+            return (stamped or owner_uid) == wanted_uid
+
+        out = [row for row in out if _visible(row)]
     out.sort(
         key=lambda r: str(r.get("last_active") or r.get("created_at") or ""),
         reverse=True)
@@ -1592,20 +1835,25 @@ def delete_session(ws: Workspace, persona: str, session_id: str) -> bool:
 
 
 def create_session(ws: Workspace, persona: str, *, user: str = "",
-                   channel: str = "", workdir: str = "") -> dict:
+                   uid: str = "", channel: str = "", workdir: str = "") -> dict:
     """Mint a session via the identity resolve path (API/CLI only)."""
     try:
         from agents_traces.identity import IdentityStore
     except ImportError as exc:
         raise RuntimeError("agents-traces required for session routes") from exc
+    clean_uid = _canonical_uid(uid)
     store = IdentityStore(workspace=ws)
     res = store.resolve(
         channel=channel or "http",
-        user=user or "anonymous",
+        user=user or clean_uid or "anonymous",
+        user_id=clean_uid,
         persona=persona,
         workdir=workdir,
         new_session=True,
     )
     row = res.session.to_dict()
+    if clean_uid:
+        stamp_session_uid(ws, str(row.get("id") or ""), clean_uid)
+        row["uid"] = clean_uid
     invalidate_workspace_read_cache()
     return row

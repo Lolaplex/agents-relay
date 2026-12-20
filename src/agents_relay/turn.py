@@ -880,7 +880,33 @@ def _emit_session_changed_event(session: str, workspace: str = "", persona: str 
         pass
 
 
+def _stamp_session_uid(workspace: str, session: str, user_id: str) -> None:
+    """Persist canonical actor uid ownership for a completed continuum turn."""
+    uid = str(user_id or "").strip()
+    if not uid or not session:
+        return
+    try:
+        from .workspaces import stamp_session_uid
+
+        if workspace:
+            ws = resolve_workspace_id(workspace)
+        else:
+            from agents_workspace import Workspace
+
+            ws = Workspace.from_env()
+        stamp_session_uid(ws, session, uid)
+    except Exception:  # noqa: BLE001 - ownership metadata never fails a turn
+        pass
+
+
+def _continuum_owner_uid(params: TurnParams) -> str:
+    if params.conversation or params.room_mode:
+        return ""
+    return params.user_id
+
+
 def _emit_turn_session_changed(params: TurnParams, session: str) -> None:
+    _stamp_session_uid(params.workspace, session, _continuum_owner_uid(params))
     _emit_session_changed_event(session, params.workspace, params.persona)
 
 
@@ -1074,6 +1100,7 @@ def _finish_stream(
     stderr_lines: Iterable[str] = (),
     workspace: str = "",
     persona: str = "",
+    user_id: str = "",
 ) -> Iterator[StreamEvent]:
     """Tail delta + attachment notes + trailer — shared by both iterators."""
     marker = LOOP_TRAILER_MARKER
@@ -1091,8 +1118,10 @@ def _finish_stream(
             "alias": parsed["alias"],
         }
     yield from _note_deltas(notes, body)
+    session_id = str(meta.get("session") or "")
+    _stamp_session_uid(workspace, session_id, user_id)
     _emit_session_changed_event(
-        str(meta.get("session") or ""), workspace=workspace, persona=persona)
+        session_id, workspace=workspace, persona=persona)
     error = str(meta.get("error") or "") or _stream_failure_reason(returncode, body, stderr_lines)
     if error:
         yield StreamEvent(type="error", text=error, data={"error": error})
@@ -1194,7 +1223,7 @@ def iter_loop_stream(
                     emitted = len(body)
                     rc = int(proc.wait(timeout=timeout_sec))
                     stderr_thread.join(timeout=1)
-                    yield from _finish_stream(pending, emitted, notes, meta, rc, stderr_lines, params.workspace, params.persona)
+                    yield from _finish_stream(pending, emitted, notes, meta, rc, stderr_lines, params.workspace, params.persona, _continuum_owner_uid(params))
                     return
                 safe = _trailer_safe_length(pending, marker)
                 if safe > emitted:
@@ -1203,7 +1232,7 @@ def iter_loop_stream(
                     yield StreamEvent(type="delta", text=piece)
             rc = int(proc.wait(timeout=timeout_sec))
             stderr_thread.join(timeout=1)
-            yield from _finish_stream(pending, emitted, notes, None, rc, stderr_lines, params.workspace, params.persona)
+            yield from _finish_stream(pending, emitted, notes, None, rc, stderr_lines, params.workspace, params.persona, _continuum_owner_uid(params))
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -1438,7 +1467,7 @@ def iter_loop_stream_live(
                     emitted = len(body)
                     meta = _parse_trailer(trailer_part)
                     rc = proc.wait(timeout=5) if proc.poll() is None else int(proc.returncode or 0)
-                    yield from _finish_stream(pending, emitted, notes, meta, rc, stderr_lines, params.workspace, params.persona)
+                    yield from _finish_stream(pending, emitted, notes, meta, rc, stderr_lines, params.workspace, params.persona, _continuum_owner_uid(params))
                     return
                 safe = _trailer_safe_length(pending, marker)
                 if safe > emitted:
@@ -1450,7 +1479,7 @@ def iter_loop_stream_live(
                     yield StreamEvent(type="delta", text=piece)
 
             rc = proc.wait(timeout=5) if proc.poll() is None else int(proc.returncode or 0)
-            yield from _finish_stream(pending, emitted, notes, None, rc, stderr_lines, params.workspace, params.persona)
+            yield from _finish_stream(pending, emitted, notes, None, rc, stderr_lines, params.workspace, params.persona, _continuum_owner_uid(params))
         finally:
             if proc.poll() is None:
                 _kill()

@@ -949,7 +949,8 @@ def handle_chat_stream(
         "session": str(body.get("session") or "").strip(),
         "workspace": ws_ref,
         "persona": persona_ref,
-        "user": config.web_user,
+        "user": str(body.get("user_id") or "").strip() or config.web_user,
+        "user_id": str(body.get("user_id") or "").strip(),
         "mode": mode,
     }
     from .state import resolve_state_dir
@@ -963,9 +964,10 @@ def handle_chat_stream(
     background = mode == "background"
     params = TurnParams(
         channel="web",
-        user=config.web_user,
+        user=str(body.get("user_id") or "").strip() or config.web_user,
         message=text or ("(attachment)" if attach_paths else ""),
         session="" if background else str(body.get("session") or "").strip(),
+        user_id=str(body.get("user_id") or "").strip(),
         new_session=bool(body.get("new_session")) or background,
         provider=str(body.get("provider") or "").strip(),
         model=str(body.get("model") or "").strip(),
@@ -979,6 +981,7 @@ def handle_chat_stream(
         thought_level=str(body.get("thought_level") or "").strip(),
         speed=str(body.get("speed") or "").strip(),
         attachments=attach_paths,
+        actor=dict(body.get("actor") or {}) if isinstance(body.get("actor"), dict) else {},
         steer_file=str(steer_path),
     )
 

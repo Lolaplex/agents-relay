@@ -328,6 +328,104 @@ def _body_ws(body: dict) -> str:
     return str((body or {}).get("workspace") or "").strip()
 
 
+def _read_uid_scope(ctx: dict, ws) -> tuple[str, bool]:
+    """``(uid, scoped)`` for user-actor read surfaces; admin stays global."""
+    if str((ctx or {}).get("kind") or "") not in ("cookie", "device"):
+        return "", False
+    try:
+        from .workspaces import actor_uid_for_context
+
+        return actor_uid_for_context(ctx, ws), True
+    except Exception:  # noqa: BLE001 - fail closed as scoped-but-unknown
+        return "", True
+
+
+def _session_read_allowed_for_ctx(ctx: dict, ws, session_id: str,
+                                  persona: str = "") -> bool:
+    """Uid-scoped read gate for one session; admin/operator stays global."""
+    scope_uid, scoped = _read_uid_scope(ctx, ws)
+    if not scoped:
+        return True
+    if not scope_uid:
+        # Planeless legacy actor (e.g. unbound member/sync device): no uid
+        # evidence on the request, so no user-scope filter applies.
+        return True
+    try:
+        from .workspaces import session_visible_to_uid
+
+        return session_visible_to_uid(ws, session_id, scope_uid, persona)
+    except Exception:  # noqa: BLE001 - privacy gates fail closed
+        return False
+
+
+def _apply_actor_uid(ctx: dict, body: dict) -> str:
+    """Bind a turn body to the authenticated end-user uid.
+
+    Admin/operator credentials stay unscoped so host automation can still
+    address a user plane explicitly.  Cookie and device callers are end-user
+    actors: their canonical uid wins over any client-supplied ``user_id``
+    (display input is never identity evidence).  Returns an error string
+    when the caller explicitly targets another user's existing session.
+    """
+    if str((ctx or {}).get("kind") or "") not in ("cookie", "device"):
+        return ""
+    ws_ref = _body_ws(body)
+    if not ws_ref:
+        return ""
+    try:
+        ws = resolve_workspace_id(ws_ref)
+    except ValueError:
+        return ""  # ordinary workspace validation reports the 400 later
+    try:
+        from .workspaces import (
+            actor_uid_for_context,
+            get_session,
+            session_visible_to_uid,
+        )
+
+        uid = actor_uid_for_context(ctx, ws)
+    except Exception:  # noqa: BLE001 - identity failure must fail closed, not owner-fallback
+        return "actor identity unavailable"
+    if not uid:
+        # Legacy unbound guests may run planeless where workspace policy allows,
+        # but their client-supplied uid is never identity evidence and an
+        # explicit existing session cannot be proven safe to enter.
+        body.pop("user_id", None)
+        if str((body or {}).get("session") or "").strip():
+            return "actor identity unavailable"
+        return ""
+    body["user_id"] = uid
+    room = bool(str((body or {}).get("conversation") or "").strip())
+    raw_room_mode = (body or {}).get("room_mode")
+    if isinstance(raw_room_mode, str):
+        room = room or raw_room_mode.strip().lower() in ("1", "true", "yes", "on")
+    else:
+        room = room or bool(raw_room_mode)
+    if not room:
+        actor = body.get("actor") if isinstance(body.get("actor"), dict) else {}
+        actor = dict(actor)
+        display = str((body or {}).get("user") or "").strip()
+        if display and display != uid:
+            actor.setdefault("subject", display)
+            actor.setdefault("display_name", display)
+        actor.pop("member_id", None)
+        actor.pop("uid", None)
+        actor["user_id"] = uid
+        body["actor"] = actor
+        # Canonical uid is the DM identity key; display names stay actor metadata.
+        body["user"] = uid
+    sid = str((body or {}).get("session") or "").strip()
+    persona = str((body or {}).get("persona") or "").strip()
+    if sid and not room:
+        try:
+            existing = get_session(ws, persona, sid)
+        except Exception:  # noqa: BLE001 - unreadable records fail closed below
+            existing = {"id": sid}
+        if existing is not None and not session_visible_to_uid(ws, sid, uid, persona):
+            return "session belongs to another user"
+    return ""
+
+
 def _telegram_delivery_summary(record: dict) -> tuple[bool, list[int], list[str]]:
     """Backward-compatible `/v1/alert` delivery fields from one notification."""
     delivery = (record.get("deliveries") or {}).get("telegram")
@@ -1848,12 +1946,14 @@ def _sidebar_payload(ctx: dict, query_params: dict,
             personas = list_personas(active)
         except Exception:  # noqa: BLE001 - one bad persona projection must not blank the sidebar
             personas = []
+        scope_uid, scoped = _read_uid_scope(ctx, active)
         for persona in personas:
             pid = str((persona or {}).get("id") or "")
             if not pid:
                 continue
             try:
-                sessions_by_persona[pid] = list_sessions(active, persona=pid)
+                sessions_by_persona[pid] = list_sessions(
+                    active, persona=pid, uid=scope_uid)
             except Exception:  # noqa: BLE001 - fail this persona empty, not the aggregate
                 sessions_by_persona[pid] = []
 
@@ -4572,6 +4672,10 @@ class TurnHandler(BaseHTTPRequestHandler):
             if turn_denied:
                 self.send_error(403, turn_denied)
                 return
+            actor_error = _apply_actor_uid(ctx, body)
+            if actor_error:
+                self.send_error(403, actor_error)
+                return
             directive_error = turn_directive_error(body)
             if directive_error:
                 self.send_error(400, directive_error)
@@ -4736,6 +4840,10 @@ class TurnHandler(BaseHTTPRequestHandler):
             if turn_denied:
                 self.send_error(403, turn_denied)
                 return
+            actor_error = _apply_actor_uid(ctx, body)
+            if actor_error:
+                self.send_error(403, actor_error)
+                return
             directive_error = turn_directive_error(body)
             if directive_error:
                 self.send_error(400, directive_error)
@@ -4786,6 +4894,10 @@ class TurnHandler(BaseHTTPRequestHandler):
         turn_denied = _ws_member_turn_denied(ctx, body)
         if turn_denied:
             self.send_error(403, turn_denied)
+            return
+        actor_error = _apply_actor_uid(ctx, body)
+        if actor_error:
+            self.send_error(403, actor_error)
             return
         if path == "/v1/turn":
             directive_error = turn_directive_error(body)
@@ -4964,9 +5076,15 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(403, "ws_member cannot set workdir/policy fields")
                 return
             try:
+                from .workspaces import actor_uid_for_context, _canonical_uid
+
+                actor_uid = actor_uid_for_context(self._auth_ctx(), ws) \
+                    if str(self._auth_ctx().get("kind") or "") in ("cookie", "device") \
+                    else _canonical_uid(body.get("user_id"))
                 rec = create_session(
                     ws, persona,
                     user=str(body.get("user") or body.get("user_id") or ""),
+                    uid=actor_uid,
                     channel=str(body.get("channel") or ""),
                     workdir=str(body.get("workdir") or ""),
                 )
@@ -5217,12 +5335,14 @@ class TurnHandler(BaseHTTPRequestHandler):
             include_empty = str(
                 query_params.get("include_empty") or query_params.get("all") or ""
             ).strip().lower() in ("1", "true", "yes")
+            scope_uid, scoped = _read_uid_scope(self._auth_ctx(), ws)
             try:
                 include_internal = str(
                     query_params.get("include_internal") or ""
                 ).strip().lower() in ("1", "true", "yes")
                 rows = list_sessions(
-                    ws, persona=persona, user=user, include_empty=include_empty,
+                    ws, persona=persona, user=user, uid=scope_uid,
+                    include_empty=include_empty,
                     include_internal=include_internal)
             except RuntimeError as exc:
                 self.send_error(501, str(exc))
@@ -5244,6 +5364,9 @@ class TurnHandler(BaseHTTPRequestHandler):
             if remote_query_dispatch is not None and remote_query_dispatch(
                     self, self.path.split("?", 1)[0], query_params):
                 return
+            self.send_error(404, "unknown session")
+            return
+        if not _session_read_allowed_for_ctx(self._auth_ctx(), ws, sid, persona):
             self.send_error(404, "unknown session")
             return
         payload = {"ok": True, "session": rec}
@@ -6724,6 +6847,10 @@ class TurnHandler(BaseHTTPRequestHandler):
             ws = self._require_ws_access(parts[3])
             if ws is None:
                 return
+            if not _session_read_allowed_for_ctx(
+                    self._auth_ctx(), ws, parts[5]):
+                self._write_json({"ok": False, "error": "session not found"}, 404)
+                return
             self._handle_session_export(ws, parts[5], query_params)
             return
         # GET /v1/workspaces/<ws>/personas/<p>/sessions/<sid>/export
@@ -6738,6 +6865,10 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             ws = self._require_ws_access(parts[3])
             if ws is None:
+                return
+            if not _session_read_allowed_for_ctx(
+                    self._auth_ctx(), ws, parts[7], persona=parts[5]):
+                self._write_json({"ok": False, "error": "session not found"}, 404)
                 return
             self._handle_session_export(ws, parts[7], query_params)
             return
@@ -7787,6 +7918,9 @@ class TurnHandler(BaseHTTPRequestHandler):
             sid = parts[7]
             if not valid_id(sid) and not sid.startswith(("ses_", "proc-", "telegram-", "repl-")):
                 self.send_error(400, f"invalid session id: {sid!r}")
+                return
+            if not _session_read_allowed_for_ctx(self._auth_ctx(), ws, sid, persona):
+                self.send_error(404, "unknown session")
                 return
             from .workspaces import delete_session
 
