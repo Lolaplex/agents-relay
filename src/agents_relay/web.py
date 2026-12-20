@@ -1003,6 +1003,11 @@ def handle_chat_stream(
             persona=persona_ref,
             session_id=str(body.get("session") or "").strip(),
             mode=mode,
+            mission_id=str(body.get("mission_id") or "").strip(),
+            specialist_id=str(body.get("specialist_id") or "").strip(),
+            title=str(body.get("title") or "").strip(),
+            step_summary=str(body.get("step_summary") or "").strip(),
+            trigger_id=str(body.get("trigger_id") or "").strip(),
         )
         entry["journal"].mark_active(run)
     except ValueError as exc:
@@ -1330,6 +1335,18 @@ def _drive_run(run: str, entry: dict[str, Any], params: Any, config: Any) -> Non
                 run_done_hook(run, entry)
             except Exception:  # noqa: BLE001 - lease release never kills reap
                 pass
+        # ORCH-2: the lane lease is free now (run_done_hook released it) —
+        # exactly one soft-queued follow-up may re-enter the lane.
+        try:
+            from .http_adapter import drain_soft_queue_lane
+
+            meta = entry.get("meta") or {}
+            drain_soft_queue_lane(
+                str(meta.get("workspace") or ""),
+                str(meta.get("session") or ""),
+            )
+        except Exception:  # noqa: BLE001 - queue infra never kills reap
+            pass
         _schedule_reap(run, entry)
 
 

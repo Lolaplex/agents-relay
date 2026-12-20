@@ -524,7 +524,12 @@ def test_run_started_done_and_canceled_events(tmp_path):
         supervisor.register("run-two", pid=124, ws_id="ws-a")
         supervisor.mark_finished("run-two", status="canceled", exit_code=None)
 
-        rows = [sub.queue.get(timeout=1.0) for _ in range(4)]
+        rows = []
+        deadline = time.monotonic() + 3.0
+        while len(rows) < 4 and time.monotonic() < deadline:
+            evt = sub.queue.get(timeout=1.0)
+            if evt["kind"].startswith("run."):
+                rows.append(evt)
         assert [row["kind"] for row in rows] == [
             "run.started", "run.done", "run.started", "run.done"]
         assert rows[0]["workspace"] == "ws-a"

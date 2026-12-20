@@ -2047,8 +2047,175 @@ def _hub_peers_payload() -> dict:
     return {"ok": True, "hub": hub_row, "peers": peers}
 
 
+# Soft input queue (klanker ORCH-2): rapid follow-up messages on an active
+# (ws, session) interactive lane enqueue instead of hard-failing with 409.
+# The queue is in-memory only — the caller already holds the text and can
+# re-submit after a relay restart — and drains one message per lease
+# release so lane ordering is preserved end to end.
+_SOFT_QUEUE_LOCK = threading.Lock()
+_SOFT_QUEUES: dict[tuple[str, str], deque[dict[str, Any]]] = {}
+_SOFT_QUEUE_MAX = 64
+
+
+def _soft_queue_key(body: dict) -> tuple[str, str]:
+    return (
+        str((body or {}).get("workspace") or "").strip(),
+        str((body or {}).get("session") or "").strip(),
+    )
+
+
+def soft_queue_len(workspace: str, session: str) -> int:
+    """Pending soft-queued messages on one lane (introspection/tests)."""
+    with _SOFT_QUEUE_LOCK:
+        return len(_SOFT_QUEUES.get((workspace, session)) or ())
+
+
+def reset_soft_queues() -> None:
+    """Drop every pending soft queue lane (test isolation helper)."""
+    with _SOFT_QUEUE_LOCK:
+        _SOFT_QUEUES.clear()
+        _SOFT_DRAIN_ACTIVE.clear()
+
+
+def _enqueue_soft(handler, path: str, body: dict) -> int:
+    """Append one message to its lane queue; returns the 1-based position."""
+    key = _soft_queue_key(body)
+    try:
+        port = int(handler.server.server_address[1])  # type: ignore[index]
+    except Exception:  # noqa: BLE001 - loopback simply never drains then
+        port = 0
+    item = {
+        "path": path,
+        "body": dict(body),
+        "port": port,
+        "secret": str(getattr(handler, "relay_secret", "") or ""),
+        "enqueued_at": time.time(),
+    }
+    item["body"].pop("queue_if_busy", None)
+    with _SOFT_QUEUE_LOCK:
+        lane = _SOFT_QUEUES.setdefault(key, deque())
+        lane.append(item)
+        while len(lane) > _SOFT_QUEUE_MAX:
+            lane.popleft()
+        position = len(lane)
+    return position
+
+
+_SOFT_DRAIN_ACTIVE: set[tuple[str, str]] = set()
+
+
+def _drain_soft_queue(key: tuple[str, str]) -> None:
+    """Kickstart the per-lane drain loop unless one is already running.
+
+    Every lane-freeing event (lease release, run completion, fresh
+    enqueue) calls this; the loop itself owns pacing, ordering and
+    retries, so duplicate kicks are cheap no-ops.
+    """
+    with _SOFT_QUEUE_LOCK:
+        lane = _SOFT_QUEUES.get(key)
+        if not lane or key in _SOFT_DRAIN_ACTIVE:
+            return
+        _SOFT_DRAIN_ACTIVE.add(key)
+    threading.Thread(
+        target=_drain_loop, args=(key,), daemon=True,
+        name=f"soft-queue-drain-{key[0]}-{key[1]}",
+    ).start()
+
+
+def drain_soft_queue_lane(workspace: str, session: str) -> None:
+    """Public drain trigger for lane-freeing events outside the HTTP tail
+    (for example the supervised run-done path in ``web``)."""
+    _drain_soft_queue((str(workspace or "").strip(), str(session or "").strip()))
+
+
+def _loopback_turn(item: dict[str, Any]) -> int:
+    """Execute one queued message through the real HTTP lane; returns the
+    status code (0 on transport failure).
+
+    The loopback re-enters the full validation/lease pipeline, so a queued
+    message behaves byte-identical to a live caller.  For streaming lanes
+    the response only completes when the turn ends, which is exactly the
+    pacing the drain loop needs: one lane, one turn at a time.
+    """
+    from http.client import HTTPConnection
+
+    body = dict(item.get("body") or {})
+    body.pop("queue_if_busy", None)
+    headers = {"Content-Type": "application/json"}
+    secret = str(item.get("secret") or "")
+    if secret:
+        headers["X-Relay-Secret"] = secret
+    try:
+        conn = HTTPConnection("127.0.0.1", int(item.get("port") or 0), timeout=600)
+        conn.request(
+            "POST",
+            str(item.get("path") or "/v1/chat/stream"),
+            body=json.dumps(body),
+            headers=headers,
+        )
+        resp = conn.getresponse()
+        status = int(resp.status or 0)
+        resp.read()
+        conn.close()
+        return status
+    except Exception as exc:  # noqa: BLE001 - unreachable listener retries with backoff
+        log.debug("soft queue loopback failed: %s", exc)
+        return 0
+
+
+def _drain_loop(key: tuple[str, str]) -> None:
+    """Serially execute every queued message on one lane.
+
+    The queue front is only popped after a definitive non-conflict
+    response — a 409 means another turn holds the lane, so the loop backs
+    off and retries instead of dropping or reordering the message.  This
+    makes the drain self-healing without relying on exact release timing:
+    whenever the lane frees, the next attempt simply wins the lease.
+    """
+    backoff = 0.5
+    try:
+        while True:
+            with _SOFT_QUEUE_LOCK:
+                lane = _SOFT_QUEUES.get(key)
+                if not lane:
+                    _SOFT_QUEUES.pop(key, None)
+                    return
+                item = lane[0]
+            status = _loopback_turn(item)
+            if status in (0, 409):
+                time.sleep(backoff)
+                backoff = min(2.0, backoff * 2)
+                continue
+            backoff = 0.5
+            if status >= 500:
+                log.warning("soft queue message on %s dropped after HTTP %s", key, status)
+            with _SOFT_QUEUE_LOCK:
+                lane = _SOFT_QUEUES.get(key)
+                if lane and lane[0] is item:
+                    lane.popleft()
+                    if not lane:
+                        _SOFT_QUEUES.pop(key, None)
+    finally:
+        with _SOFT_QUEUE_LOCK:
+            _SOFT_DRAIN_ACTIVE.discard(key)
+        # Messages enqueued while the loop wound down still need a runner.
+        try:
+            _drain_soft_queue(key)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _soft_queue_opt_in(body: dict) -> bool:
+    return bool((body or {}).get("queue_if_busy"))
+
+
 def _turn_lease_conflict(handler, body: dict) -> bool:
-    """Acquire the (ws, session) run lease; True = conflict written."""
+    """Acquire the (ws, session) run lease; True = conflict written.
+
+    With ``queue_if_busy`` in the body the conflict becomes a soft queue
+    enqueue (HTTP 202) instead of the raw 409 — callers that never set the
+    flag keep the exact pre-ORCH-2 conflict contract.
+    """
     if turn_lease_hook is None:
         return False
     try:
@@ -2070,6 +2237,27 @@ def _turn_lease_conflict(handler, body: dict) -> bool:
                     conflict["active_run_id"] = active["run_id"]
             except Exception as exc:  # noqa: BLE001 - best-effort enrichment only
                 log.debug("active run lookup for lease conflict failed: %s", exc)
+        if _soft_queue_opt_in(body):
+            lane_path = urlparse(str(getattr(handler, "path", "") or "")).path
+            position = _enqueue_soft(handler, lane_path, body)
+            # The drain loop backs off while the lane is busy and wins the
+            # lease as soon as the active turn releases it — self-healing
+            # even when no release trigger ever fires.
+            try:
+                _drain_soft_queue(_soft_queue_key(body))
+            except Exception:  # noqa: BLE001
+                pass
+            payload = {
+                "ok": True,
+                "queued": True,
+                "position": position,
+                "workspace": str(body.get("workspace") or ""),
+                "session": str(body.get("session") or ""),
+            }
+            if conflict.get("active_run_id"):
+                payload["active_run_id"] = conflict["active_run_id"]
+            handler._write_json(payload, 202)  # type: ignore[attr-defined]
+            return True
         handler._write_json(conflict, int(conflict.get("status") or 409))  # type: ignore[attr-defined]
         return True
     return False
@@ -4070,6 +4258,57 @@ class TurnHandler(BaseHTTPRequestHandler):
             }, 200)
             return
 
+        # POST /v1/workspaces/<ws>/sessions/<sid>/queue — soft input queue
+        # (klanker ORCH-2): enqueue a follow-up message on the interactive
+        # lane; it drains as soon as the active turn releases its lease.
+        if (len(parts) == 7 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "sessions"
+                and parts[6] == "queue"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            ws = self._require_ws_access(parts[3])
+            if ws is None:
+                return
+            sid = parts[5]
+            if not valid_id(sid):
+                self.send_error(400, f"invalid session id: {sid!r}")
+                return
+            body = self._read_json()
+            if body is None:
+                return
+            text = str(body.get("text") or "").strip()
+            if not text:
+                self.send_error(400, "text is required")
+                return
+            lane_body = {
+                "text": text,
+                "workspace": ws.id,
+                "session": sid,
+            }
+            for key in ("persona", "provider", "model", "project", "workdir",
+                        "turn_mode", "reasoning", "user", "user_id",
+                        "mission_id", "specialist_id", "title", "trigger_id"):
+                val = str(body.get(key) or "").strip()
+                if val:
+                    lane_body[key] = val
+            lane_path = str(body.get("lane") or "/v1/chat/stream").strip()
+            if lane_path not in ("/v1/chat/stream", "/v1/turn", "/v1/stream"):
+                self.send_error(400, f"invalid lane: {lane_path!r}")
+                return
+            position = _enqueue_soft(self, lane_path, lane_body)
+            # The lane may be idle right now (no active turn, hence no
+            # future lease release to trigger a drain) — kick immediately.
+            _drain_soft_queue((ws.id, sid))
+            self._write_json({
+                "ok": True,
+                "queued": True,
+                "position": position,
+                "workspace": ws.id,
+                "session": sid,
+            }, 202)
+            return
+
         # POST /v1/hub/connect — live hub-link management (agents-relay#43):
         # redeem invite + write hubs.json + vault + spawn ChannelClient —
         # the klanker hook owns the lifecycle, no serve restart.
@@ -4706,6 +4945,10 @@ class TurnHandler(BaseHTTPRequestHandler):
                         turn_lease_release_hook(body, self._auth_ctx())
                     except Exception:  # noqa: BLE001
                         pass
+                    try:
+                        _drain_soft_queue(_soft_queue_key(body))
+                    except Exception:  # noqa: BLE001
+                        pass
             return
 
         if path == "/v1/chat/stop":
@@ -4861,6 +5104,10 @@ class TurnHandler(BaseHTTPRequestHandler):
                         turn_lease_release_hook(body, self._auth_ctx())
                     except Exception:  # noqa: BLE001
                         pass
+                try:
+                    _drain_soft_queue(_soft_queue_key(body))
+                except Exception:  # noqa: BLE001
+                    pass
             return
 
         if path.startswith("/v1/webhook/"):
@@ -5028,6 +5275,11 @@ class TurnHandler(BaseHTTPRequestHandler):
             if path == "/v1/turn" and turn_lease_release_hook is not None:
                 try:
                     turn_lease_release_hook(body, self._auth_ctx())
+                except Exception:  # noqa: BLE001
+                    pass
+            if path == "/v1/turn":
+                try:
+                    _drain_soft_queue(_soft_queue_key(body))
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -6978,16 +7230,31 @@ class TurnHandler(BaseHTTPRequestHandler):
             from .run_supervisor import RunSupervisor
 
             supervisor = RunSupervisor(ws.relay_state / "runs")
+            mission_filter = str(query_params.get("mission_id") or "").strip()
+            specialist_filter = str(query_params.get("specialist_id") or "").strip()
             rows = []
             for row in supervisor.list_runs(ws_id=ws.id):
+                if mission_filter and str(row.get("mission_id") or "") != mission_filter:
+                    continue
+                if specialist_filter and str(row.get("specialist_id") or "") != specialist_filter:
+                    continue
                 rows.append({
                     "run_id": str(row.get("run_id") or ""),
+                    "job_id": str(row.get("run_id") or ""),
                     "persona": str(row.get("persona") or ""),
                     "mode": str(row.get("mode") or "interactive"),
                     "status": str(row.get("status") or ""),
                     "started_at": row.get("started_at"),
                     "updated_at": row.get("updated_at"),
                     "last_seq": int(row.get("last_seq") or 0),
+                    "mission_id": str(row.get("mission_id") or ""),
+                    "specialist_id": str(row.get("specialist_id") or ""),
+                    "title": str(row.get("title") or ""),
+                    "step_summary": str(row.get("step_summary") or ""),
+                    "trigger_id": str(row.get("trigger_id") or ""),
+                    "turns": list(row.get("turns") or []),
+                    "artifacts": list(row.get("artifacts") or []),
+                    "error": str(row.get("error") or ""),
                 })
             self._write_json(
                 {"ok": True, "workspace": ws.id, "jobs": rows}, 200)
