@@ -150,6 +150,53 @@ class VoiceApiTests(unittest.TestCase):
         self.assertIn(b"OGABYTES", captured["body"])
         self.assertIn(b"whisper-large-v3-turbo", captured["body"])
 
+    def test_transcribe_prefers_eureka_when_url_set(self):
+        import base64
+
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "v.wav"
+            f.write_bytes(b"RIFFWAV")
+            captured: dict = {}
+
+            class FakeResp:
+                def read(self):
+                    return json.dumps({"text": "local hi"}).encode()
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            def fake_open(req, timeout=0):
+                captured["url"] = req.full_url
+                captured["body"] = json.loads(req.data.decode())
+                captured["auth"] = req.headers.get("Authorization")
+                captured["ctype"] = req.headers.get("Content-type") or req.headers.get("Content-Type")
+                return FakeResp()
+
+            with (
+                patch.dict("os.environ", {"AGENTS_EUREKA_URL": "http://127.0.0.1:8080"}),
+                patch("urllib.request.urlopen", side_effect=fake_open),
+            ):
+                out = voice.transcribe_audio_result(f, "gk")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["text"], "local hi")
+        self.assertEqual(out["provider"], "eureka-ear")
+        self.assertEqual(captured["url"], "http://127.0.0.1:8080/v1/audio/transcriptions")
+        self.assertIsNone(captured["auth"])
+        self.assertEqual(captured["ctype"], "application/json")
+        self.assertEqual(
+            captured["body"],
+            {"input_audio": {"data": base64.b64encode(b"RIFFWAV").decode(), "format": "wav"}},
+        )
+
+    def test_stt_status_reports_eureka(self):
+        with patch.dict("os.environ", {"AGENTS_EUREKA_URL": "http://127.0.0.1:8080"}):
+            status = voice.stt_status("")
+        self.assertTrue(status["stt_configured"])
+        self.assertEqual(status["stt_provider"], "eureka-ear")
+
     def test_synthesize_posts_json(self):
         captured: dict = {}
 
