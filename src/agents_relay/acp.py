@@ -36,6 +36,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterator, TextIO
 
+from .acp_permissions import decide_permission, resolve_permission_mode
 from .acp_caps import (
     image_from_initialize,
     record_image_capability,
@@ -720,6 +721,7 @@ class _AgentConn:
         self.replies: dict[Any, "threading.Event"] = {}
         self.results: dict[Any, dict[str, Any]] = {}
         self.on_update: Callable[[dict[str, Any]], None] | None = None
+        self.permission_context: dict[str, Any] = {}
         self.last_activity = time.monotonic()
         self._reader = threading.Thread(target=self._pump, daemon=True)
         self._reader.start()
@@ -755,16 +757,9 @@ class _AgentConn:
         """Agent -> client calls: answer permissions, refuse the rest."""
         method = msg["method"]
         if method == "session/request_permission":
-            options = ((msg.get("params") or {}).get("options")) or []
-            pick = "deny"
-            for opt in options:
-                if str(opt.get("kind", "")).startswith("allow"):
-                    pick = str(opt.get("optionId"))
-                    break
-            self.writer.respond(
-                msg["id"],
-                {"outcome": {"outcome": "selected", "optionId": pick}},
-            )
+            ctx = dict(self.permission_context)
+            outcome = decide_permission(msg.get("params") or {}, **ctx)
+            self.writer.respond(msg["id"], outcome)
         else:
             # fs/terminal/elicitation not advertised; refuse loudly.
             self.writer.respond_error(
@@ -1019,6 +1014,59 @@ def probe_acp_agent(
         return out
     finally:
         conn.close()
+
+
+def _mcp_inject_servers(workspace_id: str = "", persona: str = "") -> list[dict[str, Any]]:
+    """Host-controlled Klanker/Harness MCP server spec for ACP session/new.
+
+    Foreign agents receive native ``persona_*`` tools (and future mission
+    tools) through ``python -m runner.mcp_server`` — the same Cordis
+    implementation harness-native turns execute, approval gates included.
+    Approval env is forwarded so host mediation stays enforced inside the
+    injected server; relay approval *tokens* are deliberately never forwarded
+    (turn-scoped credentials stay out of foreign-agent-visible config).
+
+    ``AGENTS_ACP_MCP=0`` disables injection. Harness missing means no
+    injection with one loud stderr line — never a silent half-feature."""
+    if os.environ.get("AGENTS_ACP_MCP", "1").strip() in ("0", "false", "off"):
+        return []
+    import importlib.util
+
+    if importlib.util.find_spec("runner.mcp_server") is None:
+        sys.stderr.write("acp mcp injection skipped: agents-harness not importable" + chr(10))
+        return []
+    forward = (
+        "AGENTS_WORKSPACE",
+        "AGENTS_PERSONA",
+        "AGENTS_HOST_DIR",
+        "AGENTS_HOME",
+        "AGENTS_APPROVAL_CMD",
+        "AGENTS_APPROVAL_MODE",
+        "AGENTS_APPROVAL_RULES",
+        "AGENTS_APPROVAL_TIMEOUT",
+        "AGENTS_CHAT_TARGET",
+        "AGENTS_CONVERSATION",
+        "AGENTS_PARENT_SESSION",
+        "AGENTS_SESSION_BIND_CMD",
+        "KLANKER_TURN_MODE",
+    )
+    env = []
+    for key in forward:
+        value = os.environ.get(key, "").strip()
+        if value:
+            env.append({"name": key, "value": value})
+    if workspace_id.strip() and not any(row["name"] == "AGENTS_WORKSPACE" for row in env):
+        env.append({"name": "AGENTS_WORKSPACE", "value": workspace_id.strip()})
+    if persona.strip() and not any(row["name"] == "AGENTS_PERSONA" for row in env):
+        env.append({"name": "AGENTS_PERSONA", "value": persona.strip()})
+    return [
+        {
+            "name": "klanker",
+            "command": sys.executable,
+            "args": ["-m", "runner.mcp_server"],
+            "env": env,
+        }
+    ]
 
 
 _ACP_INFO_TTL = 24 * 3600
@@ -1501,6 +1549,12 @@ def run_acp_turn(
     stored = read_json(state_path) or {}
     try:
         conn = _AgentConn(agent_argv, cwd=workdir or None, env=_acp_env(workdir=workdir))
+        conn.permission_context = {
+            "mode": resolve_permission_mode(),
+            "session": session,
+            "user": user,
+            "agent": provider,
+        }
     except (FileNotFoundError, OSError) as exc:
         detail = " ".join(str(exc).split()) or exc.__class__.__name__
         sys.stderr.write(f"ACP error: {detail}\n")
@@ -1549,13 +1603,20 @@ def run_acp_turn(
         if acp_sid:
             res = conn.request(
                 "session/load",
-                {"sessionId": acp_sid, "cwd": workdir or os.getcwd(), "mcpServers": []},
+                {
+                    "sessionId": acp_sid,
+                    "cwd": workdir or os.getcwd(),
+                    "mcpServers": _mcp_inject_servers(workspace_id, persona),
+                },
             )
             loaded = "error" not in res
         if not loaded:
             res = conn.request(
                 "session/new",
-                {"cwd": workdir or os.getcwd(), "mcpServers": []},
+                {
+                    "cwd": workdir or os.getcwd(),
+                    "mcpServers": _mcp_inject_servers(workspace_id, persona),
+                },
             )
             if "error" in res:
                 sys.stderr.write(f"acp session/new failed: {res['error']}\n")
