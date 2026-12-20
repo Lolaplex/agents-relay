@@ -1357,6 +1357,13 @@ class ChannelClient:
 
     def stop(self) -> None:
         self._stop.set()
+        self._close_active_resp()
+        # Give the stream reader a beat to unwind its finally (persisted
+        # seq/close) before callers tear down host state — otherwise a
+        # mid-write hubs.json races shutdown cleanup on Windows.
+        deadline = time.time() + 2.0
+        while self.stream_connected and time.time() < deadline:
+            time.sleep(0.02)
 
 
 CLIENT_HOOKS: list = []

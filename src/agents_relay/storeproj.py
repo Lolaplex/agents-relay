@@ -243,13 +243,15 @@ def _meta_from(session_id: str, attrs: dict[str, str],
             last_message = text
             last_role = role
             break
-    persona = user = user_name = ""
+    persona = user = user_name = uid_from_msgs = ""
     for r in live:
-        if r.get("persona") or r.get("user") or r.get("user_name"):
+        if not uid_from_msgs and r.get("user_id"):
+            uid_from_msgs = str(r.get("user_id") or "")
+        if not (persona or user or user_name) and (
+                r.get("persona") or r.get("user") or r.get("user_name")):
             persona = str(r.get("persona") or "")
             user = str(r.get("user") or "")
             user_name = str(r.get("user_name") or "")
-            break
     return {
         "id": session_id,
         "title": title,
@@ -266,6 +268,7 @@ def _meta_from(session_id: str, attrs: dict[str, str],
         "persona": persona,
         "user": user,
         "user_name": user_name,
+        "uid": str(attrs.get("uid") or "") or uid_from_msgs,
         "conversation": str(attrs.get("conversation") or ""),
         "channel": str(attrs.get("channel") or ""),
         "origin_channel": str(attrs.get("origin_channel") or ""),
@@ -310,9 +313,9 @@ def synced_sessions(ws) -> dict:
                 dead.add(sid)
                 continue
             live = _live_rows(msgs.get(sid) or {}, retired, ords)
-            if live:
-                live_map[sid] = _meta_from(
-                    sid, sattrs.get(sid) or {}, live)
+            attrs = sattrs.get(sid) or {}
+            if live or attrs.get("uid"):
+                live_map[sid] = _meta_from(sid, attrs, live)
             elif sid in msgs:
                 dead.add(sid)
         return {"live": live_map, "dead": dead}
@@ -489,7 +492,7 @@ def synced_session(ws, session_id: str) -> dict | None:
         if attrs.get("deleted") == "true":
             return None
         msgs = _live(conn, session_id)
-        if not msgs:
+        if not msgs and not attrs.get("uid"):
             return None
         return _meta_from(session_id, attrs, msgs)
     except Exception:
