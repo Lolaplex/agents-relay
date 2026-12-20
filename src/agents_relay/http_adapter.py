@@ -4005,7 +4005,9 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(401, "unauthorized")
                 return
             cfg = self._cfg()
-            if not (cfg.groq_api_key or "").strip():
+            from .voice import eureka_stt_url
+
+            if not (cfg.groq_api_key or "").strip() and not eureka_stt_url():
                 self._write_json({
                     "ok": False,
                     "error": "stt_not_configured",
