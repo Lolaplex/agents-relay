@@ -720,12 +720,24 @@ def handle_status(handler: BaseHTTPRequestHandler) -> None:
             "and login loops. Expose the relay over HTTPS (for example "
             "`tailscale serve`) or restart with RELAY_WEB_SECURE=0."
         )
+    passkeys = 0
+    webauthn_available = False
+    webauthn_error = ""
     try:
         from .webauthn import passkey_count
-
-        passkeys = passkey_count()
-    except Exception:  # noqa: BLE001 - status reports zero rather than failing
-        passkeys = 0
+    except Exception as exc:  # noqa: BLE001 - import health is part of status
+        webauthn_error = (
+            f"webauthn import unavailable: {type(exc).__name__}: {exc}"[:300]
+        )
+    else:
+        try:
+            passkeys = passkey_count()
+        except Exception as exc:  # noqa: BLE001 - storage health is part of status
+            webauthn_error = (
+                f"passkey storage unavailable: {type(exc).__name__}: {exc}"[:300]
+            )
+        else:
+            webauthn_available = True
     handler._write_json(  # type: ignore[attr-defined]
         {
             "ok": True,
@@ -738,6 +750,8 @@ def handle_status(handler: BaseHTTPRequestHandler) -> None:
             "auth_mode": relay_auth_mode(),
             "did_auth_enabled": True,
             "passkey_count": passkeys,
+            "webauthn_available": webauthn_available,
+            "webauthn_error": webauthn_error,
             "legacy_secret_deprecated": bool((config.relay_secret or "").strip()),
         },
         200,

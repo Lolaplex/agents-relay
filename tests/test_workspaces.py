@@ -971,7 +971,9 @@ class StateDirTests(unittest.TestCase):
         ), warnings.catch_warnings(record=True) as seen:
             warnings.simplefilter("always")
             out = resolve_state_dir()
-        self.assertTrue(os.path.normcase(str(out)).startswith(os.path.normcase(str(host))), out)
+        self.assertTrue(
+            os.path.normcase(os.path.realpath(out)).startswith(
+                os.path.normcase(os.path.realpath(host))), out)
         self.assertTrue(out.is_dir())
         self.assertTrue(any("agents-workspace migrate" in str(w.message) for w in seen))
 
@@ -1327,8 +1329,8 @@ class TestTurnWorkspaceWorkdir(unittest.TestCase):
                 host.update_workspace("demo", workdir=str(Path(tmp) / "cfg"))
                 env = workspace_env("demo", str(Path(tmp) / "explicit"))
                 self.assertEqual(
-                    os.path.normcase(env["AGENTS_WORKDIR"]),
-                    os.path.normcase(str(Path(tmp) / "explicit")),
+                    os.path.normcase(os.path.realpath(env["AGENTS_WORKDIR"])),
+                    os.path.normcase(os.path.realpath(Path(tmp) / "explicit")),
                 )
 
 
@@ -1378,11 +1380,16 @@ class TestW22PatchFoldersIsolation(unittest.TestCase):
         resp = self._patch("demo", {"folders": [str(folder)]})
         self.assertEqual(resp.status, 200, resp.read())
         row = self._row("demo")
-        self.assertEqual(row["folders"], [str(folder.resolve())])
+        expected_folder = os.path.realpath(folder)
+        self.assertEqual(
+            [os.path.realpath(path) for path in row["folders"]],
+            [expected_folder])
         # host-local persistence: host_paths.json, not workspace.json
 
         host = Host.from_env()
-        self.assertEqual(host.get_folders("demo"), [str(folder.resolve())])
+        self.assertEqual(
+            [os.path.realpath(path) for path in host.get_folders("demo")],
+            [expected_folder])
         ws_json = json.loads(
             (Path(self.dir.name) / "demo" / "workspace.json").read_text(
                 encoding="utf-8"))

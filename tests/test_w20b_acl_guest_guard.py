@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -21,7 +22,7 @@ from agents_workspace import Host
 
 def _cfg(**overrides) -> RelayConfig:
     base = dict(
-        loop_cmd=("python", "-c", "print('skip')"),
+        loop_cmd=(sys.executable, "-c", "print('skip')"),
         loop_provider="openai.default",
         relay_secret="expected",
         telegram_bot_token="",
@@ -529,7 +530,9 @@ class TestW22FoldersGuestAcl(_Base):
                              headers={"X-Relay-Secret": "expected"})
             self.assertEqual(st, 200, op)
             op_row = next(r for r in op["workspaces"] if r["id"] == "w1")
-            self.assertEqual(op_row["folders"], [str(folder.resolve())])
+            self.assertEqual(
+            [os.path.realpath(path) for path in op_row["folders"]],
+            [os.path.realpath(folder)])
         finally:
             srv.close()
 

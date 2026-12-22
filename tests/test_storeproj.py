@@ -14,7 +14,8 @@ from agents_relay.storeproj import (  # noqa: E402
     synced_sessions, tombstone_session, union_events)
 from agents_relay.workspaces import (  # noqa: E402
     create_persona, delete_persona, delete_session, get_persona, get_session,
-    list_archived_personas, list_personas, list_sessions, restore_persona)
+    list_archived_personas, list_personas, list_sessions, restore_persona,
+    session_meta_path, session_uid)
 
 ATTRS = {
     "msg:session": ("text", "one"),
@@ -25,6 +26,7 @@ ATTRS = {
     "msg:persona": ("text", "one"),
     "msg:user": ("text", "one"),
     "msg:user_name": ("text", "one"),
+    "msg:event_id": ("text", "one"),
     "msg:frame_id": ("text", "one"),
     "msg:deleted": ("bool", "one"),
     "session:host": ("text", "one"),
@@ -34,6 +36,7 @@ ATTRS = {
     "session:channel": ("text", "one"),
     "session:origin_channel": ("text", "one"),
     "session:title": ("text", "one"),
+    "session:uid": ("text", "one"),
     "session:last_active": ("instant", "one"),
     "frame:session": ("text", "one"),
     "frame:kind": ("text", "one"),
@@ -70,7 +73,7 @@ def _hlc(ts):
 
 
 def _msg(conn, sid, ts, role, text, *, seq, user="", persona="",
-         user_name="", deleted=False):
+         user_name="", event_id="", deleted=False):
     e = f"msg:{sid}:{role}:{ts}"
     datoms = [
         (e, "msg:session", sid, True),
@@ -83,6 +86,8 @@ def _msg(conn, sid, ts, role, text, *, seq, user="", persona="",
         datoms.append((e, "msg:user", user, True))
     if user_name:
         datoms.append((e, "msg:user_name", user_name, True))
+    if event_id:
+        datoms.append((e, "msg:event_id", event_id, True))
     if persona:
         datoms.append((e, "msg:persona", persona, True))
     if deleted:
@@ -96,6 +101,12 @@ def _bind(conn, sid, *, host="hostA", branch="feat/x", wip=True, seq=99):
         (e, "session:host", host, True),
         (e, "session:branch", branch, True),
         (e, "session:wip_unpushed", "true" if wip else "false", True),
+    ])
+
+
+def _session_attr(conn, sid, attr, value, *, seq, ts="2026-11-22T12:00:00Z"):
+    ingest(conn, "meta@hostA:sid", seq, _hlc(ts), [
+        (f"session:{sid}", f"session:{attr}", value, bool(value)),
     ])
 
 
@@ -369,6 +380,115 @@ def test_synced_binding_fields_exposed(ws, store_db):
     assert rows[0]["wip_unpushed"] is True
 
 
+def test_legacy_overlay_does_not_clobber_synced_session_metadata(ws, store_db):
+    _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user", "hi", seq=1)
+    _session_attr(store_db, "s1", "title", "synced title", seq=2)
+    _session_attr(store_db, "s1", "uid", "u_synced", seq=3)
+    _session_attr(store_db, "s1", "origin_channel", "telegram", seq=4)
+    path = session_meta_path(ws)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"s1": {
+        "title": "stale local title",
+        "uid": "u_local",
+        "origin_channel": "web",
+    }}), encoding="utf-8")
+
+    listed = next(r for r in list_sessions(ws, persona="default") if r["id"] == "s1")
+    detail = get_session(ws, "default", "s1")
+    for row in (listed, detail):
+        assert row["title"] == "synced title"
+        assert row["uid"] == "u_synced"
+        assert row["origin_channel"] == "telegram"
+    assert session_uid(ws, "s1") == "u_synced"
+
+
+def test_explicit_synced_title_beats_trace_fallback_and_stale_overlay(ws, store_db):
+    _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user", "hi", seq=1)
+    _session_attr(store_db, "s1", "title", "synced title", seq=2)
+    sdir = ws.personas / "default" / "sessions"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "s1.json").write_text(json.dumps({
+        "id": "s1",
+        "user": "u_synced",
+        "start_date": "2026-11-20",
+        "persona": "default",
+        "created_at": "2026-11-20T09:00:00Z",
+    }), encoding="utf-8")
+    (ws.traces / "2026-11-20.jsonl").write_text(json.dumps({
+        "ts": "2026-11-20T09:00:00Z",
+        "session": "s1",
+        "type": "message",
+        "metadata": {"role": "user", "content": "local fallback title"},
+    }) + "\n", encoding="utf-8")
+    path = session_meta_path(ws)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"s1": {"title": "stale local title"}}),
+                    encoding="utf-8")
+
+    row = next(r for r in list_sessions(ws, persona="default") if r["id"] == "s1")
+    assert row["title"] == "synced title"
+
+
+def test_versioned_older_overlay_does_not_clobber_synced_session_metadata(ws, store_db):
+    _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user", "hi", seq=1)
+    _session_attr(store_db, "s1", "title", "synced title", seq=2)
+    _session_attr(store_db, "s1", "uid", "u_synced", seq=3)
+    older = "2026-11-21T00:00:00Z"
+    path = session_meta_path(ws)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"s1": {
+        "title": "older local title",
+        "title_updated_at": older,
+        "uid": "u_local",
+        "uid_updated_at": older,
+        "origin_channel": "web",
+    }}), encoding="utf-8")
+
+    row = get_session(ws, "default", "s1")
+    assert row["title"] == "synced title"
+    assert row["uid"] == "u_synced"
+    assert row["origin_channel"] == "web"
+    assert session_uid(ws, "s1") == "u_synced"
+
+
+def test_retracted_synced_title_blocks_stale_overlay_resurrection(ws, store_db):
+    _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user", "hi", seq=1)
+    _session_attr(store_db, "s1", "title", "synced title", seq=2)
+    _session_attr(
+        store_db, "s1", "title", "", seq=3, ts="2026-11-22T13:00:00Z")
+    path = session_meta_path(ws)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"s1": {"title": "stale local title"}}),
+                    encoding="utf-8")
+
+    row = get_session(ws, "default", "s1")
+    assert row["title"] == "hi"
+
+
+def test_versioned_newer_overlay_still_wins_synced_session_metadata(ws, store_db):
+    _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user", "hi", seq=1)
+    _session_attr(store_db, "s1", "title", "synced title", seq=2)
+    _session_attr(store_db, "s1", "uid", "u_synced", seq=3)
+    _session_attr(store_db, "s1", "origin_channel", "telegram", seq=4)
+    newer = "2026-11-23T00:00:00Z"
+    path = session_meta_path(ws)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"s1": {
+        "title": "newer local title",
+        "title_updated_at": newer,
+        "uid": "u_local",
+        "uid_updated_at": newer,
+        "origin_channel": "web",
+        "origin_channel_updated_at": newer,
+    }}), encoding="utf-8")
+
+    row = get_session(ws, "default", "s1")
+    assert row["title"] == "newer local title"
+    assert row["uid"] == "u_local"
+    assert row["origin_channel"] == "web"
+    assert session_uid(ws, "s1") == "u_local"
+
+
 def test_deleted_session_does_not_resurrect(ws, store_db):
     # local record exists, but the synced projection deleted every msg
     sdir = ws.personas / "default" / "sessions"
@@ -404,6 +524,32 @@ def test_union_events_merges_only_missing(ws, store_db):
     out = union_events(ws, "s1", local)
     bodies = [e["metadata"]["content"] for e in out]
     assert bodies == ["shared", "remote only"]
+
+
+def test_union_events_dedupes_by_event_id_across_timestamp_formats(ws, store_db):
+    _msg(store_db, "s1", "2026-11-20T09:00:00+00:00", "user", "shared",
+         seq=1, event_id="evt-shared")
+    local = [{
+        "ts": "2026-11-20T09:00:00Z", "session": "s1", "type": "message",
+        "event_id": "evt-shared",
+        "metadata": {"role": "user", "content": "shared"},
+    }]
+    out = union_events(ws, "s1", local)
+    assert len(out) == 1
+    assert out[0]["event_id"] == "evt-shared"
+
+
+def test_union_events_distinct_event_ids_survive_timestamp_collision(ws, store_db):
+    _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user", "shared",
+         seq=1, event_id="evt-remote")
+    local = [{
+        "ts": "2026-11-20T09:00:00Z", "session": "s1", "type": "message",
+        "event_id": "evt-local",
+        "metadata": {"role": "user", "content": "shared"},
+    }]
+    out = union_events(ws, "s1", local)
+    assert len(out) == 2
+    assert {e.get("event_id") for e in out} == {"evt-local", "evt-remote"}
 
 
 # ---- agents-relay#45 (R08): dedupe/undo/tombstone/listing fixes ----

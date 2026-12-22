@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import os
 import re
 import shutil
@@ -15,8 +16,10 @@ from agents_workspace import Host, Workspace, host_config
 from agents_workspace.workspace import _valid_id
 
 from .read_cache import relay_read_cache
-from .storeproj import _clip_preview
+from .storeproj import _clip_preview, _timestamp_ms
 
+
+log = logging.getLogger("agents_relay.workspaces")
 
 WS_PERSONA_FIELDS = frozenset(
     {
@@ -1327,7 +1330,8 @@ def _synced_row(ws: Workspace, sid: str, meta: dict, persona: str) -> dict:
     if _canonical_uid(meta.get("uid")):
         row["uid"] = _canonical_uid(meta.get("uid"))
     for key in ("title", "last_active", "last_message", "last_role",
-                "host", "branch", "repo", "channel", "conversation"):
+                "host", "branch", "repo", "channel", "conversation",
+                "origin_channel"):
         if meta.get(key):
             row[key] = meta[key]
     if meta.get("wip_unpushed"):
@@ -1352,8 +1356,10 @@ def _stamped_session_uid(row: dict, overlay: dict | None = None,
     meta = (overlay or {}).get(sid)
     meta = meta if isinstance(meta, dict) else {}
     synced = synced if isinstance(synced, dict) else {}
+    overlay_uid = _canonical_uid(meta.get("uid"))
+    if overlay_uid and _overlay_field_wins("uid", meta, synced):
+        return overlay_uid
     for value in (
-        meta.get("uid"),
         (row or {}).get("uid"),
         synced.get("uid"),
     ):
@@ -1407,45 +1413,73 @@ def stamp_session_uid(ws: Workspace, session_id: str, uid: str) -> bool:
 
     The overlay gives immediate local reads; ``session:uid`` rides the same
     store projection as titles/tombstones so ws-share peers enforce the same
-    ownership boundary after replication.
+    ownership boundary after replication. Repeat calls are cheap: an unchanged
+    overlay is not rewritten and an already-current datom is not re-ingested.
     """
     sid = str(session_id or "").strip()
     clean = _canonical_uid(uid)
     if not sid or not clean:
         return False
+    ok = True
     path = session_meta_path(ws)
     data = _read_session_meta(ws)
     row = data.get(sid) if isinstance(data.get(sid), dict) else {}
-    row["uid"] = clean
-    data[sid] = row
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _write_json_object(path, data)
-    except OSError:
-        return False
+    if _canonical_uid(row.get("uid")) != clean:
+        row = dict(row)
+        row["uid"] = clean
+        row["uid_updated_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        data[sid] = row
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _write_json_object(path, data)
+        except OSError as exc:
+            log.warning(
+                "session uid overlay write failed: workspace=%s session=%s uid=%s error=%s",
+                getattr(ws, "id", ""), sid, clean, exc,
+            )
+            ok = False
     try:
         from .storeproj import _connect_for_write, _fresh_ord, _next_seq, _node
 
-        conn = _connect_for_write(ws)
+        conn = None
         try:
+            conn = _connect_for_write(ws)
             conn.execute(
                 "INSERT OR IGNORE INTO attr"
                 " (name, value_type, cardinality, doc)"
                 " VALUES ('session:uid', 'text', 'one', 'session owner uid')")
-            from agents_store.ingest import ingest
+            entity = f"session:{sid}"
+            current = conn.execute(
+                "SELECT v FROM v_current WHERE e = ? AND a = 'session:uid' LIMIT 1",
+                (entity,),
+            ).fetchone()
+            if not current or _canonical_uid(current[0]) != clean:
+                from agents_store.ingest import ingest
 
-            node = _node()
-            origin = f"relay@{node}:{sid}:uid"
-            ingest(
-                conn, origin, _next_seq(conn, origin), _fresh_ord(conn, node),
-                [(f"session:{sid}", "session:uid", clean, True)],
-            )
+                node = _node()
+                origin = f"relay@{node}:{sid}:uid"
+                result = ingest(
+                    conn, origin, _next_seq(conn, origin), _fresh_ord(conn, node),
+                    [(entity, "session:uid", clean, True)],
+                )
+                refused = int(getattr(result, "refused", 0) or 0)
+                if refused:
+                    log.warning(
+                        "session uid datom refused: workspace=%s session=%s uid=%s refused=%s",
+                        getattr(ws, "id", ""), sid, clean, refused,
+                    )
+                    ok = False
         finally:
-            conn.close()
-    except Exception:  # noqa: BLE001 - replicated projection is additive
-        pass
+            if conn is not None:
+                conn.close()
+    except Exception as exc:  # noqa: BLE001 - ownership metadata never fails the turn
+        log.warning(
+            "session uid datom write failed: workspace=%s session=%s uid=%s error=%s",
+            getattr(ws, "id", ""), sid, clean, exc,
+        )
+        ok = False
     invalidate_workspace_read_cache()
-    return True
+    return ok
 
 
 def normalize_origin_channel(value: str, conversation: str = "") -> str:
@@ -1466,16 +1500,50 @@ def normalize_origin_channel(value: str, conversation: str = "") -> str:
     return raw[:40]
 
 
-def _apply_session_overlay(ws: Workspace, row: dict, overlay: dict | None = None) -> dict:
+def _overlay_field_wins(key: str, meta: dict, synced: dict | None) -> bool:
+    """Whether a host-local overlay field may override synced metadata.
+
+    Legacy overlay rows carry no per-field write time. They may still fill an
+    empty projection, but a non-empty replicated ``session:*`` value is never
+    clobbered on guesswork. Versioned overlay writes win only when their ISO
+    stamp is strictly newer than the winning datom's HLC wall-clock stamp; ties
+    converge on the replicated value because that is the shared causal state.
+    A newer retraction (for example a cleared title) also counts as a synced
+    write through its datom ord, so stale positive overlay text cannot resurrect it.
+    """
+    if synced is None:
+        return True
+    synced_value = str(synced.get(key) or "").strip()
+    stamps = synced.get("_attr_ms") if isinstance(synced.get("_attr_ms"), dict) else {}
+    synced_ms = _timestamp_ms(stamps.get(key))
+    if not synced_value and synced_ms <= 0:
+        return True
+    overlay_ms = _timestamp_ms(meta.get(f"{key}_updated_at"))
+    return overlay_ms > 0 and synced_ms > 0 and overlay_ms > synced_ms
+
+
+def _apply_session_overlay(
+    ws: Workspace,
+    row: dict,
+    overlay: dict | None = None,
+    synced: dict | None = None,
+) -> dict:
     sid = str((row or {}).get("id") or "")
     if not sid:
         return row
     all_meta = _read_session_meta(ws) if overlay is None else overlay
     meta = all_meta.get(sid)
-    if isinstance(meta, dict):
-        for key in ("title", "origin_channel", "uid"):
-            if str(meta.get(key) or "").strip():
-                row[key] = str(meta.get(key) or "").strip()
+    meta = meta if isinstance(meta, dict) else {}
+    synced = synced if isinstance(synced, dict) else {}
+    stamps = synced.get("_attr_ms") if isinstance(synced.get("_attr_ms"), dict) else {}
+    for key in ("title", "origin_channel", "uid"):
+        value = str(meta.get(key) or "").strip()
+        if value and _overlay_field_wins(key, meta, synced):
+            row[key] = value
+            continue
+        synced_value = str(synced.get(key) or "").strip()
+        if synced_value and _timestamp_ms(stamps.get(key)) > 0:
+            row[key] = synced_value
     if not str(row.get("origin_channel") or "").strip():
         origin = normalize_origin_channel(
             str(row.get("channel") or ""), str(row.get("conversation") or ""))
@@ -1497,11 +1565,13 @@ def set_session_title(ws: Workspace, session_id: str, title: str) -> bool:
     clean = " ".join(str(title or "").split())[:160]
     path = session_meta_path(ws)
     data = _read_session_meta(ws)
-    row = data.get(sid) if isinstance(data.get(sid), dict) else {}
+    row = dict(data.get(sid) if isinstance(data.get(sid), dict) else {})
     if clean:
         row["title"] = clean
+        row["title_updated_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     else:
         row.pop("title", None)
+        row.pop("title_updated_at", None)
     if row:
         data[sid] = row
     else:
@@ -1596,13 +1666,16 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
     if dead:
         rows = [r for r in rows if str(r.get("id") or "") not in dead]
     overlay = _read_session_meta(ws)
+    live_synced = synced.get("live") or {}
     delegate_marks = _session_file_channel_meta(ws, persona)
     for sid, meta in overlay.items():
         if isinstance(meta, dict):
             merged = delegate_marks.setdefault(sid, {})
             for key in ("channel", "origin_channel"):
                 value = str(meta.get(key) or "")
-                if value:
+                if value and (
+                        key != "origin_channel"
+                        or _overlay_field_wins(key, meta, live_synced.get(sid))):
                     merged[key] = value
     # Delegate ids are captured before filtering so a dropped local row
     # cannot resurrect through the synced extras union either.
@@ -1656,7 +1729,6 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
         except Exception:
             pass
     # Enrich listed rows with synced state (title/last_active/binding).
-    live_synced = synced.get("live") or {}
     for r in rows:
         rid = str(r.get("id") or "")
         meta = live_synced.get(rid)
@@ -1674,7 +1746,7 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
             r["last_message"] = meta["last_message"]
             r["last_role"] = meta["last_role"]
         for key in ("last_active", "host", "branch", "repo", "channel",
-                    "conversation"):
+                    "conversation", "origin_channel", "uid"):
             if meta.get(key) and not r.get(key):
                 r[key] = meta[key]
             elif key == "last_active" and meta.get(key) \
@@ -1738,7 +1810,12 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
         if persona and row["persona"] != persona:
             continue
         extras.append(row)
-    out = [_apply_session_overlay(ws, dict(row), overlay) for row in rows + extras]
+    out = [
+        _apply_session_overlay(
+            ws, dict(row), overlay,
+            live_synced.get(str(row.get("id") or "")))
+        for row in rows + extras
+    ]
     wanted_uid = _canonical_uid(uid)
     if wanted_uid:
         owner_uid = workspace_owner_uid(ws)
@@ -1778,7 +1855,7 @@ def get_session(ws: Workspace, persona: str, session_id: str) -> dict | None:
         row = _synced_row(ws, session_id, meta, persona)
         if persona and row["persona"] != persona:
             return None
-        return _apply_session_overlay(ws, row)
+        return _apply_session_overlay(ws, row, synced=meta)
     out = rec.to_dict()
     local_preview = _trace_message_preview(ws, session_id)
     if local_preview:
@@ -1796,7 +1873,8 @@ def get_session(ws: Workspace, persona: str, session_id: str) -> dict | None:
                      or (meta_ts and (not local_ts or meta_ts >= local_ts))):
             out["last_message"] = meta["last_message"]
             out["last_role"] = meta["last_role"]
-        for key in ("host", "branch", "repo", "channel", "conversation"):
+        for key in ("host", "branch", "repo", "channel", "conversation",
+                    "origin_channel", "uid"):
             if meta.get(key) and not out.get(key):
                 out[key] = meta[key]
         if meta.get("wip_unpushed") and not out.get("wip_unpushed"):
@@ -1804,7 +1882,7 @@ def get_session(ws: Workspace, persona: str, session_id: str) -> dict | None:
         if meta.get("last_active") and str(meta["last_active"]) > str(
                 out.get("last_active") or ""):
             out["last_active"] = meta["last_active"]
-    return _apply_session_overlay(ws, out)
+    return _apply_session_overlay(ws, out, synced=meta)
 
 
 def delete_session(ws: Workspace, persona: str, session_id: str) -> bool:

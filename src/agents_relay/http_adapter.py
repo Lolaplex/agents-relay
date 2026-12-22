@@ -2453,6 +2453,8 @@ class TurnHandler(BaseHTTPRequestHandler):
         allowed = self._cors_origin()
         if allowed:
             self.send_header("Access-Control-Allow-Origin", allowed)
+            if allowed != "*":
+                self.send_header("Access-Control-Allow-Credentials", "true")
             self.send_header("Vary", "Origin")
         super().end_headers()
 
@@ -3045,24 +3047,43 @@ class TurnHandler(BaseHTTPRequestHandler):
             if self._auth_ctx().get("kind") not in ("admin", "cookie"):
                 self.send_error(403, "passkey enrollment is operator-only")
                 return
-            from .webauthn import register_options_payload, verify_registration
+            from .webauthn import (
+                raw_ip_rp_id_error,
+                register_options_payload,
+                verify_registration,
+                webauthn_error_details,
+            )
 
             if path.endswith("/options"):
+                config_error = raw_ip_rp_id_error(self)
+                if config_error is not None:
+                    self._write_json({"ok": False, **config_error}, 400)
+                    return
                 self._write_json(register_options_payload(self), 200)
                 return
             body = self._read_json()
             if body is None:
                 return
+            config_error = raw_ip_rp_id_error(self)
+            if config_error is not None:
+                self._write_json({"ok": False, **config_error}, 400)
+                return
             row, error, status = verify_registration(self, body)
             if row is None:
-                self._write_json({"ok": False, "error": error or "invalid_attestation"}, status)
+                payload = {"ok": False, "error": error or "invalid_attestation"}
+                payload.update(webauthn_error_details(self, error or ""))
+                self._write_json(payload, status)
                 return
             self._write_json({"ok": True, "credential": row}, 200)
             return
 
         if path == "/v1/auth/passkey/login/options":
-            from .webauthn import login_options_payload
+            from .webauthn import login_options_payload, raw_ip_rp_id_error
 
+            config_error = raw_ip_rp_id_error(self)
+            if config_error is not None:
+                self._write_json({"ok": False, **config_error}, 400)
+                return
             self._write_json(login_options_payload(self), 200)
             return
 
@@ -3071,11 +3092,17 @@ class TurnHandler(BaseHTTPRequestHandler):
             if body is None:
                 return
             from .web import write_auth_session
-            from .webauthn import verify_assertion
+            from .webauthn import raw_ip_rp_id_error, verify_assertion, webauthn_error_details
 
+            config_error = raw_ip_rp_id_error(self)
+            if config_error is not None:
+                self._write_json({"ok": False, **config_error}, 400)
+                return
             row, error, status = verify_assertion(self, body)
             if row is None:
-                self._write_json({"ok": False, "error": error or "invalid_assertion"}, status)
+                payload = {"ok": False, "error": error or "invalid_assertion"}
+                payload.update(webauthn_error_details(self, error or ""))
+                self._write_json(payload, status)
                 return
             write_auth_session(self, {
                 "ok": True,

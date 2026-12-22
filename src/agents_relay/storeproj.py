@@ -216,6 +216,49 @@ def _all_session_attrs(conn) -> dict[str, dict[str, str]]:
     return out
 
 
+_OVERLAY_COMPARED_SESSION_ATTRS = (
+    "session:title",
+    "session:origin_channel",
+    "session:uid",
+)
+
+
+def _session_attr_stamps(conn, session_id: str | None = None) -> dict[str, dict[str, int]]:
+    """Latest datom HLC epoch-ms per overlay-compared session attr.
+
+    ``v_current`` carries only winning values, not their causal write time.
+    The overlay merge needs the winning datom ord to keep an unversioned or
+    stale host-local file from clobbering newer replicated metadata.
+    """
+    marks = ",".join("?" for _ in _OVERLAY_COMPARED_SESSION_ATTRS)
+    args: list[str] = list(_OVERLAY_COMPARED_SESSION_ATTRS)
+    sql = (
+        "SELECT e, a, MAX(ord) FROM datom"
+        f" WHERE a IN ({marks})"
+    )
+    if session_id is not None:
+        sql += " AND e = ?"
+        args.append(f"session:{session_id}")
+    sql += " GROUP BY e, a"
+    out: dict[str, dict[str, int]] = {}
+    for e, a, ord_key in conn.execute(sql, args):
+        entity = str(e)
+        if not entity.startswith("session:"):
+            continue
+        sid = entity.split(":", 1)[1]
+        if not sid:
+            continue
+        short = str(a).split(":", 1)[1]
+        out.setdefault(sid, {})[short] = _timestamp_ms(ord_key)
+    return out
+
+
+def _with_session_attr_stamps(meta: dict[str, Any], stamps: dict[str, int]) -> dict[str, Any]:
+    if stamps:
+        meta["_attr_ms"] = dict(stamps)
+    return meta
+
+
 def _meta_from(session_id: str, attrs: dict[str, str],
                live: list[dict]) -> dict[str, Any]:
     """session:* binding + title/last_active + first persona/user seen."""
@@ -306,6 +349,7 @@ def synced_sessions(ws) -> dict:
         retired = _retired_frames(conn)
         ords = _ords_for(conn, all_rows)
         sattrs = _all_session_attrs(conn)
+        attr_stamps = _session_attr_stamps(conn)
         live_map: dict[str, dict] = {}
         dead: set[str] = set()
         for sid in set(msg_sid.values()) | set(sattrs):
@@ -315,7 +359,8 @@ def synced_sessions(ws) -> dict:
             live = _live_rows(msgs.get(sid) or {}, retired, ords)
             attrs = sattrs.get(sid) or {}
             if live or attrs.get("uid"):
-                live_map[sid] = _meta_from(sid, attrs, live)
+                live_map[sid] = _with_session_attr_stamps(
+                    _meta_from(sid, attrs, live), attr_stamps.get(sid) or {})
             elif sid in msgs:
                 dead.add(sid)
         return {"live": live_map, "dead": dead}
@@ -494,7 +539,9 @@ def synced_session(ws, session_id: str) -> dict | None:
         msgs = _live(conn, session_id)
         if not msgs and not attrs.get("uid"):
             return None
-        return _meta_from(session_id, attrs, msgs)
+        meta = _meta_from(session_id, attrs, msgs)
+        return _with_session_attr_stamps(
+            meta, _session_attr_stamps(conn, session_id).get(session_id) or {})
     except Exception:
         return None
     finally:
@@ -765,8 +812,9 @@ def synced_messages(ws, session_id: str) -> list[dict]:
 
 
 def _shape_msgs(live: list[dict]) -> list[dict]:
-    return [
-        {
+    out = []
+    for r in live:
+        row = {
             "role": str(r.get("role") or "user"),
             "text": str(r.get("text") or ""),
             "ts": str(r.get("ts") or ""),
@@ -775,8 +823,11 @@ def _shape_msgs(live: list[dict]) -> list[dict]:
             "user": str(r.get("user") or ""),
             "user_name": str(r.get("user_name") or ""),
         }
-        for r in live
-    ]
+        event_id = str(r.get("event_id") or "").strip()
+        if event_id:
+            row["event_id"] = event_id
+        out.append(row)
+    return out
 
 
 def _norm(text: str) -> str:
@@ -788,14 +839,15 @@ def _norm(text: str) -> str:
 def union_events(ws, session_id: str, local_events: list[dict]) -> list[dict]:
     """Local trace events + synced msgs the local trace lacks.
 
-    Dedupe is ``(ts, role)`` plus a content-hash fallback (raw and
-    whitespace-normalized sha256 — covers ``metadata.sha256`` from
-    spilled ``<ref>`` msgs), so repeated turns (``"ok"``, ``"yes"``)
-    survive while genuinely shared msgs never duplicate. Local message
-    events covered by ``msg:deleted='true'`` or an active ``frame:*``
-    span in store.db are suppressed — a remote /undo must not resurrect
-    turns the peer already dropped (agents-relay#45). Output is always
-    ts-ascending, even when the remote side is empty.
+    Shared ``event_id`` values are the primary dedupe identity, so clock
+    formatting differences cannot duplicate one replicated message and distinct
+    event ids survive a timestamp collision. The historic ``(ts, role)`` plus
+    content-hash fallback (raw and whitespace-normalized sha256 — covers
+    ``metadata.sha256`` from spilled ``<ref>`` msgs) applies only to rows whose
+    event id is absent. Local message events covered by ``msg:deleted='true'``
+    or an active ``frame:*`` span in store.db are suppressed — a remote /undo
+    must not resurrect turns the peer already dropped (agents-relay#45).
+    Output is always ts-ascending, even when the remote side is empty.
     """
     conn = _connect(ws)
     remote: list[dict] = []
@@ -828,30 +880,21 @@ def union_events(ws, session_id: str, local_events: list[dict]) -> list[dict]:
         return bool(ts) and any(f <= ts <= l for f, l in spans)
 
     kept = [e for e in local_events if not _suppressed(e)]
-    have_keys: set[tuple[str, str]] = set()
-    # (declared sha256, ts) — the fallback for spilled <ref> locals whose
-    # stored content is the marker, not the body. Content alone never
-    # dedupes: repeated "ok"/"yes" turns at distinct ts are real msgs.
-    have_hash: set[tuple[str, str]] = set()
-    for e in kept:
-        if e.get("type") != "message":
-            continue
-        md = e.get("metadata") or {}
-        ts = str(e.get("ts") or "")
-        role = str(md.get("role") or e.get("role") or "")
-        have_keys.add((ts, role))
-        sha = str(md.get("sha256") or "")
-        if sha:
-            have_hash.add((sha, ts))
-        content = str(md.get("content") or "")
-        if content:
-            have_hash.add((hashlib.sha256(
-                content.encode("utf-8")).hexdigest(), ts))
-            have_hash.add((hashlib.sha256(
-                _norm(content).encode("utf-8")).hexdigest(), ts))
+
+    def _local_event_id(e: dict) -> str:
+        direct = str(e.get("event_id") or "").strip()
+        if direct:
+            return direct
+        md = e.get("metadata") if isinstance(e.get("metadata"), dict) else {}
+        return str(md.get("event_id") or "").strip()
+
+    kept_by_event_id: dict[str, dict] = {}
+    have_keys_legacy: set[tuple[str, str]] = set()
+    have_hash_legacy: set[tuple[str, str]] = set()
+    have_keys_any: set[tuple[str, str]] = set()
+    have_hash_any: set[tuple[str, str]] = set()
     # (ts, role) -> local event, so a synced row that dedupes out can still
-    # graft its msg:user_name onto a nameless local actor — events recorded
-    # before actor-name stamping otherwise render raw ids forever.
+    # graft its msg:user_name onto a nameless local actor.
     kept_by_key: dict[tuple[str, str], dict] = {}
     for e in kept:
         if e.get("type") != "message":
@@ -859,7 +902,29 @@ def union_events(ws, session_id: str, local_events: list[dict]) -> list[dict]:
         md = e.get("metadata") or {}
         ts = str(e.get("ts") or "")
         role = str(md.get("role") or e.get("role") or "")
-        kept_by_key[(ts, role)] = e
+        key = (ts, role)
+        have_keys_any.add(key)
+        kept_by_key[key] = e
+        event_id = _local_event_id(e)
+        if event_id:
+            kept_by_event_id[event_id] = e
+        else:
+            have_keys_legacy.add(key)
+        # (declared sha256, ts) is the fallback for spilled <ref> locals whose
+        # stored content is the marker, not the body. Content alone never
+        # dedupes: repeated "ok"/"yes" turns at distinct ts are real msgs.
+        hashes: set[str] = set()
+        sha = str(md.get("sha256") or "")
+        if sha:
+            hashes.add(sha)
+        content = str(md.get("content") or "")
+        if content:
+            hashes.add(hashlib.sha256(content.encode("utf-8")).hexdigest())
+            hashes.add(hashlib.sha256(_norm(content).encode("utf-8")).hexdigest())
+        for digest in hashes:
+            have_hash_any.add((digest, ts))
+            if not event_id:
+                have_hash_legacy.add((digest, ts))
 
     def _graft_name(e: dict | None, m: dict) -> None:
         if e is None or not m.get("user_name"):
@@ -880,15 +945,27 @@ def union_events(ws, session_id: str, local_events: list[dict]) -> list[dict]:
 
     out = list(kept)
     for m in remote:
-        if (m["ts"], m["role"]) in have_keys:
-            _graft_name(kept_by_key.get((m["ts"], m["role"])), m)
+        key = (m["ts"], m["role"])
+        remote_event_id = str(m.get("event_id") or "").strip()
+        if remote_event_id:
+            exact = kept_by_event_id.get(remote_event_id)
+            if exact is not None:
+                _graft_name(exact, m)
+                continue
+            fallback_keys = have_keys_legacy
+            fallback_hashes = have_hash_legacy
+        else:
+            fallback_keys = have_keys_any
+            fallback_hashes = have_hash_any
+        if key in fallback_keys:
+            _graft_name(kept_by_key.get(key), m)
             continue
         raw = hashlib.sha256(m["text"].encode("utf-8")).hexdigest()
         normed = hashlib.sha256(
             _norm(m["text"]).encode("utf-8")).hexdigest()
-        if (raw, m["ts"]) in have_hash \
-                or (normed, m["ts"]) in have_hash:
-            _graft_name(kept_by_key.get((m["ts"], m["role"])), m)
+        if (raw, m["ts"]) in fallback_hashes \
+                or (normed, m["ts"]) in fallback_hashes:
+            _graft_name(kept_by_key.get(key), m)
             continue
         md: dict[str, Any] = {"role": m["role"], "content": m["text"],
                               "sha256": raw, "source": "store"}
@@ -905,14 +982,15 @@ def union_events(ws, session_id: str, local_events: list[dict]) -> list[dict]:
                     "username": m["user_name"],
                     "display_name": m["user_name"],
                 }
-        out.append(
-            {
-                "ts": m["ts"],
-                "session": session_id,
-                "type": "message",
-                "origin": "store",
-                "metadata": md,
-            }
-        )
+        event = {
+            "ts": m["ts"],
+            "session": session_id,
+            "type": "message",
+            "origin": "store",
+            "metadata": md,
+        }
+        if remote_event_id:
+            event["event_id"] = remote_event_id
+        out.append(event)
     out.sort(key=lambda e: str(e.get("ts") or ""))
     return out

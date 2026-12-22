@@ -1429,7 +1429,8 @@ class TestDashboardApi(unittest.TestCase):
     def test_cors_allowlist_and_preflight(self):
         self._workspace()
         host, port = self._serve(
-            _test_config(cors_origins=("https://dash.example.com",)))
+            _test_config(
+                cors_origins=("https://dash.example.com",), web_token="tok"))
         origin = {"Origin": "https://dash.example.com"}
         resp = self._req(
             host, port, "GET", "/v1/traces?workspace=demo&session=ses_a",
@@ -1437,6 +1438,16 @@ class TestDashboardApi(unittest.TestCase):
         self.assertEqual(resp.status, 200)
         self.assertEqual(resp.getheader("Access-Control-Allow-Origin"),
                          "https://dash.example.com")
+        self.assertEqual(resp.getheader("Access-Control-Allow-Credentials"), "true")
+        resp.read()
+
+        resp = self._req(
+            host, port, "POST", "/v1/auth/login", {"token": "tok"},
+            headers=origin, secret=False)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("Access-Control-Allow-Origin"),
+                         "https://dash.example.com")
+        self.assertEqual(resp.getheader("Access-Control-Allow-Credentials"), "true")
         resp.read()
 
         # /health echoes the allowlist — dashboards poll it cross-origin
@@ -1468,6 +1479,7 @@ class TestDashboardApi(unittest.TestCase):
         self.assertEqual(resp.status, 204)
         self.assertEqual(resp.getheader("Access-Control-Allow-Origin"),
                          "https://dash.example.com")
+        self.assertEqual(resp.getheader("Access-Control-Allow-Credentials"), "true")
         self.assertIn("GET", resp.getheader("Access-Control-Allow-Methods"))
         self.assertIn("x-relay-secret",
                       resp.getheader("Access-Control-Allow-Headers"))
@@ -1499,6 +1511,24 @@ class TestDashboardApi(unittest.TestCase):
                 headers={"Origin": tauri_origin}, secret=False)
             self.assertEqual(resp.status, 204)
             resp.read()
+
+    def test_cors_wildcard_never_advertises_credentials(self):
+        self._workspace()
+        host, port = self._serve(_test_config(cors_origins=("*",)))
+        origin = {"Origin": "https://any.example.com"}
+        resp = self._req(
+            host, port, "GET", "/v1/traces?workspace=demo&session=ses_a",
+            headers=origin)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("Access-Control-Allow-Origin"), "*")
+        self.assertIsNone(resp.getheader("Access-Control-Allow-Credentials"))
+        resp.read()
+        resp = self._req(
+            host, port, "OPTIONS", "/v1/turn", headers=origin, secret=False)
+        self.assertEqual(resp.status, 204)
+        self.assertEqual(resp.getheader("Access-Control-Allow-Origin"), "*")
+        self.assertIsNone(resp.getheader("Access-Control-Allow-Credentials"))
+        resp.read()
 
     def test_cors_origins_from_env(self):
         with patch.dict(
