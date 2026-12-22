@@ -750,11 +750,10 @@ class TestChannelE2E(unittest.TestCase):
         client.device_id = "d"
         client.last_seq = 0
 
-        def raise_401(req, timeout=0):
-            raise urllib.error.HTTPError(
-                req.full_url, 401, "unauth", {}, None)
+        def transport_401(url, data, headers, timeout):
+            return 401, b'{"error": "unauthorized"}'
 
-        with patch.object(urllib.request, "urlopen", raise_401):
+        with patch.object(channel_client, "_post_transport", transport_401):
             self.assertFalse(client._post_send([{"kind": "op"}]))
         self.assertTrue(client.revoked)
         self.assertTrue(client._stop.is_set())

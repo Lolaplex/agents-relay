@@ -315,6 +315,8 @@ def _invalidate_provider_reads() -> None:
 
 def _invalidate_workspace_reads() -> None:
     relay_read_cache.invalidate("workspaces")
+    relay_read_cache.invalidate("personas")
+    relay_read_cache.invalidate("sidebar")
 
 
 def _ws_allowed(ctx: dict, ws_id: str) -> bool:
@@ -6554,8 +6556,23 @@ class TurnHandler(BaseHTTPRequestHandler):
             ctx = self._auth_ctx()
             fn = getattr(self.server, "spoke_hosts_fn", None) \
                 or spoke_hosts_fn
-            status_code, payload = _sidebar_payload(
-                ctx, query_params, spoke_hosts_fn=fn)
+            refresh = _refresh_requested(query_params)
+            # perf layer 1: the sidebar first paint aggregates workspaces,
+            # personas, sessions, hosts and inbox counts — serve repeat
+            # reads from a short-TTL snapshot invalidated on every
+            # workspace/persona write; ?refresh=1 always bypasses.
+            key = cache_key(
+                "sidebar",
+                host_dir_key(),
+                _cache_caller_scope(ctx),
+                str(query_params.get("workspace") or ""),
+            )
+
+            def _load_sidebar() -> tuple[int, dict]:
+                return _sidebar_payload(ctx, query_params, spoke_hosts_fn=fn)
+
+            status_code, payload = relay_read_cache.get_or_load(
+                key, 1.5, _load_sidebar, refresh=refresh)
             self._write_json(payload, status_code)
             return
         if path == "/v1/workspaces":
@@ -6612,9 +6629,25 @@ class TurnHandler(BaseHTTPRequestHandler):
             except (KeyError, ValueError) as exc:
                 self.send_error(400, f"unknown workspace: {ws_ref!r}")
                 return
+            # perf layer 1: persona (specialist) listings are hot sidebar
+            # reads — short-TTL snapshot invalidated on every persona
+            # create/patch/delete; ?refresh=1 always bypasses.
+            refresh = _refresh_requested(query_params)
+            key = cache_key(
+                "personas",
+                host_dir_key(),
+                str(ws.id),
+                _cache_caller_scope(self._auth_ctx()),
+            )
+
+            def _load_personas() -> list[dict]:
+                return list_personas(ws)
+
+            rows = relay_read_cache.get_or_load(
+                key, 2.0, _load_personas, refresh=refresh)
             self._write_json(
                 {"ok": True, "workspace": ws.id,
-                 "personas": list_personas(ws)}, 200)
+                 "personas": rows}, 200)
             return
         if path == "/v1/jobs" or path.startswith("/v1/jobs/"):
             if not _check_secret(self, self.relay_secret, query_params):

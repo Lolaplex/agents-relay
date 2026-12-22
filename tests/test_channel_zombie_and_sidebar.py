@@ -209,18 +209,6 @@ def test_read_stream_tracks_liveness_rx_and_active_response(monkeypatch):
     assert status["last_seq"] == 0
 
 
-class _FakePostResponse:
-    def __init__(self, raw: bytes) -> None:
-        self.raw = raw
-        self.closed = False
-
-    def read(self) -> bytes:
-        return self.raw
-
-    def close(self) -> None:
-        self.closed = True
-
-
 class _CloseProbe:
     def __init__(self) -> None:
         self.closed = False
@@ -241,16 +229,16 @@ class _CloseProbe:
 def test_post_send_force_closes_half_open_stream_only_on_explicit_false(
         monkeypatch, caplog, raw, expect_force_close):
     client = _bare_client()
-    post_resp = _FakePostResponse(raw)
     active_resp = _CloseProbe()
     client.stream_connected = True
     client._active_resp = active_resp
-    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: post_resp)
+    monkeypatch.setattr(
+        channel_client_module, "_post_transport",
+        lambda url, data, headers, timeout: (200, raw))
 
     with caplog.at_level(logging.WARNING):
         assert client._post_send([{"kind": "presence", "payload": {}}]) is True
 
-    assert post_resp.closed is True
     assert active_resp.closed is expect_force_close
     if expect_force_close:
         assert client._active_resp is None
@@ -300,10 +288,10 @@ def test_post_send_force_close_unblocks_real_sse_socket(monkeypatch):
         while not client.stream_connected and time.time() < deadline:
             time.sleep(0.01)
         assert client.stream_connected is True
-        post_resp = _FakePostResponse(
-            b'{"ok": true, "downstream_connected": false}')
         monkeypatch.setattr(
-            urllib.request, "urlopen", lambda req, timeout=0: post_resp)
+            channel_client_module, "_post_transport",
+            lambda url, data, headers, timeout: (
+                200, b'{"ok": true, "downstream_connected": false}'))
 
         started = time.monotonic()
         assert client._post_send([{"kind": "presence", "payload": {}}]) is True
