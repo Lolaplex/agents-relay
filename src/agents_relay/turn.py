@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import json
+import logging
 import os
 import queue
 import re
@@ -16,6 +17,8 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Iterator
 
 from .config import RelayConfig
+
+log = logging.getLogger("agents_relay.turn")
 
 LOOP_TRAILER_MARKER = "---agents-loop-trailer---"
 SIDEBAND_PREFIX = "__KLANKER_EVT__ "
@@ -881,7 +884,7 @@ def _emit_session_changed_event(session: str, workspace: str = "", persona: str 
 
 
 def _stamp_session_uid(workspace: str, session: str, user_id: str) -> None:
-    """Persist canonical actor uid ownership for a completed continuum turn."""
+    """Persist canonical actor uid ownership for a continuum turn."""
     uid = str(user_id or "").strip()
     if not uid or not session:
         return
@@ -894,15 +897,28 @@ def _stamp_session_uid(workspace: str, session: str, user_id: str) -> None:
             from agents_workspace import Workspace
 
             ws = Workspace.from_env()
-        stamp_session_uid(ws, session, uid)
-    except Exception:  # noqa: BLE001 - ownership metadata never fails a turn
-        pass
+        stamped = stamp_session_uid(ws, session, uid)
+    except Exception as exc:  # noqa: BLE001 - ownership metadata never fails a turn
+        log.warning(
+            "session uid stamping failed: workspace=%s session=%s uid=%s error=%s",
+            workspace, session, uid, exc,
+        )
+        return
+    if not stamped:
+        log.warning(
+            "session uid stamping incomplete: workspace=%s session=%s uid=%s",
+            workspace, session, uid,
+        )
 
 
 def _continuum_owner_uid(params: TurnParams) -> str:
     if params.conversation or params.room_mode:
         return ""
     return params.user_id
+
+
+def _stamp_turn_session_start(params: TurnParams) -> None:
+    _stamp_session_uid(params.workspace, params.session, _continuum_owner_uid(params))
 
 
 def _emit_turn_session_changed(params: TurnParams, session: str) -> None:
@@ -969,6 +985,7 @@ def run_loop_turn(
     )
     cfg = config or RelayConfig.from_env()
     params, notes, extra = prepare_loop(params, cfg)
+    _stamp_turn_session_start(params)
     extra = dict(extra or {})
     if interrupt_file:
         extra["AGENTS_INTERRUPT_FILE"] = interrupt_file
@@ -1159,6 +1176,7 @@ def iter_loop_stream(
     """
     cfg = config or RelayConfig.from_env()
     params, notes, extra = prepare_loop(params, cfg)
+    _stamp_turn_session_start(params)
     stream_params = replace(params, deliver="stream")
     argv = build_loop_argv(stream_params, cfg)
     ttl_sec = max(float(timeout_sec or 0), 300.0) + 60.0 if timeout_sec and timeout_sec > 0 else 3600.0
@@ -1288,6 +1306,7 @@ def iter_loop_stream_live(
     )
     cfg = config or RelayConfig.from_env()
     params, notes, extra = prepare_loop(params, cfg)
+    _stamp_turn_session_start(params)
     argv = build_loop_argv(replace(params, deliver="stream"), cfg)
     acp_turn = _is_acp_run_argv(argv)
     if acp_turn:

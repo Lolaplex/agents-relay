@@ -56,7 +56,7 @@ def kill_process_tree(pid: int) -> None:
         time.sleep(0.05)
     try:
         os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
 
 

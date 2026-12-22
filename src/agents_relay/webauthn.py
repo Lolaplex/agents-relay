@@ -10,12 +10,15 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import ipaddress
 import json
 import os
+import re
 import secrets
 import threading
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
@@ -23,7 +26,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.x509 import load_der_x509_certificate
 
-from .state import read_json, write_json_atomic
+from .state import write_json_atomic
 
 ALG_ES256 = -7
 ALG_EDDSA = -8
@@ -127,9 +130,25 @@ def _path():
     return Host.from_env().dir / "passkeys.json"
 
 
+def _read_passkey_document() -> dict[str, Any]:
+    """Passkey store JSON, distinguishing a missing file from corruption."""
+    path = _path()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"passkey store is corrupt: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("passkey store root must be a JSON object")
+    return data
+
+
 def load_passkeys() -> dict[str, dict[str, Any]]:
     with _LOCK:
-        data = read_json(_path()) or {}
+        data = _read_passkey_document()
     rows = data.get("passkeys")
     if not isinstance(rows, dict):
         return {}
@@ -170,10 +189,8 @@ def update_sign_count(credential_id: str, sign_count: int) -> None:
 
 
 def passkey_count() -> int:
-    try:
-        return len(load_passkeys())
-    except Exception:  # noqa: BLE001 - status must never fail closed
-        return 0
+    """Stored passkey count; storage failures raise for explicit diagnostics."""
+    return len(load_passkeys())
 
 
 # --- one-use challenges ---------------------------------------------------------------
@@ -241,15 +258,71 @@ def _host_only(host_header: str) -> str:
     return raw.strip().lower()
 
 
+_HOST_BAD_RE = re.compile(r"[\x00-\x20\"'<>\\^`{|}]+")
+
+
+def _trust_proxy() -> bool:
+    return os.environ.get("RELAY_TRUST_PROXY", "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def _clean_host_header(raw: str) -> str:
+    """First syntactically usable host token from Host/X-Forwarded-Host."""
+    host = (raw or "").split(",")[0].strip().lower()
+    return "" if not host or _HOST_BAD_RE.search(host) else host
+
+
+def _request_host_header(handler) -> str:
+    """Host identity of the external request.
+
+    ``X-Forwarded-Host`` is client-controlled input on a directly exposed
+    relay, so it only participates when ``RELAY_TRUST_PROXY=1`` declares the
+    reverse-proxy boundary trustworthy.
+    """
+    if _trust_proxy():
+        forwarded = _clean_host_header(handler.headers.get("X-Forwarded-Host") or "")
+        if forwarded:
+            return forwarded
+    return _clean_host_header(handler.headers.get("Host") or "")
+
+
+def normalize_origin(value: Any) -> str:
+    """Canonical web origin: lowercase and no default ``:80``/``:443`` port."""
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return raw
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return raw
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return raw
+    if parsed.path not in ("", "/"):
+        return raw
+    try:
+        port = parsed.port
+    except ValueError:
+        return raw
+    host = parsed.hostname.lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    default_port = 443 if scheme == "https" else 80
+    netloc = host if port in (None, default_port) else f"{host}:{port}"
+    return f"{scheme}://{netloc}"
+
+
 def rp_id_for_handler(handler) -> str:
     configured = os.environ.get("RELAY_WEBAUTHN_RP_ID", "").strip().lower()
     if configured:
         return configured
-    return _host_only(handler.headers.get("Host") or "")
+    return _host_only(_request_host_header(handler))
 
 
 def _request_origin(handler) -> str:
-    host = (handler.headers.get("Host") or "").strip().lower()
+    host = _request_host_header(handler)
     if not host:
         return ""
     scheme = "http"
@@ -259,21 +332,77 @@ def _request_origin(handler) -> str:
         scheme = _forwarded_proto(handler) or "http"
     except Exception:  # noqa: BLE001
         scheme = "http"
-    return f"{scheme}://{host}"
+    return normalize_origin(f"{scheme}://{host}")
+
+
+def configured_origins() -> list[str]:
+    out: list[str] = []
+    for item in os.environ.get("RELAY_WEBAUTHN_ORIGIN", "").split(","):
+        normalized = normalize_origin(item)
+        if normalized and normalized not in out:
+            out.append(normalized)
+    return out
+
+
+def expected_origin_for_handler(handler) -> str:
+    configured = configured_origins()
+    if configured:
+        return configured[0]
+    return _request_origin(handler)
 
 
 def _origin_allowed(origin: str, handler) -> bool:
-    clean = (origin or "").strip().lower()
+    clean = normalize_origin(origin)
     if not clean:
         return False
-    configured = [
-        item.strip().lower()
-        for item in os.environ.get("RELAY_WEBAUTHN_ORIGIN", "").split(",")
-        if item.strip()
-    ]
+    configured = configured_origins()
     if configured:
         return clean in configured
     return bool(clean and clean == _request_origin(handler))
+
+
+def webauthn_error_details(handler, error: str) -> dict[str, Any]:
+    """Diagnostic fields safe to expose for a failed WebAuthn ceremony."""
+    if error != "origin_mismatch":
+        return {}
+    configured = configured_origins()
+    return {
+        "rp_id": rp_id_for_handler(handler),
+        "expected_origin": expected_origin_for_handler(handler),
+        "expected_origins": configured or [_request_origin(handler)],
+    }
+
+
+def raw_ip_rp_id_error(handler) -> dict[str, Any] | None:
+    """Explicit configuration error for RP IDs browsers cannot use.
+
+    WebAuthn relying-party ids are effective domain names. Browsers reject or
+    obscure raw-IP RP ids behind generic ``NotAllowedError`` responses, so the
+    options endpoint fails loudly before starting a doomed platform ceremony.
+    An explicit ``RELAY_WEBAUTHN_RP_ID`` is the operator's escape hatch and is
+    not second-guessed here.
+    """
+    if os.environ.get("RELAY_WEBAUTHN_RP_ID", "").strip():
+        return None
+    rp_id = rp_id_for_handler(handler)
+    try:
+        ipaddress.ip_address(rp_id)
+    except ValueError:
+        return None
+    return {
+        "error": "ip_rp_id_unsupported",
+        "rp_id": rp_id,
+        "detail": (
+            "WebAuthn relying-party IDs cannot be raw IP addresses. Use "
+            "localhost for local development (for example http://localhost:<port>) "
+            "or expose the relay at a domain over HTTPS (for example "
+            "https://klanker.lolax.dev). If the canonical host is fronted by a "
+            "reverse proxy, set RELAY_TRUST_PROXY=1 and pass X-Forwarded-Proto/"
+            "X-Forwarded-Host, or set RELAY_WEBAUTHN_RP_ID and "
+            "RELAY_WEBAUTHN_ORIGIN explicitly."
+        ),
+        "hint": "use localhost locally or a domain over HTTPS",
+    }
 
 
 def normalize_credential_id(value: Any) -> str:

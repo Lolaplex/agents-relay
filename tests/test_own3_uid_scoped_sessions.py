@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 from http.client import HTTPConnection
 from unittest.mock import patch
@@ -15,7 +16,8 @@ from agents_relay.http_adapter import serve_http
 from agents_relay.leases import reset_leases
 from agents_relay.loop_client import LoopTurnResult
 from agents_relay.turn import resolve_workspace_id, run_loop_turn
-from agents_relay.workspaces import create_session, session_uid, stamp_session_uid
+from agents_relay.workspaces import (
+    create_session, session_meta_path, session_uid, stamp_session_uid)
 from agents_workspace import Host
 from agents_workspace.members import add_member
 
@@ -279,10 +281,54 @@ def test_completed_loop_turn_stamps_canonical_uid():
         def __init__(self):
             self.stdout = stdout
 
-    with patch("agents_relay.turn.subprocess.run", lambda *a, **k: Proc()):
+    local_rewrite = lambda argv, *a, **k: (argv, None, None)  # noqa: E731
+    with patch("agents_relay.turn.subprocess.run", lambda *a, **k: Proc()), \
+            patch("agents_relay.turn._container_rewrite", local_rewrite):
         result = run_loop_turn(
             channel="http", user="alice", message="hi",
             workspace="shared", user_id="u_a")
 
     assert result.session == "ses_own3"
     assert session_uid(ws, "ses_own3") == "u_a"
+
+
+def test_loop_turn_stamps_uid_at_start_and_completion_idempotently():
+    ws = _workspace()
+    trailer = json.dumps({"session": "ses_start", "user_id": "u_a", "alias": "a"})
+    stdout = f"answer\n---agents-loop-trailer---\n{trailer}\n"
+
+    class Proc:
+        returncode = 0
+        stderr = ""
+
+        def __init__(self):
+            self.stdout = stdout
+
+    observed = []
+    overlay_snapshots = []
+
+    def fake_run(*args, **kwargs):
+        observed.append(session_uid(ws, "ses_start"))
+        meta = session_meta_path(ws)
+        overlay_snapshots.append(meta.read_text(encoding="utf-8"))
+        return Proc()
+
+    local_rewrite = lambda argv, *a, **k: (argv, None, None)  # noqa: E731
+    with patch("agents_relay.turn.subprocess.run", fake_run), \
+            patch("agents_relay.turn._container_rewrite", local_rewrite):
+        result = run_loop_turn(
+            channel="http", user="alice", message="hi", session="ses_start",
+            workspace="shared", user_id="u_a")
+
+    assert result.session == "ses_start"
+    assert observed == ["u_a"]
+    meta = session_meta_path(ws)
+    assert meta.read_text(encoding="utf-8") == overlay_snapshots[0]
+    conn = sqlite3.connect(ws.store_db)
+    try:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM datom WHERE e = 'session:ses_start'"
+            " AND a = 'session:uid' AND v = 'u_a' AND added = 1").fetchone()[0]
+    finally:
+        conn.close()
+    assert count == 1

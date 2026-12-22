@@ -26,7 +26,7 @@ from agents_relay.config import RelayConfig
 from agents_relay.devicekeys import pair_proof_message
 from agents_relay.grants import grant_claim_message
 from agents_relay.http_adapter import serve_http
-from agents_relay.webauthn import b64url_encode
+from agents_relay.webauthn import b64url_encode, normalize_origin
 
 
 def _cfg(**overrides) -> RelayConfig:
@@ -521,12 +521,31 @@ class TestDidLogin(_Base):
 
 
 class TestPasskeys(_Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.rp_env = patch.dict(
+            os.environ,
+            {
+                "RELAY_WEBAUTHN_RP_ID": "localhost",
+                "RELAY_WEBAUTHN_ORIGIN": "",
+                "RELAY_TRUST_PROXY": "0",
+            },
+            clear=False,
+        )
+        self.rp_env.start()
+
+    def tearDown(self) -> None:
+        self.rp_env.stop()
+        super().tearDown()
+
     def _register(self, srv: _Srv, key, alg: int, cose: bytes, *,
                   auth_header: str = "Bearer expected", origin: str = "",
-                  rp_override: str = "", flags: int = 1, count: int = 0):
+                  rp_override: str = "", flags: int = 1, count: int = 0,
+                  extra_headers: dict | None = None):
+        req_headers = {"Authorization": auth_header, **dict(extra_headers or {})}
         st, _h, opts = srv.req(
             "POST", "/v1/auth/passkey/register/options", {},
-            headers={"Authorization": auth_header})
+            headers=req_headers)
         self.assertEqual(st, 200, opts)
         rp_id = opts["rp"]["id"]
         effective_origin = origin or f"http://{srv.host}:{srv.port}"
@@ -548,13 +567,15 @@ class TestPasskeys(_Base):
         }
         st, hdrs, res = srv.req(
             "POST", "/v1/auth/passkey/register/verify", body,
-            headers={"Authorization": auth_header})
+            headers=req_headers)
         return st, hdrs, res, b64url_encode(cred_id), key, alg
 
     def _login(self, srv: _Srv, key, alg: int, credential_id: str, *,
                count: int = 1, origin: str = "", rp_override: str = "",
-               flags: int = 1):
-        st, _h, opts = srv.req("POST", "/v1/auth/passkey/login/options", {})
+               flags: int = 1, extra_headers: dict | None = None):
+        req_headers = dict(extra_headers or {})
+        st, _h, opts = srv.req(
+            "POST", "/v1/auth/passkey/login/options", {}, headers=req_headers)
         self.assertEqual(st, 200, opts)
         rp_id = opts["rpId"]
         effective_origin = origin or f"http://{srv.host}:{srv.port}"
@@ -575,7 +596,106 @@ class TestPasskeys(_Base):
                 "signature": b64url_encode(sig),
             },
         }
-        return srv.req("POST", "/v1/auth/passkey/login/verify", body)
+        return srv.req(
+            "POST", "/v1/auth/passkey/login/verify", body, headers=req_headers)
+
+    def test_default_port_origin_normalization(self):
+        self.assertEqual(
+            normalize_origin("HTTPS://Example.COM:443/"), "https://example.com")
+        self.assertEqual(
+            normalize_origin("http://Example.COM:80"), "http://example.com")
+        self.assertEqual(
+            normalize_origin("https://example.com:444"), "https://example.com:444")
+        with patch.dict(
+                os.environ,
+                {
+                    "RELAY_WEBAUTHN_RP_ID": "dash.example.com",
+                    "RELAY_WEBAUTHN_ORIGIN": "https://dash.example.com:443",
+                },
+                clear=False):
+            srv = self._server()
+            try:
+                key, alg, cose = _es256_passkey()
+                st, _h, res, _cred, _k, _a = self._register(
+                    srv, key, alg, cose, origin="https://dash.example.com")
+                self.assertEqual(st, 200, res)
+            finally:
+                srv.close()
+
+    def test_trusted_proxy_https_origin_matches(self):
+        forwarded = {
+            "X-Forwarded-Host": "klanker.lolax.dev",
+            "X-Forwarded-Proto": "https",
+        }
+        with patch.dict(
+                os.environ,
+                {"RELAY_TRUST_PROXY": "1", "RELAY_WEBAUTHN_RP_ID": ""},
+                clear=False):
+            srv = self._server()
+            try:
+                key, alg, cose = _es256_passkey()
+                st, _h, res, _cred, _k, _a = self._register(
+                    srv, key, alg, cose,
+                    origin="https://klanker.lolax.dev",
+                    extra_headers=forwarded)
+                self.assertEqual(st, 200, res)
+            finally:
+                srv.close()
+
+    def test_raw_ip_rp_id_refused_with_actionable_error(self):
+        with patch.dict(
+                os.environ,
+                {"RELAY_WEBAUTHN_RP_ID": "", "RELAY_TRUST_PROXY": "0"},
+                clear=False):
+            srv = self._server()
+            try:
+                st, _h, res = srv.req(
+                    "POST", "/v1/auth/passkey/register/options", {},
+                    headers={"Authorization": "Bearer expected"})
+                self.assertEqual(st, 400)
+                self.assertEqual(res["error"], "ip_rp_id_unsupported")
+                self.assertEqual(res["rp_id"], "127.0.0.1")
+                self.assertIn("localhost", res["detail"])
+                self.assertIn("domain over HTTPS", res["detail"])
+
+                st, _h, res = srv.req(
+                    "POST", "/v1/auth/passkey/register/verify", {},
+                    headers={"Authorization": "Bearer expected"})
+                self.assertEqual(st, 400)
+                self.assertEqual(res["error"], "ip_rp_id_unsupported")
+
+                st, _h, res = srv.req("POST", "/v1/auth/passkey/login/options", {})
+                self.assertEqual(st, 400)
+                self.assertEqual(res["error"], "ip_rp_id_unsupported")
+
+                st, _h, res = srv.req("POST", "/v1/auth/passkey/login/verify", {})
+                self.assertEqual(st, 400)
+                self.assertEqual(res["error"], "ip_rp_id_unsupported")
+            finally:
+                srv.close()
+
+    def test_auth_status_reports_webauthn_health(self):
+        srv = self._server()
+        try:
+            st, _h, res = srv.req("GET", "/v1/auth/status")
+            self.assertEqual(st, 200)
+            self.assertIn("passkey_count", res)
+            self.assertIs(res["webauthn_available"], True)
+            self.assertEqual(res["webauthn_error"], "")
+        finally:
+            srv.close()
+
+    def test_auth_status_reports_corrupt_passkey_storage(self):
+        (self.host_dir / "passkeys.json").write_text("{broken", encoding="utf-8")
+        srv = self._server()
+        try:
+            st, _h, res = srv.req("GET", "/v1/auth/status")
+            self.assertEqual(st, 200)
+            self.assertEqual(res["passkey_count"], 0)
+            self.assertIs(res["webauthn_available"], False)
+            self.assertIn("passkey storage unavailable", res["webauthn_error"])
+        finally:
+            srv.close()
 
     def test_es256_and_ed25519_register_assertion_roundtrip_list_delete(self):
         srv = self._server()
@@ -628,6 +748,10 @@ class TestPasskeys(_Base):
                 srv, key, alg, cose, origin="http://evil.example")
             self.assertEqual(st, 403)
             self.assertEqual(res["error"], "origin_mismatch")
+            self.assertEqual(res["rp_id"], "localhost")
+            self.assertEqual(
+                res["expected_origin"], f"http://{srv.host}:{srv.port}")
+            self.assertIn(res["expected_origin"], res["expected_origins"])
 
             st, _h, res, _cred, _k, _a = self._register(
                 srv, key, alg, cose, rp_override="evil.example")
@@ -718,7 +842,12 @@ class TestStrictBearerCutover(_Base):
 
     def test_strict_passkey_registration_and_login_admitted(self):
         key, did = _nacl_key()
-        with patch.dict(os.environ, {"RELAY_AUTH_MODE": "strict"}):
+        with patch.dict(os.environ, {
+                "RELAY_AUTH_MODE": "strict",
+                "RELAY_WEBAUTHN_RP_ID": "localhost",
+                "RELAY_WEBAUTHN_ORIGIN": "",
+                "RELAY_TRUST_PROXY": "0",
+        }):
             from agents_relay.devices import mint_device
 
             mint_device("devstrict2", role="client", pubkey_did=did)

@@ -16,6 +16,7 @@ from .turn import (
     _container_rewrite,
     _emit_turn_session_changed,
     _is_acp_run_argv,
+    _stamp_turn_session_start,
     build_loop_argv,
     prepare_loop,
     turn_approval_env,
@@ -135,6 +136,7 @@ def run_loop_turn(
         steer_file=steer_file,
     )
     params, notes, extra = prepare_loop(params, cfg)
+    _stamp_turn_session_start(params)
     extra = dict(extra or {})
     if extra_env:
         extra.update({k: str(v) for k, v in extra_env.items()})
