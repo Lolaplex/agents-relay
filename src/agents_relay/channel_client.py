@@ -873,6 +873,23 @@ _RPC_METHODS: dict[str, Callable[[dict, RelayConfig], Iterator[dict]]] = {
 }
 
 
+def _post_transport(url: str, data: bytes, headers: dict,
+                    timeout: float) -> tuple[int, bytes]:
+    """Pooled keep-alive POST returning ``(status, raw_body)``.
+
+    Hub<->spoke op-log sync POSTs batch frames on a hot timer; reusing a
+    persistent TCP/TLS connection instead of a fresh handshake per batch
+    is the layer-1 perf win.  HTTP error statuses do not raise — the
+    caller branches on the status code.  Transport failures raise
+    ``OSError``/``http.client.HTTPException`` subclasses.
+    """
+    from .http_pool import pooled_request
+
+    resp = pooled_request("POST", url, body=data, headers=headers,
+                          timeout=timeout)
+    return resp.status, resp.body
+
+
 class ChannelClient:
     """One device -> one hub: SSE reader + batch sender + reconnect loop."""
 
@@ -1115,45 +1132,36 @@ class ChannelClient:
         }
 
     def _post_send(self, msgs: list[dict]) -> bool:
-        req = urllib.request.Request(
-            f"{self.hub_url}/v1/hub/send",
-            data=json.dumps({"ch": self.device_id, "msgs": msgs}).encode(),
-            headers={**self._headers(), "Content-Type": "application/json"},
-            method="POST",
-        )
+        url = f"{self.hub_url}/v1/hub/send"
+        data = json.dumps({"ch": self.device_id, "msgs": msgs}).encode()
+        headers = {**self._headers(), "Content-Type": "application/json"}
         try:
-            resp = urllib.request.urlopen(req, timeout=15)
-            try:
-                raw = resp.read()
-            finally:
-                try:
-                    resp.close()
-                except Exception:  # noqa: BLE001 - response close is best-effort
-                    pass
-            try:
-                body = json.loads(raw) if raw else {}
-            except (TypeError, ValueError, json.JSONDecodeError):
-                body = {}
-            if (isinstance(body, dict)
-                    and body.get("downstream_connected") is False
-                    and bool(getattr(self, "stream_connected", False))):
-                log.warning(
-                    "hub reports downstream_connected=False while local stream appears open — forcing SSE reconnect")
-                self._close_active_resp()
-            return True
-        except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                # Revoked device: retrying can never succeed — stop the
-                # client for good instead of hammering the hub
-                # (agents-relay#42).
-                log.error("hub send 401 — device revoked, stopping channel")
-                self._mark_revoked()
-                return False
+            status, raw = _post_transport(url, data, headers, 15)
+        except (urllib.error.URLError, http.client.HTTPException,
+                OSError) as exc:
             log.warning("hub send failed: %s", exc)
             return False
-        except (urllib.error.URLError, OSError) as exc:
-            log.warning("hub send failed: %s", exc)
+        if status == 401:
+            # Revoked device: retrying can never succeed — stop the
+            # client for good instead of hammering the hub
+            # (agents-relay#42).
+            log.error("hub send 401 — device revoked, stopping channel")
+            self._mark_revoked()
             return False
+        if status >= 400:
+            log.warning("hub send failed: HTTP %s", status)
+            return False
+        try:
+            body = json.loads(raw) if raw else {}
+        except (TypeError, ValueError, json.JSONDecodeError):
+            body = {}
+        if (isinstance(body, dict)
+                and body.get("downstream_connected") is False
+                and bool(getattr(self, "stream_connected", False))):
+            log.warning(
+                "hub reports downstream_connected=False while local stream appears open — forcing SSE reconnect")
+            self._close_active_resp()
+        return True
 
     def send(self, kind: str, payload: dict, msg_id: str = "") -> None:
         try:

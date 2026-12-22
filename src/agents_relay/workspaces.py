@@ -41,7 +41,12 @@ _SYNCED_PERSONA_KEEP_FIELDS = frozenset({"model", "provider"})
 
 
 def invalidate_workspace_read_cache() -> None:
+    # Workspace/persona mutations feed the workspaces list, the personas
+    # listing and the aggregated sidebar payload — drop all three
+    # namespaces so no read ever serves a pre-mutation snapshot.
     relay_read_cache.invalidate("workspaces")
+    relay_read_cache.invalidate("personas")
+    relay_read_cache.invalidate("sidebar")
 
 
 def list_workspaces() -> list[Workspace]:
