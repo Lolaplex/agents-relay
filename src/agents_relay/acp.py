@@ -21,6 +21,7 @@ Wire: NDJSON JSON-RPC 2.0 — one message per line, no framing headers.
 from __future__ import annotations
 
 import base64
+import glob
 import itertools
 import json
 import mimetypes
@@ -555,13 +556,19 @@ def serve_acp(config: RelayConfig) -> int:
 # acp client — drive a foreign ACP agent, present a runner.loop-shaped CLI
 
 
+def _with_cli_fallback_path(env: dict[str, str] | None) -> dict[str, str]:
+    out = dict(os.environ if env is None else env)
+    out["PATH"] = _augmented_cli_path(out.get("PATH", ""))
+    return out
+
+
 def _acp_env(workdir: str = "") -> dict[str, str] | None:
     """Construct child env for foreign ACP agent subprocesses with role='acp'."""
     try:
         from agents_workspace import Workspace
 
         ws = Workspace.from_env()
-        return (
+        return _with_cli_fallback_path(
             ws.env(workdir=workdir, role="acp")
             if workdir.strip()
             else ws.env(role="acp")
@@ -576,7 +583,7 @@ def _acp_env(workdir: str = "") -> dict[str, str] | None:
             _TOOL_ONLY_STRIP_KEYS,
         )
     except ImportError:
-        return None
+        return _with_cli_fallback_path(None)
     out = dict(os.environ)
     for key in list(out):
         if (
@@ -587,7 +594,7 @@ def _acp_env(workdir: str = "") -> dict[str, str] | None:
             or any(key.startswith(p) for p in _ACP_STRIP_PREFIXES)
         ):
             out.pop(key, None)
-    return out
+    return _with_cli_fallback_path(out)
 
 
 def _windows_registry_paths() -> list[str]:
@@ -616,6 +623,21 @@ def _windows_registry_paths() -> list[str]:
     return values
 
 
+def _versioned_bin_key(path: str) -> tuple[int, int, int, int]:
+    """Best-effort semver key for node-version-manager bin directories."""
+    for component in reversed(os.path.normpath(path).split(os.sep)):
+        match = re.match(r"^v?(\d+(?:\.\d+){0,3})(?:[-+]|$)", component)
+        if match:
+            parts = [int(piece) for piece in match.group(1).split(".")]
+            parts.extend([0] * (4 - len(parts)))
+            return (parts[0], parts[1], parts[2], parts[3])
+    return (-1, -1, -1, -1)
+
+
+def _versioned_bin_dirs(pattern: str) -> list[str]:
+    return sorted(glob.glob(pattern), key=_versioned_bin_key, reverse=True)
+
+
 def _fallback_cli_dirs() -> list[str]:
     candidates: list[str] = []
     if os.name == "nt":
@@ -631,19 +653,52 @@ def _fallback_cli_dirs() -> list[str]:
         if local:
             candidates.append(os.path.join(local, "cursor-agent"))
     else:
-        candidates = [
-            os.path.join(os.path.expanduser("~"), ".local", "bin"),
+        home = os.path.expanduser("~")
+        candidates.append(os.path.join(home, ".local", "bin"))
+        candidates.extend(_versioned_bin_dirs(os.path.join(
+            home, ".nvm", "versions", "node", "*", "bin"
+        )))
+        candidates.extend(_versioned_bin_dirs(os.path.join(
+            home, ".local", "share", "fnm", "node-versions", "*", "installation", "bin"
+        )))
+        candidates.extend(_versioned_bin_dirs(os.path.join(
+            home, "Library", "Application Support", "fnm", "node-versions", "*", "installation", "bin"
+        )))
+        candidates.extend([
+            os.path.join(home, ".volta", "bin"),
+            os.path.join(home, ".asdf", "shims"),
+            os.path.join(home, ".local", "share", "mise", "shims"),
+            os.path.join(home, ".npm-global", "bin"),
+            os.path.join(home, ".yarn", "bin"),
+            os.path.join(home, "Library", "pnpm"),
+            os.path.join(home, ".local", "share", "pnpm"),
             os.path.join(os.sep, "opt", "homebrew", "bin"),
             os.path.join(os.sep, "usr", "local", "bin"),
-        ]
+        ])
     out: list[str] = []
+    seen: set[str] = set()
     for path in candidates:
         try:
-            if os.path.isdir(path):
+            normalized = os.path.normpath(path)
+            if normalized not in seen and os.path.isdir(path):
+                seen.add(normalized)
                 out.append(path)
         except OSError:
             continue
     return out
+
+
+def _augmented_cli_path(path: str | None = None) -> str:
+    """PATH with user CLI/version-manager fallback directories appended."""
+    base = os.environ.get("PATH", "") if path is None else path
+    parts = [part for part in base.split(os.pathsep) if part]
+    seen = {os.path.normpath(part) for part in parts}
+    for fallback in _fallback_cli_dirs():
+        normalized = os.path.normpath(fallback)
+        if normalized not in seen:
+            seen.add(normalized)
+            parts.append(fallback)
+    return os.pathsep.join(parts)
 
 
 def _exe_abspath(path: str) -> str:

@@ -141,27 +141,41 @@ _NPM_BLOCKED = "Node.js / npm is required on this host to install {binary}"
 
 NODE_BOOTSTRAP_VERSION = "v22.23.5"
 NODE_BOOTSTRAP_TARBALLS: dict[str, tuple[str, str]] = {
-    "x64": (
+    "linux-x64": (
         "https://nodejs.org/dist/v22.23.5/node-v22.23.5-linux-x64.tar.xz",
         "cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8",
     ),
-    "arm64": (
+    "linux-arm64": (
         "https://nodejs.org/dist/v22.23.5/node-v22.23.5-linux-arm64.tar.xz",
         "2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09",
+    ),
+    "darwin-arm64": (
+        "https://nodejs.org/dist/v22.23.5/node-v22.23.5-darwin-arm64.tar.xz",
+        "d0c68c321161bb2c6483efea9a343010dea8e5e7f60d73c6a7eba140016d662f",
+    ),
+    "darwin-x64": (
+        "https://nodejs.org/dist/v22.23.5/node-v22.23.5-darwin-x64.tar.xz",
+        "d68bf234a07781141dfca61ae4461c24560f70bd53223d76a41529eb02e8554e",
     ),
 }
 
 
 def _node_bootstrap_arch() -> str | None:
-    """Pinned-tarball arch key, or None when this host cannot bootstrap."""
-    if not sys.platform.startswith("linux"):
+    """Pinned-tarball platform/arch key, or None when unsupported."""
+    if sys.platform.startswith("linux"):
+        system = "linux"
+    elif sys.platform == "darwin":
+        system = "darwin"
+    else:
         return None
     machine = platform.machine().lower()
     if machine in ("x86_64", "amd64"):
-        return "x64"
-    if machine in ("aarch64", "arm64"):
-        return "arm64"
-    return None
+        arch = "x64"
+    elif machine in ("aarch64", "arm64"):
+        arch = "arm64"
+    else:
+        return None
+    return f"{system}-{arch}"
 
 
 def _local_prefix() -> Path:
@@ -171,7 +185,7 @@ def _local_prefix() -> Path:
 def _private_node_dir(arch: str) -> Path:
     return (
         _local_prefix() / "share" / "klanker-node"
-        / f"node-{NODE_BOOTSTRAP_VERSION}-linux-{arch}"
+        / f"node-{NODE_BOOTSTRAP_VERSION}-{arch}"
     )
 
 
@@ -300,7 +314,7 @@ def _ensure_node_runtime_locked() -> tuple[str, str]:
     root = _local_prefix() / "share" / "klanker-node"
     downloads = root / ".downloads"
     downloads.mkdir(parents=True, exist_ok=True)
-    part = downloads / f"node-{NODE_BOOTSTRAP_VERSION}-linux-{arch}.tar.xz.part"
+    part = downloads / f"node-{NODE_BOOTSTRAP_VERSION}-{arch}.tar.xz.part"
     try:
         _download_file(url, part)
         if _sha256_file(part) != expected_sha256:
@@ -315,7 +329,7 @@ def _ensure_node_runtime_locked() -> tuple[str, str]:
     staging.mkdir(parents=True, exist_ok=True)
     try:
         _safe_extract_tar_xz(part, staging)
-        extracted = staging / f"node-{NODE_BOOTSTRAP_VERSION}-linux-{arch}"
+        extracted = staging / f"node-{NODE_BOOTSTRAP_VERSION}-{arch}"
         node_bin = extracted / "bin"
         if not (node_bin / "node").exists() or not (node_bin / "npm").exists():
             raise RuntimeError("pinned Node.js tarball is missing bin/node or bin/npm")
@@ -359,12 +373,68 @@ def resolve_spec_exe(spec: dict[str, Any], *, refresh: bool = False) -> str | No
     return None
 
 
+def _resolve_cli_exe(binary: str) -> str | None:
+    """Resolve an install-tool CLI through PATH plus CLI fallback dirs."""
+    hit = shutil.which(binary)
+    if not hit:
+        try:
+            from .acp import _fallback_cli_dirs
+
+            fallback_path = os.pathsep.join(_fallback_cli_dirs())
+        except Exception:
+            fallback_path = ""
+        if fallback_path:
+            hit = shutil.which(binary, path=fallback_path)
+    if not hit:
+        return None
+    return hit if os.path.isabs(hit) else os.path.abspath(hit)
+
+
+def _resolve_npm_runtime() -> tuple[str, str] | None:
+    """(npm path, npm bin dir), including nvm/fnm/volta/homebrew fallbacks."""
+    hit = _resolve_cli_exe("npm")
+    if hit:
+        return (hit, os.path.dirname(hit))
+    return _find_private_npm()
+
+
+def _node_bin_dir(npm_bin_dir: str) -> str:
+    node_name = "node.exe" if _windows() else "node"
+    if _exec_file(Path(npm_bin_dir) / node_name):
+        return npm_bin_dir
+    hit = _resolve_cli_exe("node")
+    return os.path.dirname(hit) if hit else npm_bin_dir
+
+
+def _npm_install_env(npm_bin_dir: str) -> dict[str, str]:
+    """Child env whose PATH can resolve node for npm's env-node shebang."""
+    try:
+        from .acp import _augmented_cli_path
+
+        base_path = _augmented_cli_path(os.environ.get("PATH", ""))
+    except Exception:
+        base_path = os.environ.get("PATH", "")
+    env = dict(os.environ)
+    parts: list[str] = []
+    seen: set[str] = set()
+    for part in (
+        [_node_bin_dir(npm_bin_dir), npm_bin_dir, str(_local_prefix() / "bin")]
+        + [piece for piece in base_path.split(os.pathsep) if piece]
+    ):
+        normalized = os.path.normpath(part)
+        if normalized not in seen:
+            seen.add(normalized)
+            parts.append(part)
+    env["PATH"] = os.pathsep.join(parts)
+    return env
+
+
 def install_blocked_reason(spec: dict[str, Any]) -> str:
     """Empty when install can run; concise human reason otherwise."""
-    if spec["id"] in ("claude", "codex") and not shutil.which("npm"):
-        # No system npm is fine when a private runtime already exists or the
-        # host arch can bootstrap the pinned one — blocked otherwise.
-        if _find_private_npm() is None and _node_bootstrap_arch() is None:
+    if spec["id"] in ("claude", "codex"):
+        # A fallback-visible or private npm is enough; without one, the pinned
+        # bootstrap still unblocks supported Linux/macOS hosts.
+        if _resolve_npm_runtime() is None and _node_bootstrap_arch() is None:
             return _NPM_BLOCKED.format(binary=spec["binary"])
     if spec["id"] == "devin":
         argv, tools = spec["install"]()
@@ -489,24 +559,22 @@ def _run_install(agent_id: str, job: dict[str, Any], config: Any, on_done: Any) 
     spec = agent_spec(agent_id)
     argv, _tools = spec["install"]()
     env: dict[str, str] | None = None
-    if spec["id"] in ("claude", "codex") and not _windows() and not shutil.which("npm"):
-        # No host npm (stock Docker image): bootstrap the pinned private
-        # runtime into ~/.local and drive its npm directly.
-        try:
-            npm_path, node_bin_dir = _ensure_node_runtime()
-        except Exception as exc:
-            job["status"] = "error"
-            job["error"] = f"Node.js runtime bootstrap failed: {exc}"
-            job["finished_at"] = time.time()
-            return
+    if spec["id"] in ("claude", "codex") and not _windows():
+        runtime = _resolve_npm_runtime()
+        if runtime is None:
+            # No host-visible npm: bootstrap the pinned private runtime into
+            # ~/.local and drive its npm directly.
+            try:
+                runtime = _ensure_node_runtime()
+            except Exception as exc:
+                job["status"] = "error"
+                job["error"] = f"Node.js runtime bootstrap failed: {exc}"
+                job["finished_at"] = time.time()
+                return
+        npm_path, npm_bin_dir = runtime
         package = str(argv[-1])
         argv = [npm_path, "install", "-g", "--prefix", str(_local_prefix()), package]
-        env = dict(os.environ)
-        env["PATH"] = os.pathsep.join([
-            node_bin_dir,
-            str(_local_prefix() / "bin"),
-            env.get("PATH", ""),
-        ])
+        env = _npm_install_env(npm_bin_dir)
     try:
         if env is None:
             # two-arg form keeps legacy test seams (argv, timeout) working
@@ -596,10 +664,22 @@ def _strip(text: str) -> str:
     return _CONTROL_RE.sub("", _ANSI_RE.sub("", text or ""))
 
 
+def _cli_child_env() -> dict[str, str]:
+    env = dict(os.environ)
+    try:
+        from .acp import _augmented_cli_path
+
+        env["PATH"] = _augmented_cli_path(env.get("PATH", ""))
+    except Exception:
+        pass
+    return env
+
+
 def _spawn_auth(argv: list[str], use_pty: bool) -> tuple[subprocess.Popen, Any]:
     """Spawn the auth child. PTY on POSIX manual-token flows (the CLI insists
     on a terminal); plain pipes otherwise. Returns (proc, writer) where
     writer accepts bytes for code submission."""
+    child_env = _cli_child_env()
     if use_pty:
         import pty  # POSIX-only by construction
 
@@ -607,7 +687,7 @@ def _spawn_auth(argv: list[str], use_pty: bool) -> tuple[subprocess.Popen, Any]:
         try:
             proc = subprocess.Popen(
                 argv, stdin=slave, stdout=slave, stderr=slave,
-                close_fds=True, start_new_session=True,
+                close_fds=True, start_new_session=True, env=child_env,
             )
         except Exception:
             os.close(master)
@@ -635,7 +715,7 @@ def _spawn_auth(argv: list[str], use_pty: bool) -> tuple[subprocess.Popen, Any]:
 
     proc = subprocess.Popen(
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.STDOUT, env=child_env,
     )
 
     def write_pipe(data: bytes) -> None:

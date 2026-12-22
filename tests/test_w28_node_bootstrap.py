@@ -23,11 +23,11 @@ from agents_relay import acp_setup
 from agents_workspace import Host
 
 
-def _make_node_tarball(dest: Path, arch: str = "x64", evil: bool = False) -> str:
+def _make_node_tarball(dest: Path, arch: str = "linux-x64", evil: bool = False) -> str:
     """Build a realistic node tarball (dir + bin/node + bin/npm) and return
     its sha256. With evil=True injects a ../escape traversal member."""
     version = acp_setup.NODE_BOOTSTRAP_VERSION
-    prefix = f"node-{version}-linux-{arch}"
+    prefix = f"node-{version}-{arch}"
     with tarfile.open(dest, "w:xz") as tar:
         if evil:
             bad = tarfile.TarInfo(f"{prefix}/../escape")
@@ -69,7 +69,7 @@ class _BootstrapCase(unittest.TestCase):
         self.addCleanup(self.env.stop)
         self.host = Host(dir=Path(self.tmp.name))
         self.ws = self.host.create("qa", env=os.environ)
-        self.arch = patch.object(acp_setup, "_node_bootstrap_arch", lambda: "x64")
+        self.arch = patch.object(acp_setup, "_node_bootstrap_arch", lambda: "linux-x64")
         self.arch.start()
         self.addCleanup(self.arch.stop)
         self.local = patch.object(acp_setup, "_local_prefix", lambda: self.prefix)
@@ -78,6 +78,9 @@ class _BootstrapCase(unittest.TestCase):
         self.win = patch.object(acp_setup, "_windows", lambda: False)
         self.win.start()
         self.addCleanup(self.win.stop)
+        self.fallback = patch("agents_relay.acp._fallback_cli_dirs", lambda: [])
+        self.fallback.start()
+        self.addCleanup(self.fallback.stop)
         acp_setup._INSTALL_JOBS.clear()
 
     def tearDown(self) -> None:
@@ -87,8 +90,8 @@ class _BootstrapCase(unittest.TestCase):
         src = Path(self.tmp.name) / "node.tar.xz"
         sha = _make_node_tarball(src)
         pinned = dict(acp_setup.NODE_BOOTSTRAP_TARBALLS)
-        url, _old = pinned["x64"]
-        pinned["x64"] = (url, sha)
+        url, _old = pinned["linux-x64"]
+        pinned["linux-x64"] = (url, sha)
         self.pin = patch.object(acp_setup, "NODE_BOOTSTRAP_TARBALLS", pinned)
         self.pin.start()
         self.addCleanup(self.pin.stop)
@@ -111,7 +114,7 @@ class TestBlockedReason(_BootstrapCase):
 
     def test_linux_arm64_allows_without_npm(self):
         self.arch.stop()
-        self.arch = patch.object(acp_setup, "_node_bootstrap_arch", lambda: "arm64")
+        self.arch = patch.object(acp_setup, "_node_bootstrap_arch", lambda: "linux-arm64")
         self.arch.start()
         with patch.object(acp_setup.shutil, "which", lambda t: None if t == "npm" else t):
             spec = acp_setup.agent_spec("claude")
@@ -128,7 +131,7 @@ class TestBlockedReason(_BootstrapCase):
 
     def test_private_runtime_unblocks_even_on_unsupported_arch(self):
         # private runtime exists -> never blocked, no bootstrap needed
-        node_bin = acp_setup._private_node_dir("x64") / "bin"
+        node_bin = acp_setup._private_node_dir("linux-x64") / "bin"
         node_bin.mkdir(parents=True)
         (node_bin / "node").write_text("x")
         (node_bin / "npm").write_text("x")
@@ -152,7 +155,7 @@ class TestEnsureNodeRuntime(_BootstrapCase):
         self.assertTrue((node_bin / "npm").is_file())
         self.assertEqual(Path(npm_path), node_bin / "npm")
         # final layout: <prefix>/share/klanker-node/node-<ver>-linux-x64
-        self.assertEqual(node_bin.parent, acp_setup._private_node_dir("x64"))
+        self.assertEqual(node_bin.parent, acp_setup._private_node_dir("linux-x64"))
         # ~/.local/bin links exist so `#!/usr/bin/env node` resolves
         for link in ("node", "npm"):
             linkpath = self.prefix / "bin" / link
@@ -168,8 +171,8 @@ class TestEnsureNodeRuntime(_BootstrapCase):
         src = self._tarball_with_pinned_sha()
         # corrupt the pinned sha -> mismatch
         pinned = dict(acp_setup.NODE_BOOTSTRAP_TARBALLS)
-        url, _sha = pinned["x64"]
-        pinned["x64"] = (url, "0" * 64)
+        url, _sha = pinned["linux-x64"]
+        pinned["linux-x64"] = (url, "0" * 64)
         calls: list = []
         with patch.object(acp_setup, "NODE_BOOTSTRAP_TARBALLS", pinned), \
                 patch.object(acp_setup, "_download_file", self._fake_download(src, calls)):
@@ -179,7 +182,7 @@ class TestEnsureNodeRuntime(_BootstrapCase):
         downloads = self.prefix / "share" / "klanker-node" / ".downloads"
         leftover = list(downloads.glob("*.part")) if downloads.is_dir() else []
         self.assertEqual(leftover, [], ".part must be removed on checksum mismatch")
-        self.assertFalse(acp_setup._private_node_dir("x64").exists(), "must never extract on mismatch")
+        self.assertFalse(acp_setup._private_node_dir("linux-x64").exists(), "must never extract on mismatch")
 
     def test_interrupted_download_removes_part(self):
         def broken_download(url: str, dest: Path, timeout: float = 120.0) -> None:
@@ -193,7 +196,7 @@ class TestEnsureNodeRuntime(_BootstrapCase):
         self.assertEqual(leftover, [], ".part must be removed on download error")
 
     def test_existing_runtime_reused_without_download(self):
-        node_bin = acp_setup._private_node_dir("x64") / "bin"
+        node_bin = acp_setup._private_node_dir("linux-x64") / "bin"
         node_bin.mkdir(parents=True)
         (node_bin / "node").write_text("#!/bin/sh\n")
         (node_bin / "npm").write_text("#!/bin/sh\n")
@@ -212,8 +215,8 @@ class TestEnsureNodeRuntime(_BootstrapCase):
         evil = Path(self.tmp.name) / "evil.tar.xz"
         sha = _make_node_tarball(evil, evil=True)
         pinned = dict(acp_setup.NODE_BOOTSTRAP_TARBALLS)
-        url, _old = pinned["x64"]
-        pinned["x64"] = (url, sha)
+        url, _old = pinned["linux-x64"]
+        pinned["linux-x64"] = (url, sha)
         dest = Path(self.tmp.name) / "extract-out"
         dest.mkdir()
         with self.assertRaises(RuntimeError) as ctx:
@@ -267,7 +270,7 @@ class TestInstallFlowWithBootstrap(_BootstrapCase):
         # PATH prepended with node bin + local bin
         env = seen["env"]
         self.assertIsNotNone(env)
-        node_bin = str(acp_setup._private_node_dir("x64") / "bin")
+        node_bin = str(acp_setup._private_node_dir("linux-x64") / "bin")
         path_parts = env["PATH"].split(os.pathsep)
         self.assertEqual(path_parts[0], node_bin)
         self.assertEqual(path_parts[1], str(self.prefix / "bin"))
@@ -315,8 +318,9 @@ class TestInstallFlowWithBootstrap(_BootstrapCase):
             raise AssertionError("bootstrap must not download when system npm exists")
 
         def fake_run(argv, timeout, env=None):
-            self.assertEqual(argv[0], "npm")
-            self.assertIsNone(env)
+            self.assertEqual(argv[0], "/usr/bin/npm")
+            self.assertIsNotNone(env)
+            self.assertEqual(env["PATH"].split(os.pathsep)[0], "/usr/bin")
             return _FakeProc(rc=0)
 
         with patch.object(acp_setup.shutil, "which", lambda t: f"/usr/bin/{t}"), \
