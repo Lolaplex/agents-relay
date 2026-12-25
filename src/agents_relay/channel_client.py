@@ -73,23 +73,53 @@ def _secret_key(hub_id: str) -> str:
     return f"HUB_{clean}_TOKEN"
 
 
-def _hubs_path() -> Path:
+_HUBS_LOCK = threading.RLock()
+
+
+def _hubs_path(base_dir: Path | None = None) -> Path:
+    if base_dir is not None:
+        return Path(base_dir).expanduser() / "hubs.json"
     from agents_workspace import Host
 
     return Host.from_env().clients / "hubs.json"
 
 
-def _load_hubs() -> dict:
+def _load_hubs(base_dir: Path | None = None) -> dict:
     from .state import read_json
 
-    data = read_json(_hubs_path()) or {}
-    return data.get("hubs") if isinstance(data.get("hubs"), dict) else {}
+    with _HUBS_LOCK:
+        data = read_json(_hubs_path(base_dir)) or {}
+        return data.get("hubs") if isinstance(data.get("hubs"), dict) else {}
 
 
-def _store_hubs(rows: dict) -> None:
+def _store_hubs(rows: dict, base_dir: Path | None = None) -> None:
     from .state import write_json_atomic
 
-    write_json_atomic(_hubs_path(), {"hubs": rows})
+    with _HUBS_LOCK:
+        write_json_atomic(_hubs_path(base_dir), {"hubs": rows})
+
+
+def update_hub_label(hub_id: str, label: str, *, base_dir: Path | None = None) -> bool:
+    """Update one stored hub display label; True only when the row changed."""
+    hid = (hub_id or "").strip()
+    clean = (label or "").strip()
+    if not hid or not clean:
+        return False
+    with _HUBS_LOCK:
+        rows = _load_hubs(base_dir)
+        row = rows.get(hid)
+        if not isinstance(row, dict):
+            return False
+        already_clean = str(row.get("label") or "") == clean and (
+            "hub_label" not in row or str(row.get("hub_label") or "") == clean)
+        if already_clean:
+            return False
+        row["label"] = clean
+        if "hub_label" in row:
+            row["hub_label"] = clean
+        rows[hid] = row
+        _store_hubs(rows, base_dir)
+        return True
 
 
 def _local_host_identity() -> tuple[str, str]:
@@ -455,6 +485,48 @@ def redeem_device(hub_url: str, credential: str, *, label: str = "",
     return body
 
 
+def _host_token(value: str) -> str:
+    return (value or "").strip().strip("/").rstrip(".").lower()
+
+
+def _url_host_aliases(url: str) -> set[str]:
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return set()
+    host = _host_token(parts.hostname or "")
+    if not host:
+        return set()
+    host_part = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    aliases = {host, host_part}
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    default_port = 80 if parts.scheme.lower() == "http" else 443
+    effective_port = port or default_port
+    aliases.add(f"{host_part}:{effective_port}")
+    aliases.add(f"{host}:{effective_port}")
+    netloc = _host_token(parts.netloc or "")
+    if netloc:
+        aliases.add(netloc)
+    return aliases
+
+
+def _hub_label_is_url_host(label: str, hub_url: str) -> bool:
+    """True when a proposed label is only the hub URL host, not a human alias."""
+    raw = (label or "").strip()
+    if not raw:
+        return False
+    aliases = _url_host_aliases(hub_url)
+    if not aliases:
+        return False
+    candidates = {_host_token(raw)}
+    if "://" in raw:
+        candidates.update(_url_host_aliases(raw))
+    return any(candidate in aliases for candidate in candidates if candidate)
+
+
 def connect_hub(hub_url: str, credential: str, *, label: str = "",
                 hub_label: str = "") -> dict:
     """Redeem + persist the hub record; returns the stored row.
@@ -483,33 +555,47 @@ def connect_hub(hub_url: str, credential: str, *, label: str = "",
     )
     hub_id = str(res.get("host_id") or "").strip() or urllib.parse.urlparse(
         base).hostname or "hub"
-    if prev_id and prev_id != hub_id:
-        rows.pop(prev_id, None)  # migrate the stored link under the new id
-    device_id = str(res.get("device_id") or "") or str(
-        prev_row.get("device_id") or "")
-    resolved_hub_label = (
-        (hub_label or "").strip()
-        or str(res.get("host_label") or "").strip()
-        or str(prev_row.get("label") or "").strip()
-        or urllib.parse.urlparse(base).hostname
-        or hub_id
-    )
-    device_role = str(
-        res.get("role")
-        or ("ws_member" if res.get("mode") == "ws" else "host"))
-    row_out = {
-        "hub_url": base,
-        "device_id": device_id,
-        "label": resolved_hub_label,
-        "role": device_role,
-        "last_seq": int(prev_row.get("last_seq") or 0),
-        "connected_at": int(time.time()),
-    }
-    pinned_hub_did = str(prev_row.get("hub_did") or "").strip()
-    if pinned_hub_did:
-        row_out["hub_did"] = pinned_hub_did
-    rows[hub_id] = row_out
-    _store_hubs(rows)
+    with _HUBS_LOCK:
+        rows = _load_hubs()
+        stored_prev_id, stored_prev_row = prev_id, prev_row
+        if stored_prev_id and stored_prev_id in rows:
+            stored_prev_row = rows[stored_prev_id]
+        elif not stored_prev_id and hub_id in rows:
+            stored_prev_id, stored_prev_row = hub_id, rows[hub_id]
+        if stored_prev_id and stored_prev_id != hub_id:
+            rows.pop(stored_prev_id, None)  # migrate the stored link under the new id
+        device_id = str(res.get("device_id") or "") or str(
+            stored_prev_row.get("device_id") or "")
+        requested_label = (hub_label or "").strip()
+        server_label = str(res.get("host_label") or "").strip()
+        stored_label = str(stored_prev_row.get("label") or "").strip()
+        url_host_label = urllib.parse.urlparse(base).hostname or hub_id
+        if requested_label and not _hub_label_is_url_host(requested_label, base):
+            resolved_hub_label = requested_label
+        elif server_label:
+            resolved_hub_label = server_label
+        elif stored_label:
+            resolved_hub_label = stored_label
+        elif requested_label:
+            resolved_hub_label = requested_label
+        else:
+            resolved_hub_label = url_host_label
+        device_role = str(
+            res.get("role")
+            or ("ws_member" if res.get("mode") == "ws" else "host"))
+        row_out = {
+            "hub_url": base,
+            "device_id": device_id,
+            "label": resolved_hub_label,
+            "role": device_role,
+            "last_seq": int(stored_prev_row.get("last_seq") or 0),
+            "connected_at": int(time.time()),
+        }
+        pinned_hub_did = str(stored_prev_row.get("hub_did") or "").strip()
+        if pinned_hub_did:
+            row_out["hub_did"] = pinned_hub_did
+        rows[hub_id] = row_out
+        _store_hubs(rows)
     token = str(res.get("token") or "")
     if token:
         write_secret(_secret_key(hub_id), token, scope="host")
@@ -528,11 +614,12 @@ def connect_hub(hub_url: str, credential: str, *, label: str = "",
 def disconnect_hub(hub_id: str) -> bool:
     from agents_workspace import delete_secret
 
-    rows = _load_hubs()
-    if hub_id not in rows:
-        return False
-    del rows[hub_id]
-    _store_hubs(rows)
+    with _HUBS_LOCK:
+        rows = _load_hubs()
+        if hub_id not in rows:
+            return False
+        del rows[hub_id]
+        _store_hubs(rows)
     try:
         delete_secret(_secret_key(hub_id), scope="host")
     except Exception:
@@ -935,10 +1022,11 @@ class ChannelClient:
             return
         self._seq_dirty = 0
         try:
-            rows = _load_hubs()
-            if self.hub_id in rows:
-                rows[self.hub_id]["last_seq"] = self.last_seq
-                _store_hubs(rows)
+            with _HUBS_LOCK:
+                rows = _load_hubs()
+                if self.hub_id in rows:
+                    rows[self.hub_id]["last_seq"] = self.last_seq
+                    _store_hubs(rows)
         except Exception:  # noqa: BLE001 - cursor loss only replays the ring
             pass
 
@@ -948,44 +1036,45 @@ class ChannelClient:
         current = str(getattr(self, "hub_did", "") or "").strip()
         if not did.startswith("did:key:z"):
             return current
-        try:
-            rows = _load_hubs()
-        except Exception as exc:  # noqa: BLE001 - unreadable pinstore means untrusted
-            log.warning(
-                "hub %s: hub_did pin read failed (%s) — refusing hub_did",
-                self.hub_id, exc)
-            return ""
-        raw_row = rows.get(self.hub_id)
-        row = raw_row if isinstance(raw_row, dict) else None
-        file_pin = str((row or {}).get("hub_did") or "").strip()
-        pins = []
-        for pin in (file_pin, current):
-            if pin and pin not in pins:
-                pins.append(pin)
-        conflict = next((pin for pin in pins if pin != did), "")
-        if conflict:
-            log.warning(
-                "hub %s: hub_did mismatch (pinned=%s, got=%s) — refusing to overwrite pin",
-                self.hub_id, conflict, did)
-            return ""
-        if pins:
-            self.hub_did = pins[0]
-            return pins[0]
-        if row is None:
-            log.warning(
-                "hub %s: hub row missing — refusing unpersistable hub_did pin",
-                self.hub_id)
-            return ""
-        row["hub_did"] = did
-        try:
-            _store_hubs(rows)
-        except Exception as exc:  # noqa: BLE001 - unpersisted TOFU is not a pin
-            log.warning(
-                "hub %s: hub_did pin write failed (%s) — refusing hub_did",
-                self.hub_id, exc)
-            return ""
-        self.hub_did = did
-        return did
+        with _HUBS_LOCK:
+            try:
+                rows = _load_hubs()
+            except Exception as exc:  # noqa: BLE001 - unreadable pinstore means untrusted
+                log.warning(
+                    "hub %s: hub_did pin read failed (%s) — refusing hub_did",
+                    self.hub_id, exc)
+                return ""
+            raw_row = rows.get(self.hub_id)
+            row = raw_row if isinstance(raw_row, dict) else None
+            file_pin = str((row or {}).get("hub_did") or "").strip()
+            pins = []
+            for pin in (file_pin, current):
+                if pin and pin not in pins:
+                    pins.append(pin)
+            conflict = next((pin for pin in pins if pin != did), "")
+            if conflict:
+                log.warning(
+                    "hub %s: hub_did mismatch (pinned=%s, got=%s) — refusing to overwrite pin",
+                    self.hub_id, conflict, did)
+                return ""
+            if pins:
+                self.hub_did = pins[0]
+                return pins[0]
+            if row is None:
+                log.warning(
+                    "hub %s: hub row missing — refusing unpersistable hub_did pin",
+                    self.hub_id)
+                return ""
+            row["hub_did"] = did
+            try:
+                _store_hubs(rows)
+            except Exception as exc:  # noqa: BLE001 - unpersisted TOFU is not a pin
+                log.warning(
+                    "hub %s: hub_did pin write failed (%s) — refusing hub_did",
+                    self.hub_id, exc)
+                return ""
+            self.hub_did = did
+            return did
 
     # -- wire -----------------------------------------------------------
 
