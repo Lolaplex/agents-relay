@@ -28,6 +28,8 @@ log = logging.getLogger(__name__)
 
 _RECONNECT_MIN = 1.0
 _RECONNECT_MAX = 60.0
+_CONTROL_KINDS = frozenset({
+    "ack", "user:ack", "resync", "ws:revoke", "approval-res"})
 
 
 def _normalize_hub_url(url: str) -> str:
@@ -996,6 +998,8 @@ class ChannelClient:
         self.last_seq = int(row.get("last_seq") or 0)
         self.cfg = config or RelayConfig.from_env()
         self._outbox: "queue.Queue[dict]" = queue.Queue(maxsize=512)
+        self._control_outbox: queue.Queue[dict] = queue.Queue(maxsize=2048)
+        self._outbox_ready = threading.Event()
         self._stop = threading.Event()
         self.revoked = False  # set on HTTP 401 — permanent, no reconnect
         self._seq_dirty = 0
@@ -1252,13 +1256,41 @@ class ChannelClient:
             self._close_active_resp()
         return True
 
+    def _outbox_controls(self) -> tuple["queue.Queue[dict]", threading.Event]:
+        control = getattr(self, "_control_outbox", None)
+        if control is None:
+            control = queue.Queue(maxsize=2048)
+            self._control_outbox = control
+        ready = getattr(self, "_outbox_ready", None)
+        if ready is None:
+            ready = threading.Event()
+            self._outbox_ready = ready
+        return control, ready
+
     def send(self, kind: str, payload: dict, msg_id: str = "") -> None:
+        control_outbox, outbox_ready = self._outbox_controls()
+        envelope = {"v": 1, "ch": self.device_id, "kind": kind, "id": msg_id,
+                    "ts": time.time(), "payload": payload}
+        if kind in _CONTROL_KINDS:
+            try:
+                control_outbox.put_nowait(envelope)
+            except queue.Full:
+                try:
+                    control_outbox.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    control_outbox.put_nowait(envelope)
+                except queue.Full:
+                    log.warning("control outbox full, dropped %s", kind)
+            outbox_ready.set()
+            return
         try:
-            self._outbox.put_nowait(
-                {"v": 1, "ch": self.device_id, "kind": kind, "id": msg_id,
-                 "ts": time.time(), "payload": payload})
+            self._outbox.put_nowait(envelope)
         except queue.Full:
             log.warning("outbox full, dropped %s", kind)
+        else:
+            outbox_ready.set()
 
     def _send_rpc_res(self, payload: dict, msg_id: str) -> None:
         """Enqueue one rpc-res frame without the fire-and-forget drop path.
@@ -1274,23 +1306,33 @@ class ChannelClient:
         while not self._stop.is_set() and time.monotonic() < deadline:
             try:
                 self._outbox.put(envelope, timeout=0.5)
+                self._outbox_controls()[1].set()
                 return
             except queue.Full:
                 continue
         log.warning("rpc-res outbox full for %s — dropping frame", msg_id)
 
     def _sender(self) -> None:
+        control_outbox, outbox_ready = self._outbox_controls()
         while not self._stop.is_set():
+            outbox_ready.clear()
+            control_empty = control_outbox.empty()
+            bulk_empty = self._outbox.empty()
+            if control_empty and bulk_empty:
+                outbox_ready.wait(timeout=1.0)
             batch: list[dict] = []
-            try:
-                batch.append(self._outbox.get(timeout=1.0))
-            except queue.Empty:
-                continue
+            while len(batch) < 64:
+                try:
+                    batch.append(control_outbox.get_nowait())
+                except queue.Empty:
+                    break
             while len(batch) < 64:
                 try:
                     batch.append(self._outbox.get_nowait())
                 except queue.Empty:
                     break
+            if not batch:
+                continue
             while batch and not self._post_send(batch):
                 if self._stop.wait(2.0):  # keep retrying — messages stay queued
                     return
@@ -1454,6 +1496,9 @@ class ChannelClient:
 
     def stop(self) -> None:
         self._stop.set()
+        outbox_ready = getattr(self, "_outbox_ready", None)
+        if outbox_ready is not None:
+            outbox_ready.set()
         self._close_active_resp()
         # Give the stream reader a beat to unwind its finally (persisted
         # seq/close) before callers tear down host state — otherwise a
