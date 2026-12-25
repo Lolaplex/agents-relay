@@ -22,7 +22,9 @@ from .state import read_json, write_json_atomic
 from .turn import valid_id
 
 
-def _path() -> Path:
+def _path(base_dir: Path | None = None) -> Path:
+    if base_dir is not None:
+        return Path(base_dir).expanduser() / "devices.json"
     return Host.from_env().clients / "devices.json"
 
 
@@ -61,10 +63,10 @@ def _copy_rows(rows: dict) -> dict:
     return copy.deepcopy(rows)
 
 
-def load_devices() -> dict:
+def load_devices(base_dir: Path | None = None) -> dict:
     """devices.json rows — mtime-cached so per-request auth does not
     re-read the registry from disk (agents-relay#42)."""
-    path = _path()
+    path = _path(base_dir)
     try:
         mtime = path.stat().st_mtime_ns
     except OSError:
@@ -102,6 +104,8 @@ def load_devices() -> dict:
                     "pubkey_did": str(meta.get("pubkey_did") or ""),
                     "revoked_keys": list(meta.get("revoked_keys") or []),
                 }
+                if meta.get("local_ipc"):
+                    row["local_ipc"] = True
                 attestation = meta.get("operates_attestation")
                 if isinstance(attestation, dict):
                     row["operates_attestation"] = copy.deepcopy(attestation)
@@ -111,11 +115,12 @@ def load_devices() -> dict:
         return _copy_rows(out)
 
 
-def _store(rows: dict) -> None:
-    write_json_atomic(_path(), {"devices": rows})
+def _store(rows: dict, base_dir: Path | None = None) -> None:
+    path = _path(base_dir)
+    write_json_atomic(path, {"devices": rows})
     # Invalidate fully: a missing file reads mtime -1, which must hit
     # empty rows — never the pre-write snapshot (agents-relay#44).
-    _cache["key"] = str(_path())
+    _cache["key"] = str(path)
     _cache["mtime_ns"] = -1
     _cache["rows"] = {}
 
@@ -295,7 +300,7 @@ def apply_device_key(device_id: str, pubkey_did: str) -> str:
 def mint_device(device_id: str = "", *, label: str = "", host_id: str = "",
                 role: str = "host",
                 allowlist: list[str] | None = None,
-                pubkey_did: str = "") -> dict:
+                pubkey_did: str = "", local_ipc: bool = False) -> dict:
     """Mint a device row + vault token. Re-minting the same id rotates the
     token (re-pair flow) and keeps label/role/allowlist unless overridden.
 
@@ -327,6 +332,8 @@ def mint_device(device_id: str = "", *, label: str = "", host_id: str = "",
             "pubkey_did": str(prev.get("pubkey_did") or ""),
             "revoked_keys": list(prev.get("revoked_keys") or []),
         }
+        if local_ipc or prev.get("local_ipc"):
+            row["local_ipc"] = True
         if isinstance(prev.get("operates_attestation"), dict):
             row["operates_attestation"] = copy.deepcopy(prev["operates_attestation"])
         rows[did] = row
@@ -336,11 +343,13 @@ def mint_device(device_id: str = "", *, label: str = "", host_id: str = "",
         rows = load_devices()
     return {"device_id": did, "device_token": token,
             "label": rows[did]["label"], "role": rows[did]["role"],
-            "created_at": rows[did]["created_at"]}
+            "created_at": rows[did]["created_at"],
+            "local_ipc": bool(rows[did].get("local_ipc", False))}
 
 
 def update_device(device_id: str, *, label: str = "", host_id: str = "",
-                  role: str = "", allowlist: list[str] | None = None) -> dict | None:
+                  role: str = "", allowlist: list[str] | None = None,
+                  local_ipc: bool = False) -> dict | None:
     """Update device meta in place without rotating its vault token."""
     did = (device_id or "").strip()
     if role and role not in ("host", "client", "ws_member"):
@@ -361,11 +370,48 @@ def update_device(device_id: str, *, label: str = "", host_id: str = "",
             meta["label"] = label
         if host_id:
             meta["host_id"] = host_id
+        if local_ipc:
+            meta["local_ipc"] = True
         meta["role"] = next_role
         meta["allowlist"] = next_allowlist
         rows[did] = meta
         _store(rows)
         return {**meta, "allowlist": list(next_allowlist)}
+
+
+def update_device_labels_by_host(host_id: str, label: str, *, base_dir: Path | None = None) -> int:
+    """Update labels on active device rows bound to ``host_id``.
+
+    Returns the number of rows changed; repeating the same propagation is a
+    no-op and returns zero.
+    """
+    hid = (host_id or "").strip()
+    clean = (label or "").strip()
+    if not hid or not clean:
+        return 0
+    with _LOCK:
+        path = _path(base_dir)
+        data = read_json(path) or {}
+        rows = data.get("devices")
+        if not isinstance(rows, dict):
+            return 0
+        changed = 0
+        for meta in rows.values():
+            if not isinstance(meta, dict):
+                continue
+            if str(meta.get("host_id") or "") != hid:
+                continue
+            if str(meta.get("label") or "") == clean:
+                continue
+            meta["label"] = clean
+            changed += 1
+        if changed:
+            data["devices"] = rows
+            write_json_atomic(path, data)
+            _cache["key"] = str(path)
+            _cache["mtime_ns"] = -1
+            _cache["rows"] = {}
+        return changed
 
 
 def verify_device_operates(
@@ -474,6 +520,7 @@ def list_public() -> list[dict]:
          "created_at": m["created_at"], "last_seen": m["last_seen"],
          # Public key material is safe to disclose — never the private key.
          "pubkey_did": str(m.get("pubkey_did") or ""),
+         "local_ipc": bool(m.get("local_ipc", False)),
          "has_revoked_keys": bool(m.get("revoked_keys") or []),
          "has_token": bool(_read_secret(did))}
         for did, m in sorted(load_devices().items())

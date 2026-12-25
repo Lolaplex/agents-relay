@@ -3353,6 +3353,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             granted_by = str(entry.get("granted_by") or "")
             label = str(body.get("label") or "").strip()
             client_host_id = str(body.get("client_host_id") or "").strip()
+            local_ipc = bool(body.get("local_ipc"))
             device_host_id = client_host_id or str(entry.get("host_id") or "")
             host_label = _relay_host_label()
             if entry["mode"] == "ws":
@@ -3414,7 +3415,9 @@ class TurnHandler(BaseHTTPRequestHandler):
                         # Reused ws memberships still carry the spoke's real
                         # identity; older rows minted before client_host_id
                         # are healed in place without rotating credentials.
-                        update_device(did, label=label, host_id=device_host_id)
+                        update_device(
+                            did, label=label, host_id=device_host_id,
+                            local_ipc=local_ipc)
                         if presented_did:
                             from .devices import apply_device_key
 
@@ -3473,6 +3476,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                             host_id=device_host_id,
                             role="host" if current_role == "ws_member" else "",
                             allowlist=[] if current_role == "ws_member" else None,
+                            local_ipc=local_ipc,
                         )
                     except ValueError as exc:
                         self._write_json(
@@ -3527,6 +3531,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                     role="ws_member" if entry["mode"] == "ws" else "host",
                     allowlist=[ws_id] if entry["mode"] == "ws" else None,
                     pubkey_did=presented_did,
+                    local_ipc=local_ipc,
                 )
             except Exception as exc:  # noqa: BLE001
                 self._write_json(
