@@ -1209,18 +1209,13 @@ class ChannelClient:
                 break
         if sock is not None:
             try:
+                # Wakes the reader, which closes the socket itself. Closing it
+                # here would free the file descriptor while the reader still
+                # waits on it; a new connection can get the same number and
+                # the reader then hangs on that one until its read timeout.
                 sock.shutdown(socket.SHUT_RDWR)
-            except Exception:  # noqa: BLE001 - already-closed sockets still close below
-                pass
-        if raw is not None:
-            try:
-                raw.close()
-            except Exception:  # noqa: BLE001 - fallback close paths still apply
-                pass
-        if sock is not None:
-            try:
-                sock.close()
-            except Exception:  # noqa: BLE001 - raw.close above is the real force-close
+                return True
+            except OSError:  # already disconnected
                 pass
         try:
             resp.close()
@@ -1250,6 +1245,8 @@ class ChannelClient:
         url = f"{self.hub_url}/v1/hub/send"
         data = json.dumps({"ch": self.device_id, "msgs": msgs}).encode()
         headers = {**self._headers(), "Content-Type": "application/json"}
+        with self._resp_lock():
+            stream_before = getattr(self, "_active_resp", None)
         try:
             status, raw = _post_transport(url, data, headers, timeout)
         except (urllib.error.URLError, http.client.HTTPException,
@@ -1272,7 +1269,12 @@ class ChannelClient:
             body = {}
         if (isinstance(body, dict)
                 and body.get("downstream_connected") is False
-                and bool(getattr(self, "stream_connected", False))):
+                and bool(getattr(self, "stream_connected", False))
+                # The hub answers with what it saw when the request arrived. A
+                # stream that opened meanwhile is fine; only one that was
+                # already open here and unknown there is dead.
+                and stream_before is not None
+                and stream_before is getattr(self, "_active_resp", None)):
             log.warning(
                 "hub reports downstream_connected=False while local stream appears open — forcing SSE reconnect")
             self._close_active_resp()

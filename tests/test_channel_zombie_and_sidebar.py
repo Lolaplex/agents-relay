@@ -7,7 +7,9 @@ import http.server
 import json
 import logging
 import queue
+import socket
 import threading
+from types import SimpleNamespace
 import time
 import urllib.request
 from http.client import HTTPConnection
@@ -248,6 +250,40 @@ def test_post_send_force_closes_half_open_stream_only_on_explicit_false(
         )
     else:
         assert client._active_resp is active_resp
+
+
+def test_post_send_keeps_a_stream_that_opened_while_the_request_was_on_its_way(
+        monkeypatch):
+    client = _bare_client()
+    fresh = _CloseProbe()
+
+    def answer_from_before_the_stream(url, data, headers, timeout):
+        client._active_resp = fresh
+        client.stream_connected = True
+        return 200, b'{"ok": true, "downstream_connected": false}'
+
+    monkeypatch.setattr(
+        channel_client_module, "_post_transport", answer_from_before_the_stream)
+    assert client._post_send([{"kind": "presence", "payload": {}}]) is True
+    assert fresh.closed is False
+    assert client._active_resp is fresh
+
+
+def test_force_close_leaves_the_socket_to_its_reader():
+    """A closed descriptor number is reused at once; the reader would then
+    wait on a foreign connection."""
+    ours, theirs = socket.socketpair()
+    raw = ours.makefile("rb")
+    client = _bare_client()
+    client._active_resp = SimpleNamespace(fp=raw, close=raw.close)
+    try:
+        assert client._close_active_resp() is True
+        assert ours.fileno() != -1 and not raw.closed
+        assert raw.read1(10) == b""  # the reader wakes up with end of stream
+    finally:
+        raw.close()
+        ours.close()
+        theirs.close()
 
 
 def test_post_send_force_close_unblocks_real_sse_socket(monkeypatch):
