@@ -357,6 +357,36 @@ class TestNoAuthStatic(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_static_files_are_packed_once_and_hashed_ones_never_asked_for_again(self):
+        import gzip
+
+        script = b"console.log('klanker');" * 200
+        (self.root / "assets" / "index-48q75hic.js").write_bytes(script)
+        srv = self._server(relay_secret="", web_token="", no_auth=True)
+        try:
+            asset = srv.request("GET", "/assets/index-48q75hic.js",
+                                headers={"Accept-Encoding": "gzip, br"})
+            body = asset.read()
+            self.assertEqual(asset.getheader("Content-Encoding"), "gzip")
+            self.assertEqual(gzip.decompress(body), script)
+            self.assertIn("immutable", asset.getheader("Cache-Control"))
+
+            plain = srv.request("GET", "/assets/index-48q75hic.js")
+            self.assertIsNone(plain.getheader("Content-Encoding"))
+            self.assertEqual(plain.read(), script)
+
+            page = srv.request("GET", "/")
+            page.read()
+            self.assertEqual(page.getheader("Cache-Control"), "no-cache")
+            again = srv.request("GET", "/", headers={"If-None-Match": page.getheader("ETag")})
+            self.assertEqual((again.status, again.read()), (304, b""))
+
+            (self.root / "index.html").write_text("a new build of the page")
+            new = srv.request("GET", "/", headers={"If-None-Match": page.getheader("ETag")})
+            self.assertEqual((new.status, new.read()), (200, b"a new build of the page"))
+        finally:
+            srv.close()
+
     def test_token_static_flow_still_serves_assets(self):
         srv = self._server(relay_secret="expected", web_token="tok", no_auth=False)
         try:
