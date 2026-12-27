@@ -267,8 +267,17 @@ class TestU13AllowlistAndVoice(unittest.TestCase):
                 delete_secret(f"DEVICE_{mem_id}_TOKEN", scope="host")
 
     def test_voice_endpoints_loud_503_size_limit_and_roundtrips(self):
-        cfg_nokey = _cfg(groq_api_key="")
-        srv, port = _start_srv(cfg_nokey)
+        def engines(ready):
+            return (
+                patch("agents_relay.voice.stt_status", return_value={
+                    "stt_configured": ready, "stt_provider": None, "stt_reason": "no key"}),
+                patch("agents_relay.voice.tts_status", return_value={
+                    "ready": ready, "provider": "", "reason": "no key"}),
+            )
+
+        stt, tts = engines(False)
+        stt.start(), tts.start()
+        srv, port = _start_srv(_cfg())
         try:
             st, _, _ = _req(
                 port,
@@ -289,9 +298,13 @@ class TestU13AllowlistAndVoice(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+            stt.stop(), tts.stop()
 
-        cfg_ok = _cfg(groq_api_key="gsk-test")
-        srv2, port2 = _start_srv(cfg_ok)
+        stt, tts = engines(True)
+        stt.start(), tts.start()
+        self.addCleanup(stt.stop)
+        self.addCleanup(tts.stop)
+        srv2, port2 = _start_srv(_cfg())
         try:
             # Oversized Content-Length -> 413
             conn = http.client.HTTPConnection("127.0.0.1", port2, timeout=10)
@@ -307,7 +320,7 @@ class TestU13AllowlistAndVoice(unittest.TestCase):
 
             with (
                 patch("agents_relay.voice.transcribe_audio_result", return_value={"ok": True, "text": "hello from mic"}) as mock_stt,
-                patch("agents_relay.voice.synthesize_speech", return_value=b"ID3-MP3-DATA") as mock_tts,
+                patch("agents_relay.voice.synthesize_speech", return_value=(b"ID3-MP3-DATA", "mp3")) as mock_tts,
             ):
                 # Raw audio upload
                 st, _, raw = _req(

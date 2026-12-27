@@ -234,14 +234,16 @@ def test_runs_active_route_reports_local_run():
         server.shutdown(); thread.join(timeout=2); server.server_close()
 
 
-def test_capabilities_and_transcribe_report_unconfigured_stt():
-    server, thread = _serve(_cfg(groq_api_key=""))
+def test_capabilities_and_transcribe_report_unconfigured_stt(monkeypatch):
+    monkeypatch.setattr("agents_relay.voice.stt_status", lambda: {
+        "stt_configured": False, "stt_provider": None, "stt_reason": "no key"})
+    server, thread = _serve(_cfg())
     try:
         status, out = _raw_request(server, "GET", "/v1/capabilities")
         assert status == 200
         assert out["stt_configured"] is False
         assert out["stt_provider"] is None
-        assert "GROQ_API_KEY" in out["stt_reason"]
+        assert out["stt_reason"] == "no key"
         status, out = _raw_request(
             server, "POST", "/v1/voice/transcribe", body=b"abc", content_type="audio/webm"
         )
@@ -249,27 +251,10 @@ def test_capabilities_and_transcribe_report_unconfigured_stt():
         assert out == {
             "ok": False,
             "error": "stt_not_configured",
-            "detail": "GROQ_API_KEY not configured on host",
+            "detail": "no key",
         }
     finally:
         server.shutdown(); thread.join(timeout=2); server.server_close()
-
-
-def test_transcribe_upstream_error_includes_groq_detail(tmp_path, monkeypatch):
-    import agents_relay.voice as voice
-
-    audio = tmp_path / "a.webm"
-    audio.write_bytes(b"abc")
-    body = io.BytesIO(b'{"error":{"message":"bad model"}}')
-
-    def _raise(req, timeout=0):
-        raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, body)
-
-    monkeypatch.setattr(voice.urllib.request, "urlopen", _raise)
-    out = voice.transcribe_audio_result(audio, "key")
-    assert out["ok"] is False
-    assert out["error"] == "stt_upstream_error"
-    assert "Groq HTTP 400" in out["detail"] and "bad model" in out["detail"]
 
 
 class _Resp:
