@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- External agents (ACP) learn the rules of their turn and get the tools to hand out work (`acp.py`): the host sets the turn up through `AGENTS_ACP_PREPARE`, the rules go out once per agent session, and the injected tool server knows whether it serves a lead or a specialist.
 - Pair mode `any`: one single-use code signs in a browser or pairs a full device, decided at redeem by the presence of a device key; an invalid key proof is refused and never downgraded. Relays that only listen on loopback now report `loopback_warning` instead of advertising a LAN address that cannot be reached.
 - Sync v2 stage-1 identity/label propagation primitives: `connect_hub` now treats bare URL hostnames as non-aliases and prefers the hub's authoritative `host_label`; added `update_hub_label` and `update_device_labels_by_host` healing helpers; device rows preserve `local_ipc` through minting and `/v1/pair/redeem` and expose it in public device listings.
 - Layer-1 transport and read-path performance (`http_pool.py`, `channel_client.py`, `http_adapter.py`, `workspaces.py`): added a thread-safe stdlib HTTP/1.1 Keep-Alive connection pool for hub↔spoke op-log POSTs with automatic stale-socket retry, and wired `relay_read_cache` with write invalidation and `?refresh=1` bypass onto `GET /v1/sidebar` and `GET /v1/personas`.

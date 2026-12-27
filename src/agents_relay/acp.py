@@ -1071,6 +1071,30 @@ def probe_acp_agent(
         conn.close()
 
 
+def _prepare_turn(args: list[str]) -> None:
+    """Let the host set up this turn (``AGENTS_ACP_PREPARE=package.module``).
+
+    Built-in models run inside the host's own turn module. A foreign agent does
+    not, so the module's ``prepare(args)`` sets the same environment here."""
+    name = os.environ.get("AGENTS_ACP_PREPARE", "").strip()
+    if name:
+        import importlib
+
+        importlib.import_module(name).prepare(args)
+
+
+def _host_note(persona: str = "") -> str:
+    """Rules for this turn, or ``""`` when the host set no mode."""
+    if not os.environ.get("AGENTS_ORCHESTRATOR_MODE", "").strip():
+        return ""
+    try:
+        from runner.orchestrator import external_note
+    except ImportError:
+        sys.stderr.write("acp: agents-harness is too old to tell the agent its rules\n")
+        return ""
+    return external_note(persona, _acp_workspace_obj(""))
+
+
 def _mcp_inject_servers(workspace_id: str = "", persona: str = "") -> list[dict[str, Any]]:
     """Host-controlled Klanker/Harness MCP server spec for ACP session/new.
 
@@ -1104,6 +1128,19 @@ def _mcp_inject_servers(workspace_id: str = "", persona: str = "") -> list[dict[
         "AGENTS_PARENT_SESSION",
         "AGENTS_SESSION_BIND_CMD",
         "KLANKER_TURN_MODE",
+        # What the persona and specialist tools need to hand out work.
+        "AGENTS_ORCHESTRATOR_MODE",
+        "AGENTS_SPECIALIST_DISPATCH_CMD",
+        "AGENTS_JOB_CMD",
+        "AGENTS_JOB_TASK_ID",
+        "AGENTS_MISSION_ID",
+        "AGENTS_MODULES_DIR",
+        "AGENTS_ACTOR_DID",
+        # Turns started from there run on this agent too, unless told otherwise.
+        "AGENTS_TURN_PROVIDER",
+        "AGENTS_TURN_MODEL",
+        "AGENTS_ACP_PREPARE",
+        *sorted(key for key in os.environ if key.startswith("AGENTS_ACP_CMD")),
     )
     env = []
     for key in forward:
@@ -1797,6 +1834,13 @@ def run_acp_turn(
             "persona": persona,
             "sync_scope": sync_scope,
         }
+        blocks = _acp_prompt_blocks(message, attachments, image_active=image_active)
+        # Once per agent session, and again when the rules change.
+        note = _host_note(persona)
+        if note and (not loaded or stored.get("hostNote") != note):
+            blocks.insert(0, {"type": "text", "text": note})
+            stored["hostNote"] = note
+            write_json_atomic(state_path, stored)
         _record_acp_chat(trace_store, role="user", content=message, **trace_kwargs)
         prompt_error = ""
         timed_out = False
@@ -1805,9 +1849,7 @@ def run_acp_turn(
                 "session/prompt",
                 {
                     "sessionId": acp_sid,
-                    "prompt": _acp_prompt_blocks(
-                        message, attachments, image_active=image_active
-                    ),
+                    "prompt": blocks,
                 },
                 idle_timeout=_acp_timeout_sec(),
             )
@@ -1888,6 +1930,9 @@ def acp_loop_main(args: Any, config: RelayConfig) -> int:
         return 2
     import shlex
 
+    _prepare_turn(sys.argv[1:])
+    os.environ["AGENTS_TURN_PROVIDER"] = provider
+    os.environ["AGENTS_TURN_MODEL"] = str(getattr(args, "model", "") or "").strip()
     agent_argv = shlex.split(raw_cmd, posix=(os.name != "nt"))
     session = "" if getattr(args, "new_session", False) else getattr(args, "session", "")
     return run_acp_turn(

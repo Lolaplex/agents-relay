@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -29,7 +30,7 @@ for line in sys.stdin:
     m = json.loads(line)
     mid, method = m.get("id"), m.get("method")
     log = os.environ.get("AGENT_LOG")
-    if log and method in ("session/new", "session/load"):
+    if log and method in ("session/new", "session/load", "session/prompt"):
         with open(log, "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"method": method, "params": m.get("params") or {}}) + "\n")
     if method == "initialize":
@@ -55,6 +56,40 @@ for line in sys.stdin:
             "content":{"type":"text","text":"done"}}}}), flush=True)
         print(json.dumps({"jsonrpc":"2.0","id":prompt_id,"result":{"stopReason":"end_turn"}}), flush=True)
 '''
+
+
+class TestHostRules(unittest.TestCase):
+    """What a foreign agent hears about its place in the host."""
+
+    def _turns(self, notes: list[str]) -> list[dict]:
+        with tempfile.TemporaryDirectory() as home:
+            agent, log = Path(home) / "agent.py", Path(home) / "log"
+            agent.write_text(FAKE_AGENT, encoding="utf-8")
+            env = {"AGENT_LOG": str(log), "AGENTS_HOST_DIR": home, "AGENTS_ORCHESTRATOR_MODE": "lead",
+                   "AGENTS_JOB_CMD": "job-tool", "AGENTS_TURN_PROVIDER": "acp.devin",
+                   "AGENTS_ACP_CMD_DEVIN": "devin acp"}
+            with patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()):
+                for number, note in enumerate(notes):
+                    with patch("agents_relay.acp._host_note", return_value=note):
+                        run_acp_turn(
+                            agent_argv=[sys.executable, str(agent)], message=f"message {number}",
+                            session="s1", workdir=home, config=replace(RelayConfig.from_env(), state_dir=home))
+            return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+    def test_rules_go_out_once_and_again_when_they_change(self):
+        rows = self._turns(["RULES", "RULES", "NEW RULES"])
+        sent = [[block["text"] for block in row["params"]["prompt"]]
+                for row in rows if row.get("method") == "session/prompt"]
+        self.assertEqual(sent, [["RULES", "message 0"], ["message 1"], ["NEW RULES", "message 2"]])
+
+    def test_tool_server_knows_its_place(self):
+        opened = next(row for row in self._turns(["RULES"]) if row.get("method") == "session/new")
+        env = {row["name"]: row["value"] for row in opened["params"]["mcpServers"][0]["env"]}
+        self.assertEqual(env["AGENTS_ORCHESTRATOR_MODE"], "lead")
+        self.assertEqual(env["AGENTS_JOB_CMD"], "job-tool")
+        # A colleague asked from there must be able to run on the same agent.
+        self.assertEqual(env["AGENTS_TURN_PROVIDER"], "acp.devin")
+        self.assertEqual(env["AGENTS_ACP_CMD_DEVIN"], "devin acp")
 
 
 class TestPermissionModes(unittest.TestCase):
