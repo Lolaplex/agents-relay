@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from http.client import HTTPConnection
 from pathlib import Path
@@ -558,6 +559,10 @@ class TestLeaseRelease(_EnvBase):
             st, _, _ = srv.req("POST", "/v1/chat/stream", {"text": ""},
                                headers={"Authorization": "Bearer expected"})
             self.assertEqual(st, 400)
+            # The lease goes after the answer, so give the server a moment.
+            deadline = time.monotonic() + 5
+            while not released and time.monotonic() < deadline:
+                time.sleep(0.01)
             self.assertEqual(len(released), 1)
         finally:
             ha.turn_lease_hook = None
