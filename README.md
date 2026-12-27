@@ -187,7 +187,7 @@ HTTP secret headers supported: `X-Relay-Secret`, `Relay-Secret`, `X-Gateway-Secr
 | `/v1/webhook/{source}` | POST | Generic webhook ingress (`X-Webhook-Secret` header) |
 | `/v1/a2a/mail` | POST | Board mailbox proxy |
 | `/v1/a2a/peers` | GET | Board peers (`?project=slug`) |
-| `/v1/pair/create`, `/v1/pair/redeem` | POST | Ephemeral single-use device pair codes (modes `web`/`remote`/`ws`) |
+| `/v1/pair/create`, `/v1/pair/redeem` | POST | Ephemeral single-use device pair codes (modes `web`/`remote`/`ws`/`any`; `any` pairs a device when the redeem carries a key, else signs in a browser) |
 | `/v1/ws/invite` | POST | Mint a ws-scoped invite code (device-token auth + owner check) |
 | `/v1/hub/stream` | GET | Per-device SSE downlink (`?since=` resume) |
 | `/v1/hub/send` | POST | Batched upstream envelopes |

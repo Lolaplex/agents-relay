@@ -1510,19 +1510,30 @@ def _is_loopback_host(host: str) -> bool:
     return bool(ip.is_loopback or ip.is_unspecified)
 
 
+def _bound_to_loopback(handler) -> bool:
+    """True when the listening socket only accepts same-machine connections."""
+    try:
+        bind = str(handler.server.server_address[0]).strip().lower()
+    except (AttributeError, IndexError, TypeError):
+        return False
+    # Wildcard binds count as loopback in a URL, but they accept the network.
+    return bind not in ("", "0.0.0.0", "::") and _is_loopback_host(bind)
+
+
 def _pair_advertisement(handler, cfg, mode: str, *, detector=None) -> tuple[str, dict[str, Any]]:
     """Pair-link base plus loopback substitution metadata.
 
     Explicit public URLs always win. Cross-device pairs minted through a
     loopback UI are rewritten to the best non-loopback interface; when no
-    such interface exists the original URL stays and ``loopback_warning``
+    such interface exists, or the relay itself only listens on loopback, the
+    original URL stays and ``loopback_warning``
     tells the UI that the link is same-machine only.
     """
     base, explicit = _request_base_url_info(handler, cfg)
     advertised = base
     warning = False
     substituted = False
-    if mode in ("remote", "ws") and not explicit:
+    if mode in ("remote", "ws", "any") and not explicit:
         try:
             parts = urllib.parse.urlsplit(base)
             host = parts.hostname or ""
@@ -1532,7 +1543,9 @@ def _pair_advertisement(handler, cfg, mode: str, *, detector=None) -> tuple[str,
         if host and _is_loopback_host(host):
             probe = detector or detect_non_loopback_ipv4
             try:
-                found = probe()
+                # A socket bound to loopback refuses every other machine, so
+                # advertising an interface address would hand out a dead link.
+                found = "" if _bound_to_loopback(handler) else probe()
             except Exception as exc:  # noqa: BLE001 - never kill a pair mint on network detection
                 log.warning("non-loopback address detection failed: %s", exc)
                 found = ""
@@ -3167,7 +3180,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(400, str(exc))
                 return
             payload = {"ok": True, **res}
-            if mode in ("remote", "ws"):
+            if mode in ("remote", "ws", "any"):
                 payload.update(pair_meta)
             self._write_json(payload, 200)
             return
@@ -3293,6 +3306,13 @@ class TurnHandler(BaseHTTPRequestHandler):
             if status_tag != "ok" or entry is None:
                 self._write_json({"ok": False, "error": "invalid or expired pairing code"}, 401)
                 return
+            if entry["mode"] == "any":
+                # Presenting a key declares a device pair; without one this is
+                # a browser sign-in. Deciding here means a present but invalid
+                # proof is refused by the existing remote/ws block with 403 and
+                # can never downgrade the redeem into a browser sign-in.
+                entry["mode"] = (
+                    "remote" if str(body.get("pubkey") or "").strip() else "web")
             # DID wave D2 (agents-relay#330): pairing v2 — the joining
             # device presents its did:key pubkey plus a signature over
             # the pair credential. An intercepted pair code without the

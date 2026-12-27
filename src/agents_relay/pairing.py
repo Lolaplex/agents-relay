@@ -12,7 +12,7 @@ from typing import Any, Callable, Mapping
 # Excludes visually ambiguous 0/O/1/I characters for manual mobile code entry.
 _CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 _CODE_LEN = 8
-_MODES = frozenset({"web", "remote", "ws"})
+_MODES = frozenset({"web", "remote", "ws", "any"})
 _MIN_TTL_SEC = 15
 _MAX_TTL_SEC = 120
 _DEFAULT_TTL_SEC = 60
@@ -138,7 +138,7 @@ class PairingStore:
         clean_mode = (mode or "web").strip().lower()
         if clean_mode not in _MODES:
             raise ValueError(
-                f"mode must be 'web', 'remote' or 'ws', got {mode!r}")
+                f"mode must be 'web', 'remote', 'ws' or 'any', got {mode!r}")
         default_ttl = _DEFAULT_WS_TTL_SEC if clean_mode == "ws" else _DEFAULT_TTL_SEC
         max_ttl = _MAX_WS_TTL_SEC if clean_mode == "ws" else _MAX_TTL_SEC
         if ttl_sec is None:
