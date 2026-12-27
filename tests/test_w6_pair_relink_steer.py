@@ -106,7 +106,32 @@ class _W6Base(unittest.TestCase):
         return {"Authorization": f"Bearer {token}"}
 
 
+_REAL_BOUND_TO_LOOPBACK = ha._bound_to_loopback
+
+
 class TestLoopbackPairLinks(_W6Base):
+    def setUp(self) -> None:
+        super().setUp()
+        # The test server listens on loopback; these cases describe a relay that
+        # accepts the network but was opened through a loopback URL.
+        reachable = patch.object(ha, "_bound_to_loopback", lambda _handler: False)
+        reachable.start()
+        self.addCleanup(reachable.stop)
+
+    def test_loopback_bound_relay_never_advertises_a_dead_lan_link(self):
+        srv = _Srv(_cfg())
+        env = {"AGENTS_RELAY_PUBLIC_URL": "", "AGENTS_RELAY_URL": ""}
+        try:
+            with patch.dict(os.environ, env), \
+                    patch.object(ha, "_bound_to_loopback", _REAL_BOUND_TO_LOOPBACK), \
+                    patch.object(ha, "detect_non_loopback_ipv4", lambda: "192.168.1.23"):
+                body = self._create(srv)
+            self.assertTrue(body["loopback_warning"])
+            self.assertFalse(body["loopback_substituted"])
+            self.assertNotIn("192.168.1.23", body["pair_url"])
+        finally:
+            srv.close()
+
     def _create(self, srv: _Srv, mode: str = "remote") -> dict:
         st, body = srv.req(
             "POST", "/v1/pair/create", {"mode": mode},
