@@ -1136,6 +1136,11 @@ def _mcp_inject_servers(workspace_id: str = "", persona: str = "") -> list[dict[
         "AGENTS_MISSION_ID",
         "AGENTS_MODULES_DIR",
         "AGENTS_ACTOR_DID",
+        # Turns started from there run on this agent too, unless told otherwise.
+        "AGENTS_TURN_PROVIDER",
+        "AGENTS_TURN_MODEL",
+        "AGENTS_ACP_PREPARE",
+        *sorted(key for key in os.environ if key.startswith("AGENTS_ACP_CMD")),
     )
     env = []
     for key in forward:
@@ -1926,6 +1931,8 @@ def acp_loop_main(args: Any, config: RelayConfig) -> int:
     import shlex
 
     _prepare_turn(sys.argv[1:])
+    os.environ["AGENTS_TURN_PROVIDER"] = provider
+    os.environ["AGENTS_TURN_MODEL"] = str(getattr(args, "model", "") or "").strip()
     agent_argv = shlex.split(raw_cmd, posix=(os.name != "nt"))
     session = "" if getattr(args, "new_session", False) else getattr(args, "session", "")
     return run_acp_turn(

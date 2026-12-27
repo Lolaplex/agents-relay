@@ -66,7 +66,8 @@ class TestHostRules(unittest.TestCase):
             agent, log = Path(home) / "agent.py", Path(home) / "log"
             agent.write_text(FAKE_AGENT, encoding="utf-8")
             env = {"AGENT_LOG": str(log), "AGENTS_HOST_DIR": home, "AGENTS_ORCHESTRATOR_MODE": "lead",
-                   "AGENTS_JOB_CMD": "job-tool"}
+                   "AGENTS_JOB_CMD": "job-tool", "AGENTS_TURN_PROVIDER": "acp.devin",
+                   "AGENTS_ACP_CMD_DEVIN": "devin acp"}
             with patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()):
                 for number, note in enumerate(notes):
                     with patch("agents_relay.acp._host_note", return_value=note):
@@ -86,6 +87,9 @@ class TestHostRules(unittest.TestCase):
         env = {row["name"]: row["value"] for row in opened["params"]["mcpServers"][0]["env"]}
         self.assertEqual(env["AGENTS_ORCHESTRATOR_MODE"], "lead")
         self.assertEqual(env["AGENTS_JOB_CMD"], "job-tool")
+        # A colleague asked from there must be able to run on the same agent.
+        self.assertEqual(env["AGENTS_TURN_PROVIDER"], "acp.devin")
+        self.assertEqual(env["AGENTS_ACP_CMD_DEVIN"], "devin acp")
 
 
 class TestPermissionModes(unittest.TestCase):
