@@ -31,7 +31,7 @@ MIRROR_DIRNAME = ".relay-inbox"
 IMAGE_UNAVAILABLE_PREFIX = "Image not shown to the model:"
 _MIRROR_SUFFIXES = frozenset({
     ".png", ".jpg", ".jpeg", ".gif", ".webp",
-    ".pdf", ".txt", ".md", ".json", ".csv",
+    ".pdf", ".txt", ".md", ".json", ".csv", ".docx", ".xlsx", ".pptx",
     ".html", ".xml", ".yaml", ".yml", ".log",
 })
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
