@@ -101,6 +101,16 @@ class TestMirror(unittest.TestCase):
             gitignore = work / MIRROR_DIRNAME / ".gitignore"
             self.assertEqual(gitignore.read_text(encoding="utf-8").strip(), "*")
 
+    def test_uploaded_office_file_reaches_the_workdir_with_its_ending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("letter.docx", "costs.xlsx", "deck.pptx"):
+                paths = materialize_attachments(
+                    [{"data": "UEsDBA==", "name": name, "mime": "application/zip"}], root / "inbox")
+                prepared = prepare_turn_files(paths, config=_cfg(root), workdir=str(root / "work"))
+                self.assertEqual(Path(prepared.paths[0]).suffix, Path(name).suffix)
+                self.assertEqual(Path(prepared.paths[0]).parent.name, MIRROR_DIRNAME)
+
     def test_outside_trust_root_is_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as other:
             src = Path(other) / "a.png"
