@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Static files are read and gzipped once per file version and served from memory. Files with a content hash in their name are `immutable`, so a browser or CDN never asks for them again; everything else carries an `ETag` and answers `304`.
 
 ### Added
+- External agents can take turns in one chat, with each other and with built-in models. Each keeps a session of its own and gets what was said without it before its next turn, once. An agent that lost its session gets the chat again.
 - External agents (ACP) learn the rules of their turn and get the tools to hand out work (`acp.py`): the host sets the turn up through `AGENTS_ACP_PREPARE`, the rules go out once per agent session, and the injected tool server knows whether it serves a lead or a specialist.
 - Pair mode `any`: one single-use code signs in a browser or pairs a full device, decided at redeem by the presence of a device key; an invalid key proof is refused and never downgraded. Relays that only listen on loopback now report `loopback_warning` instead of advertising a LAN address that cannot be reached.
 - Sync v2 stage-1 identity/label propagation primitives: `connect_hub` now treats bare URL hostnames as non-aliases and prefers the hub's authoritative `host_label`; added `update_hub_label` and `update_device_labels_by_host` healing helpers; device rows preserve `local_ipc` through minting and `/v1/pair/redeem` and expose it in public device listings.

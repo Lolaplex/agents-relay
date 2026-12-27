@@ -92,6 +92,75 @@ class TestHostRules(unittest.TestCase):
         self.assertEqual(env["AGENTS_ACP_CMD_DEVIN"], "devin acp")
 
 
+class TestAgentsTakeTurns(unittest.TestCase):
+    """One chat, several agents: each hears what it missed, once."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.agent, self.log = self.home / "agent.py", self.home / "log"
+        self.agent.write_text(FAKE_AGENT, encoding="utf-8")
+        env = patch.dict(os.environ, {
+            "AGENT_LOG": str(self.log), "AGENTS_HOST_DIR": tmp.name,
+            "AGENTS_TRACES_DIR": str(self.home / "traces"), "AGENTS_CLOCK": "0"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def say(self, provider: str, message: str) -> tuple[list[str], str]:
+        """Blocks the agent got, and how its session was opened."""
+        self.log.write_text("", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = run_acp_turn(
+                agent_argv=[sys.executable, str(self.agent)], message=message,
+                session="s1", provider=provider, workdir=str(self.home),
+                config=replace(RelayConfig.from_env(), state_dir=str(self.home)))
+        self.assertEqual(code, 0)
+        rows = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+        opened = next(r["method"] for r in rows if str(r.get("method")).startswith("session/"))
+        prompt = next(r for r in rows if r.get("method") == "session/prompt")
+        return [b["text"] for b in prompt["params"]["prompt"]], opened
+
+    def test_each_agent_hears_only_what_it_missed(self):
+        self.assertEqual(self.say("acp.a", "my dog is Bo"), (["my dog is Bo"], "session/new"))
+        self.assertEqual(self.say("acp.a", "second"), (["second"], "session/load"))
+
+        blocks, opened = self.say("acp.b", "third")
+        self.assertEqual(opened, "session/new")
+        self.assertEqual(blocks[-1], "third")
+        for part in ("User: my dog is Bo", "Assistant: done", "User: second"):
+            self.assertIn(part, blocks[0])
+        self.assertNotIn("third", blocks[0])
+
+        blocks, opened = self.say("acp.a", "fourth")
+        self.assertEqual(opened, "session/load")
+        self.assertIn("User: third", blocks[0])
+        self.assertNotIn("Bo", blocks[0])
+        self.assertEqual(self.say("acp.a", "fifth")[0], ["fifth"])
+
+    def test_answers_of_a_built_in_model_are_passed_on(self):
+        from agents_traces.assemble import record_message
+        from agents_traces.store import TraceStore
+
+        self.say("acp.a", "first")
+        store = TraceStore(str(self.home / "traces"))
+        record_message("s1", "user", "asked the model", store=store)
+        record_message("s1", "assistant", "said the model", store=store)
+        # The host may have stored this turn's message already.
+        record_message("s1", "user", "and now you", store=store)
+        blocks, _ = self.say("acp.a", "and now you")
+        self.assertEqual(len(blocks), 2)
+        self.assertIn("Assistant: said the model", blocks[0])
+        self.assertNotIn("and now you", blocks[0])
+
+    def test_an_older_state_file_keeps_its_agent_session(self):
+        self.say("acp.a", "first")
+        path, = (self.home / "cache" / "acp_sessions").glob("*.json")
+        old = json.loads(path.read_text(encoding="utf-8"))["agents"]["acp.a"]
+        path.write_text(json.dumps({"acpSessionId": old["acpSessionId"]}), encoding="utf-8")
+        self.assertEqual(self.say("acp.a", "second")[1], "session/load")
+
+
 class TestPermissionModes(unittest.TestCase):
     def test_mode_resolution_precedence(self):
         env = {"KLANKER_TURN_MODE": "plan", "AGENTS_ACP_PERMISSION_MODE": "", "HARNESS_TURN_MODE": ""}
