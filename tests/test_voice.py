@@ -1,6 +1,5 @@
 """Voice-in (STT) and voice-out (TTS) telegram handling."""
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,7 +21,6 @@ def _config(tmp: str, **over) -> RelayConfig:
         relay_port=8787,
         telegram_poll_timeout=1,
         state_dir=str(Path(tmp) / "relay"),
-        groq_api_key="",
         tts=False,
     )
     base.update(over)
@@ -50,14 +48,16 @@ class VoiceInTests(unittest.TestCase):
             sent: list[str] = []
             with (
                 patch.object(ta, "_download_telegram_file", return_value=saved),
+                patch("agents_relay.voice.stt_status", return_value={
+                    "stt_configured": False, "stt_provider": None, "stt_reason": "no key"}),
                 patch.object(ta, "send_message", side_effect=lambda t, c, x, **kw: sent.append(x) or {"ok": True}),
             ):
                 ta.process_update(_voice_update(), config=cfg)
-        self.assertTrue(any("speech-to-text" in s or "GROQ_API_KEY" in s for s in sent))
+        self.assertTrue(any("no key" in s for s in sent))
 
     def test_voice_transcribed_feeds_turn(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _config(tmp, groq_api_key="gk")
+            cfg = _config(tmp)
             saved = Path(tmp) / "v.oga"
             saved.write_bytes(b"oga")
             seen: dict = {}
@@ -71,14 +71,14 @@ class VoiceInTests(unittest.TestCase):
                 patch.object(ta, "send_message", return_value={"result": {"message_id": 9}}),
                 patch.object(ta, "edit_message"),
                 patch.object(ta, "deliver_html"),
-                patch("agents_relay.voice.transcribe_audio", return_value="hello world"),
+                patch("agents_relay.voice.transcribe_audio_result", return_value={"ok": True, "text": "hello world"}),
             ):
                 ta.process_update(_voice_update(), config=cfg, on_turn=fake_turn)
         self.assertEqual(seen.get("message"), "hello world")
 
     def test_voice_reply_sends_audio_when_tts_on(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _config(tmp, groq_api_key="gk", tts=True)
+            cfg = _config(tmp, tts=True)
             saved = Path(tmp) / "v.oga"
             saved.write_bytes(b"oga")
             audio_calls: list[bytes] = []
@@ -92,15 +92,15 @@ class VoiceInTests(unittest.TestCase):
                 patch.object(ta, "edit_message"),
                 patch.object(ta, "deliver_html"),
                 patch.object(ta, "send_audio", side_effect=lambda t, c, b, **kw: audio_calls.append(b)),
-                patch("agents_relay.voice.transcribe_audio", return_value="question"),
-                patch("agents_relay.voice.synthesize_speech", return_value=b"MP3DATA"),
+                patch("agents_relay.voice.transcribe_audio_result", return_value={"ok": True, "text": "question"}),
+                patch("agents_relay.voice.synthesize_speech", return_value=(b"MP3DATA", "mp3")),
             ):
                 ta.process_update(_voice_update(), config=cfg, on_turn=fake_turn)
         self.assertEqual(audio_calls, [b"MP3DATA"])
 
     def test_tts_off_means_no_audio(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _config(tmp, groq_api_key="gk", tts=False)
+            cfg = _config(tmp, tts=False)
             saved = Path(tmp) / "v.oga"
             saved.write_bytes(b"oga")
 
@@ -113,114 +113,56 @@ class VoiceInTests(unittest.TestCase):
                 patch.object(ta, "edit_message"),
                 patch.object(ta, "deliver_html"),
                 patch.object(ta, "send_audio") as mock_audio,
-                patch("agents_relay.voice.transcribe_audio", return_value="question"),
+                patch("agents_relay.voice.transcribe_audio_result", return_value={"ok": True, "text": "question"}),
             ):
                 ta.process_update(_voice_update(), config=cfg, on_turn=fake_turn)
         mock_audio.assert_not_called()
 
 
-class VoiceApiTests(unittest.TestCase):
-    def test_transcribe_builds_multipart(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "v.oga"
-            f.write_bytes(b"OGABYTES")
-            captured: dict = {}
+class VoiceEnginesTests(unittest.TestCase):
+    """What the relay makes of the answers of agents-ears and agents-voice."""
 
-            class FakeResp:
-                def read(self):
-                    return json.dumps({"text": "hi"}).encode()
+    def setUp(self):
+        import pytest
 
-                def __enter__(self):
-                    return self
+        self.ears = pytest.importorskip("agents_ears")
+        self.voice = pytest.importorskip("agents_voice")
 
-                def __exit__(self, *a):
-                    return False
+    def _ready(self, ready=True):
+        state = {"ready": ready, "provider": "groq", "reason": "" if ready else "no key"}
+        return patch.object(self.ears, "transcribe_status", return_value=state)
 
-            def fake_open(req, timeout=0):
-                captured["url"] = req.full_url
-                captured["body"] = req.data
-                captured["auth"] = req.headers.get("Authorization")
-                return FakeResp()
+    def test_transcript_and_failures(self):
+        done = {"text": "hi", "provider": "groq", "model": "m"}
+        with self._ready(), patch.object(self.ears, "transcribe", return_value=done):
+            self.assertEqual(voice.transcribe_audio_result(Path("a.wav")), {"ok": True, **done})
+        failed = self.ears.TranscribeFailed("HTTP 400: bad model")
+        with self._ready(), patch.object(self.ears, "transcribe", side_effect=failed):
+            self.assertEqual(
+                voice.transcribe_audio_result(Path("a.wav")),
+                {"ok": False, "error": "stt_upstream_error", "detail": "HTTP 400: bad model"},
+            )
+        with self._ready(False):
+            self.assertEqual(
+                voice.transcribe_audio_result(Path("a.wav")),
+                {"ok": False, "error": "stt_not_configured", "detail": "no key"},
+            )
 
-            with patch("urllib.request.urlopen", side_effect=fake_open):
-                out = voice.transcribe_audio(f, "gk")
-        self.assertEqual(out, "hi")
-        self.assertIn("audio/transcriptions", captured["url"])
-        self.assertEqual(captured["auth"], "Bearer gk")
-        self.assertIn(b"OGABYTES", captured["body"])
-        self.assertIn(b"whisper-large-v3-turbo", captured["body"])
+    def test_speech_and_failure(self):
+        with patch.object(self.voice, "synthesize", return_value=(b"AUDIO", "wav")) as made:
+            self.assertEqual(voice.synthesize_speech("hello", voice="v"), (b"AUDIO", "wav"))
+        made.assert_called_once_with("hello", model="", voice="v")
+        with patch.object(self.voice, "synthesize", side_effect=OSError("down")):
+            self.assertIsNone(voice.synthesize_speech("hello"))
 
-    def test_transcribe_prefers_eureka_when_url_set(self):
-        import base64
 
-        with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "v.wav"
-            f.write_bytes(b"RIFFWAV")
-            captured: dict = {}
-
-            class FakeResp:
-                def read(self):
-                    return json.dumps({"text": "local hi"}).encode()
-
-                def __enter__(self):
-                    return self
-
-                def __exit__(self, *a):
-                    return False
-
-            def fake_open(req, timeout=0):
-                captured["url"] = req.full_url
-                captured["body"] = json.loads(req.data.decode())
-                captured["auth"] = req.headers.get("Authorization")
-                captured["ctype"] = req.headers.get("Content-type") or req.headers.get("Content-Type")
-                return FakeResp()
-
-            with (
-                patch.dict("os.environ", {"AGENTS_EUREKA_URL": "http://127.0.0.1:8080"}),
-                patch("urllib.request.urlopen", side_effect=fake_open),
-            ):
-                out = voice.transcribe_audio_result(f, "gk")
-        self.assertTrue(out["ok"])
-        self.assertEqual(out["text"], "local hi")
-        self.assertEqual(out["provider"], "eureka-ear")
-        self.assertEqual(captured["url"], "http://127.0.0.1:8080/v1/audio/transcriptions")
-        self.assertIsNone(captured["auth"])
-        self.assertEqual(captured["ctype"], "application/json")
-        self.assertEqual(
-            captured["body"],
-            {"input_audio": {"data": base64.b64encode(b"RIFFWAV").decode(), "format": "wav"}},
-        )
-
-    def test_stt_status_reports_eureka(self):
-        with patch.dict("os.environ", {"AGENTS_EUREKA_URL": "http://127.0.0.1:8080"}):
-            status = voice.stt_status("")
-        self.assertTrue(status["stt_configured"])
-        self.assertEqual(status["stt_provider"], "eureka-ear")
-
-    def test_synthesize_posts_json(self):
-        captured: dict = {}
-
-        class FakeResp:
-            def read(self):
-                return b"AUDIO"
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-        def fake_open(req, timeout=0):
-            captured["url"] = req.full_url
-            captured["body"] = json.loads(req.data.decode())
-            return FakeResp()
-
-        with patch("urllib.request.urlopen", side_effect=fake_open):
-            blob = voice.synthesize_speech("hello", "gk")
-        self.assertEqual(blob, b"AUDIO")
-        self.assertIn("audio/speech", captured["url"])
-        self.assertEqual(captured["body"]["model"], "playai-tts")
-        self.assertEqual(captured["body"]["input"], "hello")
+class VoiceWithoutEnginesTests(unittest.TestCase):
+    def test_missing_packages_turn_voice_off(self):
+        with patch.dict("sys.modules", {"agents_ears": None, "agents_voice": None}):
+            self.assertFalse(voice.stt_status()["stt_configured"])
+            self.assertIn("agents-ears", voice.transcribe_audio_result(Path("a"))["detail"])
+            self.assertFalse(voice.tts_status()["ready"])
+            self.assertIsNone(voice.synthesize_speech("hello"))
 
 
 if __name__ == "__main__":

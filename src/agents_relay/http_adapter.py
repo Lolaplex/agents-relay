@@ -4397,14 +4397,14 @@ class TurnHandler(BaseHTTPRequestHandler):
             if not _check_secret(self, self.relay_secret, query_params):
                 self.send_error(401, "unauthorized")
                 return
-            cfg = self._cfg()
-            from .voice import eureka_stt_url
+            from .voice import stt_status, transcribe_audio_result
 
-            if not (cfg.groq_api_key or "").strip() and not eureka_stt_url():
+            stt = stt_status()
+            if not stt["stt_configured"]:
                 self._write_json({
                     "ok": False,
                     "error": "stt_not_configured",
-                    "detail": "GROQ_API_KEY not configured on host",
+                    "detail": stt["stt_reason"],
                 }, 503)
                 return
             raw_len = (self.headers.get("Content-Length") or "0").strip()
@@ -4425,12 +4425,10 @@ class TurnHandler(BaseHTTPRequestHandler):
             if not audio_bytes:
                 self.send_error(400, "audio body is required")
                 return
-            from .voice import transcribe_audio_result
-
             with tempfile.TemporaryDirectory(prefix="relay_voice_") as tmp_dir:
                 audio_path = Path(tmp_dir) / f"audio{ext}"
                 audio_path.write_bytes(audio_bytes)
-                result = transcribe_audio_result(audio_path, cfg.groq_api_key)
+                result = transcribe_audio_result(audio_path)
             if not result.get("ok"):
                 status = 503 if result.get("error") == "stt_not_configured" else 502
                 self._write_json(result, status)
@@ -4443,8 +4441,11 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(401, "unauthorized")
                 return
             cfg = self._cfg()
-            if not (cfg.groq_api_key or "").strip():
-                self.send_error(503, "voice synthesis not configured (missing GROQ_API_KEY)")
+            from .voice import synthesize_speech, tts_status
+
+            tts = tts_status()
+            if not tts["ready"]:
+                self.send_error(503, "voice synthesis not configured", tts["reason"])
                 return
             body = self._read_json()
             if body is None:
@@ -4455,19 +4456,13 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             voice_name = str(body.get("voice") or cfg.tts_voice or "").strip()
             model_name = str(body.get("model") or cfg.tts_model or "").strip()
-            from .voice import synthesize_speech
-
-            audio = synthesize_speech(
-                text,
-                cfg.groq_api_key,
-                model=model_name or "playai-tts",
-                voice=voice_name or "Fritz-PlayAI",
-            )
-            if not audio:
+            spoken = synthesize_speech(text, model=model_name, voice=voice_name)
+            if not spoken:
                 self.send_error(502, "voice synthesis failed")
                 return
+            audio, fmt = spoken
             self.send_response(200)
-            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Content-Type", "audio/wav" if fmt == "wav" else "audio/mpeg")
             self.send_header("Content-Length", str(len(audio)))
             self.end_headers()
             self.wfile.write(audio)
@@ -7119,7 +7114,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             from .store_api import relay_capabilities
 
-            self._write_json({"ok": True, **relay_capabilities(self._cfg())}, 200)
+            self._write_json({"ok": True, **relay_capabilities()}, 200)
             return
         # GET /v1/remote/<id>/<upstream-path> — authenticated remote mount.
         if path.startswith("/v1/remote/"):

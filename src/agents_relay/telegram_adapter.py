@@ -584,6 +584,7 @@ def send_audio(
 ) -> dict:
     """Telegram sendAudio with an in-memory file (multipart upload)."""
     boundary = f"----relay{uuid.uuid4().hex}"
+    mime = "audio/wav" if filename.endswith(".wav") else "audio/mpeg"
 
     def _field(name: str, value: str) -> bytes:
         return (
@@ -600,7 +601,7 @@ def send_audio(
         body += _field("caption", caption[:200])
     body += (
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"audio\"; "
-        f"filename=\"{filename}\"\r\nContent-Type: audio/mpeg\r\n\r\n"
+        f"filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
     ).encode("utf-8")
     body += blob + f"\r\n--{boundary}--\r\n".encode("utf-8")
     req = urllib.request.Request(
@@ -696,15 +697,16 @@ def _collect_voice(
     saved = _download_telegram_file(token, str(item["file_id"]), inbox_dir(config), dest_name=name)
     if saved is None:
         return "", ["Voice message dropped: could not save the Telegram file."], True
-    if not config.groq_api_key:
-        return "", [
-            "Voice message received but speech-to-text is off (GROQ_API_KEY not set)."
-        ], True
-    from .voice import transcribe_audio
+    from .voice import transcribe_audio_result
 
-    transcript = transcribe_audio(saved, config.groq_api_key)
-    if not transcript:
+    result = transcribe_audio_result(saved)
+    if result.get("error") == "stt_not_configured":
+        return "", [
+            f"Voice message received but speech-to-text is off: {result['detail']}"
+        ], True
+    if not result["ok"]:
         return "", ["Voice message could not be transcribed."], True
+    transcript = result["text"]
     log.info("voice note transcribed (%d chars)", len(transcript))
     return transcript, [], True
 
@@ -1001,19 +1003,17 @@ def handle_inbound_text(
             reaction_rows=successful_reactions,
             run_id=run_id,
         )
-    if voice_reply and config.tts and config.groq_api_key:
+    if voice_reply and config.tts:
         try:
-            from .voice import TTS_MODEL, TTS_VOICE, synthesize_speech
+            from .voice import synthesize_speech
 
             plain = visible_reply(result.reply or "", extract_traces(result.stderr or "")[1])
-            blob = synthesize_speech(
-                plain,
-                config.groq_api_key,
-                model=config.tts_model or TTS_MODEL,
-                voice=config.tts_voice or TTS_VOICE,
-            )
-            if blob:
-                send_audio(token, chat_id, blob, filename="reply.mp3", message_thread_id=delivery_thread_id)
+            spoken = synthesize_speech(plain, model=config.tts_model, voice=config.tts_voice)
+            if spoken:
+                audio, fmt = spoken
+                send_audio(
+                    token, chat_id, audio, filename=f"reply.{fmt}", message_thread_id=delivery_thread_id
+                )
         except Exception:
             log.warning("tts reply failed")
     return result
