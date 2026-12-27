@@ -147,13 +147,13 @@ def _local_host_identity() -> tuple[str, str]:
 # row there is genuine user data. Unknown future tables count as content
 # too — a false "not fresh" blocks adoption (safe, merge stays manual)
 # while a false "fresh" would silently abandon a content-bearing store.
-_SCHEMA_META_TABLES = frozenset({"attr", "kind"})
+_SCHEMA_META_TABLES = frozenset({"attr", "kind", "meta"})
 
 
 def _user_store_is_fresh(user) -> bool:
     """True when a user store carries no real content yet: no memory files
     and store.db absent, zero-byte, or without a single row in any
-    content-bearing table. Schema-metadata rows (``attr``/``kind``) are
+    content-bearing table. Schema-metadata rows (``attr``/``kind``/``meta``) are
     written by store initialization itself and explicitly do not count —
     an initialized but otherwise empty store is still fresh. Fail-closed:
     any read problem means NOT fresh (never auto-adopt)."""
