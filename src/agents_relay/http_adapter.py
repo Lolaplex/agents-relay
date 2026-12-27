@@ -1291,6 +1291,9 @@ def _read_json_body(handler: BaseHTTPRequestHandler) -> tuple[dict, bytes]:
         raise ValueError(f"body too large: {length} bytes")
     raw = handler.rfile.read(length)
     _mark_request_body_read(handler, len(raw))
+    # A host that checks a signature needs the bytes the sender signed: the
+    # routes write the authenticated user into the parsed body.
+    handler.received_body = raw  # type: ignore[attr-defined]
     try:
         body = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
     except json.JSONDecodeError as exc:
@@ -2343,6 +2346,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             return None
         raw_bytes = self.rfile.read(length)
         _mark_request_body_read(self, len(raw_bytes))
+        self.received_body = raw_bytes
         raw = raw_bytes.decode("utf-8", errors="replace")
         try:
             return json.loads(raw) if raw else {}
