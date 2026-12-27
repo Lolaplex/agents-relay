@@ -962,6 +962,25 @@ _RPC_METHODS: dict[str, Callable[[dict, RelayConfig], Iterator[dict]]] = {
 }
 
 
+_SYNC_POST_TIMEOUT = 90.0
+_SYNC_RETRY_MIN = 2.0
+_SYNC_RETRY_MAX = 30.0
+
+
+def _sync_slot(kind: str, payload: dict) -> tuple | None:
+    """Key under which a newer sync batch replaces an older unsent one.
+
+    The sync layer always sends again from the last acknowledged position, so
+    a newer batch covers everything an older one still had to deliver.
+    """
+    if kind not in ("op", "user:op"):
+        return None
+    if "batch_cursor" not in payload and "snapshot" not in payload:
+        return None
+    return (kind, str(payload.get("ws") or payload.get("user") or ""),
+            str(payload.get("op") or ""))
+
+
 def _post_transport(url: str, data: bytes, headers: dict,
                     timeout: float) -> tuple[int, bytes]:
     """Pooled keep-alive POST returning ``(status, raw_body)``.
@@ -1000,6 +1019,9 @@ class ChannelClient:
         self._outbox: "queue.Queue[dict]" = queue.Queue(maxsize=512)
         self._control_outbox: queue.Queue[dict] = queue.Queue(maxsize=2048)
         self._outbox_ready = threading.Event()
+        # Newest unacknowledged sync batch per workspace/user, own lane.
+        self._sync_slots: dict[tuple, dict] = {}
+        self._sync_ready = threading.Event()
         self._stop = threading.Event()
         self.revoked = False  # set on HTTP 401 — permanent, no reconnect
         self._seq_dirty = 0
@@ -1224,12 +1246,12 @@ class ChannelClient:
             "last_seq": int(getattr(self, "last_seq", 0) or 0),
         }
 
-    def _post_send(self, msgs: list[dict]) -> bool:
+    def _post_send(self, msgs: list[dict], timeout: float = 15) -> bool:
         url = f"{self.hub_url}/v1/hub/send"
         data = json.dumps({"ch": self.device_id, "msgs": msgs}).encode()
         headers = {**self._headers(), "Content-Type": "application/json"}
         try:
-            status, raw = _post_transport(url, data, headers, 15)
+            status, raw = _post_transport(url, data, headers, timeout)
         except (urllib.error.URLError, http.client.HTTPException,
                 OSError) as exc:
             log.warning("hub send failed: %s", exc)
@@ -1285,6 +1307,11 @@ class ChannelClient:
                     log.warning("control outbox full, dropped %s", kind)
             outbox_ready.set()
             return
+        slot = _sync_slot(kind, payload)
+        if slot is not None and hasattr(self, "_sync_slots"):
+            self._sync_slots[slot] = envelope
+            self._sync_ready.set()
+            return
         try:
             self._outbox.put_nowait(envelope)
         except queue.Full:
@@ -1336,6 +1363,28 @@ class ChannelClient:
             while batch and not self._post_send(batch):
                 if self._stop.wait(2.0):  # keep retrying — messages stay queued
                     return
+
+    def _sync_sender(self) -> None:
+        """Send sync batches one per request, apart from chat and control.
+
+        The hub applies a batch before it answers, so a large one is slow. A
+        failed batch goes back unless a newer one already took its place.
+        """
+        backoff = _SYNC_RETRY_MIN
+        while not self._stop.is_set():
+            if not self._sync_slots:
+                self._sync_ready.wait(timeout=1.0)
+                self._sync_ready.clear()
+                continue
+            slot = next(iter(self._sync_slots))
+            envelope = self._sync_slots.pop(slot)
+            if self._post_send([envelope], timeout=_SYNC_POST_TIMEOUT):
+                backoff = _SYNC_RETRY_MIN
+                continue
+            self._sync_slots.setdefault(slot, envelope)
+            if self._stop.wait(backoff):
+                return
+            backoff = min(backoff * 2, _SYNC_RETRY_MAX)
 
     # -- rpc dispatch ----------------------------------------------------
 
@@ -1421,6 +1470,7 @@ class ChannelClient:
     def run_forever(self) -> None:
         sender = threading.Thread(target=self._sender, daemon=True)
         sender.start()
+        threading.Thread(target=self._sync_sender, daemon=True).start()
         backoff = _RECONNECT_MIN
         while not self._stop.is_set():
             try:

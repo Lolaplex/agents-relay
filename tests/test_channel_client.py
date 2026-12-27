@@ -71,3 +71,56 @@ def test_sender_delivers_ack_promptly_when_bulk_outbox_is_empty(monkeypatch):
     sender.join(timeout=2.0)
     assert not sender.is_alive()
     assert posted[0][0]["kind"] == "ack"
+
+
+def test_only_the_newest_sync_batch_waits_and_control_does_not(monkeypatch):
+    """The same unacknowledged batch was queued on every change until the queue was full."""
+    client = _bare_client()
+    client._sync_slots = {}
+    client._sync_ready = threading.Event()
+    sent, release = [], threading.Event()
+
+    def fake_post(msgs, timeout=15):
+        if msgs[0]["payload"].get("batch_cursor"):
+            release.wait(5)
+        sent.append([m["payload"] for m in msgs])
+        return True
+
+    monkeypatch.setattr(client, "_post_send", fake_post)
+    for cursor in range(1, 2001):
+        client.send("op", {"ws": "a", "batch_cursor": cursor, "envelopes": []})
+    client.send("op", {"ws": "b", "batch_cursor": 7, "envelopes": []})
+    client.send("op", {"ws": "a", "kind": "run.started"})
+    threads = [threading.Thread(target=t, daemon=True) for t in (client._sender, client._sync_sender)]
+    for t in threads:
+        t.start()
+    deadline = time.time() + 5
+    while not sent and time.time() < deadline:
+        time.sleep(0.01)
+    assert sent == [[{"ws": "a", "kind": "run.started"}]]
+    release.set()
+    while len(sent) < 3 and time.time() < deadline:
+        time.sleep(0.01)
+    client._stop.set()
+    assert [batch[0]["batch_cursor"] for batch in sent[1:]] == [2000, 7]
+
+
+def test_failed_sync_batch_yields_to_a_newer_one(monkeypatch):
+    client = _bare_client()
+    client._sync_slots = {}
+    client._sync_ready = threading.Event()
+    monkeypatch.setattr("agents_relay.channel_client._SYNC_RETRY_MIN", 0.01)
+    seen = []
+
+    def fake_post(msgs, timeout=15):
+        seen.append(msgs[0]["payload"]["batch_cursor"])
+        if len(seen) == 1:
+            client.send("op", {"ws": "a", "batch_cursor": 2, "envelopes": []})
+            return False
+        client._stop.set()
+        return True
+
+    monkeypatch.setattr(client, "_post_send", fake_post)
+    client.send("op", {"ws": "a", "batch_cursor": 1, "envelopes": []})
+    client._sync_sender()
+    assert seen == [1, 2]
