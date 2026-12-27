@@ -1443,6 +1443,37 @@ def _emit_acp_sideband(event_type: str, **fields: Any) -> None:
     sys.stderr.flush()
 
 
+_PLAN_MARKS = {"completed": "✓", "in_progress": "→"}
+
+
+def _emit_acp_plan(entries: Any) -> None:
+    """Show the agent's todo list as one row that each update replaces."""
+    rows = [e for e in entries or [] if isinstance(e, dict) and e.get("content")]
+    if rows:
+        _emit_acp_sideband(
+            "tool_end",
+            id="plan",
+            tool="todo_list",
+            ok=True,
+            result_preview="\n".join(
+                f"{_PLAN_MARKS.get(str(e.get('status')), '○')} {e['content']}" for e in rows
+            ),
+        )
+
+
+def _emit_acp_usage(result: Any, model: str) -> None:
+    """Tokens of the turn. ACP gives the cost only as a session total."""
+    usage = result.get("usage") if isinstance(result, dict) else None
+    if not isinstance(usage, dict):
+        return
+    _emit_acp_sideband(
+        "usage",
+        tokens_in=usage.get("inputTokens"),
+        tokens_out=usage.get("outputTokens"),
+        model=model,
+    )
+
+
 def _json_preview(value: Any, limit: int = 300) -> str:
     if value is None or value == "":
         return ""
@@ -1854,6 +1885,8 @@ def run_acp_turn(
                 text = _acp_content_text(update.get("content"))
                 if text:
                     _emit_acp_sideband("thought", text=text)
+            elif kind == "plan":
+                _emit_acp_plan(update.get("entries"))
             elif kind in ("tool_call", "tool_call_update"):
                 tool_id, state = _merge_tool_state(update)
                 if not tool_id:
@@ -1911,6 +1944,7 @@ def run_acp_turn(
         except Exception as exc:  # noqa: BLE001 - preserve partial streamed output
             prompt_error = " ".join(str(exc).split()) or exc.__class__.__name__
             res = {"error": prompt_error}
+        _emit_acp_usage(res.get("result"), model or provider)
         reply_text = "".join(pieces)
         if deliver != "stream" and reply_text:
             sys.stdout.write(reply_text)

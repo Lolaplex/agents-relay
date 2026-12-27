@@ -389,3 +389,25 @@ def test_parent_acp_watchdog_resets_on_streamed_progress(tmp_path: Path, monkeyp
     assert [event.type for event in events].count("thought") == 5
     assert events[-1].type == "trailer"
     assert not [event for event in events if event.type == "error"]
+
+
+def test_todo_list_and_tokens_of_an_agent_are_shown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shapes as recorded from a real agent session."""
+    def plan(*states: str) -> str:
+        return _update({"sessionUpdate": "plan", "entries": [
+            {"content": f"step {i}", "priority": "medium", "status": s} for i, s in enumerate(states, 1)]})
+
+    script = _write_agent(tmp_path / "agent.py", "\n".join([
+        plan("in_progress", "pending"),
+        plan("completed", "in_progress"),
+        'send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn",'
+        ' "usage": {"totalTokens": 12, "inputTokens": 10, "outputTokens": 2}}})',
+    ]))
+    rc, _out, err = _run_turn(tmp_path, monkeypatch, script)
+    assert rc == 0
+    events = _sideband(err)
+    rows = [e for e in events if e["type"] == "tool_end"]
+    assert {e["id"] for e in rows} == {"plan"}  # one row, replaced by each update
+    assert [e["result_preview"] for e in rows] == ["→ step 1\n○ step 2", "✓ step 1\n→ step 2"]
+    usage = next(e for e in events if e["type"] == "usage")
+    assert (usage["tokens_in"], usage["tokens_out"], usage["model"]) == (10, 2, "acp.fake")
