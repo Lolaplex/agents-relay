@@ -165,7 +165,7 @@ class TestAcpRun(unittest.TestCase):
             stored = json.loads(
                 (Path(tmp) / "cache" / "acp_sessions" / "ses_t1.json").read_text()
             )
-            self.assertEqual(stored["acpSessionId"], "acp_stub_1")
+            self.assertEqual(stored["agents"]["default"]["acpSessionId"], "acp_stub_1")
 
     def test_model_goes_to_set_config_option(self) -> None:
         from agents_relay.acp import run_acp_turn

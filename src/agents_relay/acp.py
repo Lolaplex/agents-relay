@@ -1095,6 +1095,41 @@ def _host_note(persona: str = "") -> str:
     return external_note(persona, _acp_workspace_obj(""))
 
 
+def _missed_messages(trace_store, session: str, after: str, message: str) -> str:
+    """What the chat holds that this agent has not seen, or ``""``.
+
+    The chat belongs to the host, so agents and models can take turns in it.
+    An agent only knows its own turns and gets the rest here.
+    """
+    if trace_store is None:
+        return ""
+    try:
+        from agents_traces.assemble import assemble_messages
+
+        rows = assemble_messages(session, store=trace_store, limit=40, after=after)
+    except Exception as exc:  # noqa: BLE001 - the turn itself still works
+        detail = " ".join(str(exc).split()) or exc.__class__.__name__
+        sys.stderr.write(f"acp: earlier messages could not be read: {detail}\n")
+        return ""
+    if rows and rows[-1]["role"] == "user" \
+            and message[:200] in str(rows[-1]["content"]):
+        rows.pop()  # the message of this turn, already stored by the host
+    if not rows:
+        return ""
+    names = {"user": "User", "assistant": "Assistant"}
+    lines = [f"{names.get(row['role'], 'Note')}: {row['content']}" for row in rows]
+    return ("Said in this chat without you, partly by other assistants. "
+            "It is background; answer only the message after it.\n\n"
+            + "\n\n".join(lines))
+
+
+def _last_event_time(trace_store, session: str) -> str:
+    if trace_store is None:
+        return ""
+    return max((str(e.ts or "") for e in trace_store.get_events_for_session(session)),
+               default="")
+
+
 def _mcp_inject_servers(workspace_id: str = "", persona: str = "") -> list[dict[str, Any]]:
     """Host-controlled Klanker/Harness MCP server spec for ACP session/new.
 
@@ -1638,7 +1673,17 @@ def run_acp_turn(
         workspace_id = str(getattr(ws, "id", "") or "") if ws is not None else ""
     trace_store = _acp_trace_store(workspace_id)
     state_path = state_dir / f"{key}.json"
-    stored = read_json(state_path) or {}
+    book = read_json(state_path) or {}
+    # Each agent keeps a session of its own. Older files hold just one.
+    agents = book.get("agents") if isinstance(book.get("agents"), dict) else {}
+    stored = agents.setdefault(provider or "default", {
+        k: book[k] for k in ("acpSessionId", "hostNote") if k in book})
+
+    prompted = False
+
+    def _save_state() -> None:
+        write_json_atomic(state_path, {"agents": agents})
+
     try:
         conn = _AgentConn(agent_argv, cwd=workdir or None, env=_acp_env(workdir=workdir))
         conn.permission_context = {
@@ -1722,7 +1767,8 @@ def run_acp_turn(
                     sys.stderr.write(auth_hint)
                 return 1
             stored["acpSessionId"] = acp_sid
-            write_json_atomic(state_path, stored)
+            stored.pop("seen", None)
+            _save_state()
 
         for config_id, value in (
             ("model", model),
@@ -1835,15 +1881,20 @@ def run_acp_turn(
             "sync_scope": sync_scope,
         }
         blocks = _acp_prompt_blocks(message, attachments, image_active=image_active)
+        missed = _missed_messages(
+            trace_store, key, str(stored.get("seen") or ""), message)
+        if missed:
+            blocks.insert(0, {"type": "text", "text": missed})
         # Once per agent session, and again when the rules change.
         note = _host_note(persona)
         if note and (not loaded or stored.get("hostNote") != note):
             blocks.insert(0, {"type": "text", "text": note})
             stored["hostNote"] = note
-            write_json_atomic(state_path, stored)
+            _save_state()
         _record_acp_chat(trace_store, role="user", content=message, **trace_kwargs)
         prompt_error = ""
         timed_out = False
+        prompted = True
         try:
             res = conn.request(
                 "session/prompt",
@@ -1908,6 +1959,9 @@ def run_acp_turn(
         sys.stdout.flush()
         return 0
     finally:
+        if prompted:
+            stored["seen"] = _last_event_time(trace_store, key)
+            _save_state()
         conn.close()
 
 
