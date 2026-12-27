@@ -15,6 +15,8 @@ token out of JS storage and works for ``EventSource``, which cannot set headers.
 
 from __future__ import annotations
 
+import functools
+import gzip
 import hashlib
 import hmac
 import inspect
@@ -22,6 +24,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import secrets
 import threading
 import time
@@ -765,6 +768,27 @@ def _mime(path: Path) -> str:
     return _MIME.get(path.suffix.lower(), "application/octet-stream")
 
 
+# Bundler output such as ``assets/index-48q75hic.js``: the name changes with
+# the content, so a copy never goes stale.
+_HASHED_ASSET = re.compile(r"assets/.+-[A-Za-z0-9_-]{8,}\.[a-z0-9]+")
+_GZIP_TYPES = frozenset({".html", ".js", ".css", ".json", ".webmanifest", ".svg", ".txt"})
+
+
+@functools.lru_cache(maxsize=512)
+def _load_static(target: Path, _mtime_ns: int, _size: int) -> tuple[bytes, bytes | None, str]:
+    data = target.read_bytes()
+    packed = gzip.compress(data, 6, mtime=0) if target.suffix.lower() in _GZIP_TYPES else None
+    if packed is not None and len(packed) >= len(data):
+        packed = None
+    return data, packed, f'"{hashlib.sha256(data).hexdigest()[:32]}"'
+
+
+def _static_body(target: Path) -> tuple[bytes, bytes | None, str]:
+    """``(body, gzip body or None, etag)``, read and packed once per file version."""
+    stat = target.stat()
+    return _load_static(target, stat.st_mtime_ns, stat.st_size)
+
+
 def serve_static(handler: BaseHTTPRequestHandler, path: str) -> bool:
     """Serve one file from the static root. False when the path is not a file."""
     config = handler._cfg()  # type: ignore[attr-defined]
@@ -782,16 +806,34 @@ def serve_static(handler: BaseHTTPRequestHandler, path: str) -> bool:
     if not target.is_file():
         return False
     try:
-        data = target.read_bytes()
+        data, packed, etag = _static_body(target)
     except OSError:
         return False
-    cache = "no-cache" if target.suffix.lower() in _NO_CACHE else "public, max-age=86400"
-    handler.send_response(200)
-    handler.send_header("Content-Type", _mime(target))
-    handler.send_header("Content-Length", str(len(data)))
+    if _HASHED_ASSET.fullmatch(target.relative_to(root).as_posix()):
+        cache = "public, max-age=31536000, immutable"
+    elif target.suffix.lower() in _NO_CACHE:
+        cache = "no-cache"
+    else:
+        cache = "public, max-age=86400"
+    headers = getattr(handler, "headers", None) or {}
+    known = {tag.strip().removeprefix("W/")
+             for tag in str(headers.get("If-None-Match") or "").split(",")}
+    fresh = etag in known
+    use_gzip = packed is not None and "gzip" in str(
+        headers.get("Accept-Encoding") or "").lower()
+    body = b"" if fresh else packed if use_gzip else data
+    handler.send_response(304 if fresh else 200)
+    handler.send_header("ETag", etag)
     handler.send_header("Cache-Control", cache)
+    if packed is not None:
+        handler.send_header("Vary", "Accept-Encoding")
+    if not fresh:
+        handler.send_header("Content-Type", _mime(target))
+        if use_gzip:
+            handler.send_header("Content-Encoding", "gzip")
+        handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
-    handler.wfile.write(data)
+    handler.wfile.write(body)
     return True
 
 
