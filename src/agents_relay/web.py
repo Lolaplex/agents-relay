@@ -983,6 +983,7 @@ def handle_chat_stream(
                 raw_attachments,
                 config=config,
                 workspace_id=ws.id if ws is not None else "",
+                session=str(body.get("session") or ""),
                 notes=attachment_notes,
             ))
         except AttachmentRejected:

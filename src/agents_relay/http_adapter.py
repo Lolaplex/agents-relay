@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import shutil
 import urllib.parse
 from collections import deque
 from dataclasses import replace
@@ -776,11 +777,11 @@ def _turn_artifact_rows(ws_ref: str, session: str) -> list:
     if not ws_ref or not session:
         return []
     try:
-        from .artifacts import list_workspace_artifacts
+        from .artifacts import is_upload, list_workspace_artifacts
         from .workspaces import get_workspace
 
-        return list_workspace_artifacts(
-            get_workspace(ws_ref), session=str(session))
+        return [row for row in list_workspace_artifacts(
+            get_workspace(ws_ref), session=str(session)) if not is_upload(row)]
     except Exception:  # noqa: BLE001 - artifact lookup is best-effort
         return []
 
@@ -1116,6 +1117,8 @@ class _TurnHook:
 
 
 MAX_HTTP_BODY_BYTES = 16 * 1024 * 1024
+#: Space an upload must leave on the disk, so the host itself keeps working.
+UPLOAD_DISK_RESERVE_BYTES = 1024 * 1024 * 1024
 MAX_VOICE_UPLOAD_BYTES = 10 * 1024 * 1024
 
 _AUDIO_EXT_BY_MIME = {
@@ -2354,6 +2357,67 @@ class TurnHandler(BaseHTTPRequestHandler):
             self.send_error(400, "invalid json")
             return None
 
+    def _handle_upload(self, ws_ref: str, session: str) -> None:
+        """Store the raw request body as a file of the workspace.
+
+        The body goes to disk piece by piece, so size is only limited by the
+        space left. ``X-File-Name`` (percent-encoded) is required: no other
+        site can send it with the person's cookie.
+        """
+        from .workspaces import get_workspace
+
+        name = urllib.parse.unquote(self.headers.get("X-File-Name") or "").strip()
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = 0
+        if not name or length <= 0:
+            self.send_error(400, "X-File-Name and a non-empty body are required")
+            return
+        try:
+            if not valid_id(ws_ref):
+                raise KeyError(ws_ref)
+            ws = get_workspace(ws_ref)
+        except KeyError:
+            self.send_error(404, "unknown workspace")
+            return
+        try:
+            from runner.artifacts import ArtifactError, store_upload
+        except ImportError:
+            self.send_error(501, "this host cannot store uploads yet")
+            return
+
+        def pieces():
+            left = length
+            while left:
+                piece = self.rfile.read(min(1024 * 1024, left))
+                if not piece:
+                    raise ConnectionError("upload broke off")
+                _mark_request_body_read(self, len(piece))
+                left -= len(piece)
+                yield piece
+
+        try:
+            if shutil.disk_usage(ws.dir).free - length < UPLOAD_DISK_RESERVE_BYTES:
+                for _ in pieces():  # a browser reads the answer only after its body is taken
+                    pass
+                self._write_json({"ok": False, "error": "disk_full"}, 507)
+                return
+            ref = store_upload(
+                pieces(), ws=ws, name=name,
+                mime=self.headers.get("Content-Type") or "", session=session)
+        except ConnectionError:
+            self.close_connection = True
+            return
+        except (ArtifactError, OSError) as exc:
+            log.warning("upload not stored: %s", exc)
+            self._write_json({"ok": False, "error": "upload_failed"}, 500)
+            return
+        from .artifacts import sanitize_artifact_refs
+
+        self._write_json(
+            {"ok": True, "artifact": sanitize_artifact_refs(ws.id, [ref])[0]}, 201)
+
     def _write_json(self, payload: dict, status: int) -> None:
         if status == 401 and getattr(self, "_strict_legacy_bearer", False):
             try:
@@ -3035,6 +3099,15 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
 
         if self._gate_ws_member("POST", path, query_params):
+            return
+
+        parts = path.split("/")
+        if (len(parts) == 5 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "artifacts"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            self._handle_upload(parts[3], str(query_params.get("session") or "").strip())
             return
 
         if path == "/v1/auth/did/challenge":
@@ -5276,6 +5349,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                         raw_attachments,
                         config=self._cfg(),
                         workspace_id=ws.id if ws is not None else "",
+                        session=session,
                         notes=attachment_notes,
                     )
                 except AttachmentRejected:
@@ -5712,7 +5786,7 @@ class TurnHandler(BaseHTTPRequestHandler):
         # the full session set is also exposed top-level. Public metadata only
         # — never absolute host paths.
         try:
-            from .artifacts import list_workspace_artifacts
+            from .artifacts import is_upload, list_workspace_artifacts
 
             session_arts = list_workspace_artifacts(ws, session=sid)
         except Exception:  # noqa: BLE001 - artifact lookup is best-effort
@@ -5721,6 +5795,8 @@ class TurnHandler(BaseHTTPRequestHandler):
             by_run: dict[str, list] = {}
             runless: list = []
             for row in session_arts:
+                if is_upload(row):
+                    continue
                 run = str(row.get("run") or "")
                 (by_run.setdefault(run, []) if run else runless).append(row)
             for event in events:
@@ -6392,6 +6468,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                     raw_attachments,
                     config=self._cfg(),
                     workspace_id=params.workspace,
+                    session=params.session,
                     notes=attachment_notes,
                 )
             except AttachmentRejected:
