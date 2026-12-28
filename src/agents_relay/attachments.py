@@ -35,6 +35,7 @@ _MIRROR_SUFFIXES = frozenset({
     ".html", ".xml", ".yaml", ".yml", ".log",
 })
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+_UPLOAD_NAME_RE = re.compile(r"^art_[0-9a-f]{16}_")
 _ON = frozenset({"1", "true", "yes", "on"})
 _OFF = frozenset({"0", "false", "no", "off"})
 _MIME_EXT = {
@@ -142,6 +143,18 @@ def _note(notes: list[str] | None, text: str) -> None:
 
 def _save_b64(data: str, dest_dir: Path, *, mime: str = "", name: str = "") -> Path | None:
     """Decode a base64 upload from HTTP clients into the turn inbox."""
+    blob = _decoded(data)
+    if blob is None:
+        return None
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    ext = extension_for_mime(mime) or _kept_suffix(name)
+    stem = safe_filename(Path(name).stem) if name else "upload"
+    target = dest_dir / f"{stem}_{uuid.uuid4().hex[:6]}{ext}"
+    target.write_bytes(blob)
+    return target
+
+
+def _decoded(data: str) -> bytes | None:
     import base64
 
     if len(data) > _MAX_BYTES * 2:
@@ -152,14 +165,7 @@ def _save_b64(data: str, dest_dir: Path, *, mime: str = "", name: str = "") -> P
     except Exception:
         log.warning("attachment data is not base64")
         return None
-    if not blob or len(blob) > _MAX_BYTES:
-        return None
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    ext = extension_for_mime(mime) or _kept_suffix(name)
-    stem = safe_filename(Path(name).stem) if name else "upload"
-    target = dest_dir / f"{stem}_{uuid.uuid4().hex[:6]}{ext}"
-    target.write_bytes(blob)
-    return target
+    return blob if 0 < len(blob) <= _MAX_BYTES else None
 
 
 class _SkipAttachment(Exception):
@@ -258,6 +264,7 @@ def materialize_for_turn(
     *,
     config: RelayConfig | None,
     workspace_id: str = "",
+    session: str = "",
     notes: list[str] | None = None,
 ) -> list[str]:
     """Save request attachments into the turn workspace's relay inbox."""
@@ -266,15 +273,82 @@ def materialize_for_turn(
         from .turn import resolve_workspace_id
 
         ws = resolve_workspace_id(workspace_id)
-    if ws is not None:
-        dest = ws.relay_state / "inbox"
-        allowed = ws.relay_state
-    else:
+    if ws is None:
         from .state import inbox_dir
 
-        dest = inbox_dir(config)
-        allowed = allowed_attach_root(config)
-    return materialize_attachments(items, dest, allowed_root=allowed, notes=notes)
+        return materialize_attachments(
+            items, inbox_dir(config), allowed_root=allowed_attach_root(config), notes=notes)
+    dest = ws.relay_state / "inbox"
+    if not isinstance(items, list):
+        return materialize_attachments(items, dest, allowed_root=ws.relay_state, notes=notes)
+    paths: list[str] = []
+    for item in items:
+        staged = _workspace_file(item, ws, dest, session, notes)
+        if staged is None:
+            paths += materialize_attachments(
+                [item], dest, allowed_root=ws.relay_state, notes=notes)
+        elif staged:
+            paths.append(staged)
+    return paths
+
+
+def _workspace_file(
+    item: object, ws, dest: Path, session: str, notes: list[str] | None
+) -> str | None:
+    """Path of a sent file that the workspace keeps, under a name that carries
+    its id. "" when it was refused, None when the item is of another kind."""
+    if not isinstance(item, dict) or str(item.get("path") or "").strip():
+        return None
+    name = str(item.get("name") or "").strip()
+    artifact_id = str(item.get("artifact") or "").strip()
+    if artifact_id:
+        from .artifacts import ArtifactFetchError, workspace_file
+
+        label = safe_filename(name or artifact_id)
+        try:
+            source = workspace_file(ws, artifact_id, str(item.get("sha256") or ""))
+        except ArtifactFetchError as exc:
+            _note(notes, f"Attachment dropped: {label} could not be fetched ({exc}).")
+            return ""
+        if source is None:
+            _note(notes, f"Attachment dropped: {label} is not on this computer. Send it again.")
+            return ""
+        return str(_staged(source, dest, artifact_id, name))
+    raw = str(item.get("data") or "").strip()
+    try:
+        from runner.artifacts import ArtifactError, store_upload
+    except ImportError:
+        return None  # an older harness: the inbox copy below still works
+    blob = _decoded(raw) if raw else None
+    if blob is None:
+        return None
+    mime = str(item.get("mime") or "").split(";", 1)[0].strip().lower()
+    name = name or f"upload{extension_for_mime(mime)}"
+    try:
+        ref = store_upload([blob], ws=ws, name=name, mime=mime, session=session)
+    except (ArtifactError, OSError) as exc:
+        log.warning("upload not stored: %s", exc)
+        return None
+    return str(_staged(Path(ws.dir) / ref["rel_path"], dest, ref["id"], name))
+
+
+def _staged(source: Path, dest: Path, artifact_id: str, name: str) -> Path:
+    suffix = source.suffix or Path(name).suffix.lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,10}", suffix):
+        suffix = ""
+    target = dest / f"{artifact_id}_{safe_filename(Path(name).stem)}{suffix}"
+    dest.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        try:
+            os.link(source, target)
+        except OSError:
+            shutil.copyfile(source, target)
+    return target
+
+
+def _size_cap(path: Path) -> float:
+    """A file the workspace already keeps has no cap here."""
+    return float("inf") if _UPLOAD_NAME_RE.match(path.name) else _MAX_BYTES
 
 
 @dataclass(frozen=True)
@@ -476,9 +550,15 @@ def mirror_regular_file(src: Path, workdir: Path) -> Path | None:
     dest: Path | None = None
     try:
         info = os.fstat(src_fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_BYTES or info.st_size < 0:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _size_cap(src) or info.st_size < 0:
             return None
         dest = mirror_root / f"file_{uuid.uuid4().hex[:12]}{_kept_suffix(src.name)}"
+        if _UPLOAD_NAME_RE.match(src.name):
+            # The id leads the app back to the file, the name tells the model
+            # what it is.
+            dest = mirror_root / src.name
+            if dest.exists():
+                dest = mirror_root / f"{src.stem}_{uuid.uuid4().hex[:4]}{src.suffix}"
         try:
             dest.relative_to(mirror_root)
         except ValueError:
@@ -490,7 +570,7 @@ def mirror_regular_file(src: Path, workdir: Path) -> Path | None:
             if not block:
                 break
             copied += len(block)
-            if copied > _MAX_BYTES:
+            if copied > _size_cap(src):
                 raise OSError("attachment exceeds cap during copy")
             view = block
             while view:
@@ -691,7 +771,7 @@ def _unsafe_reason(src: Path) -> str:
         return "symlink refused"
     if not stat.S_ISREG(info.st_mode):
         return "not a regular file"
-    if info.st_size > _MAX_BYTES:
+    if info.st_size > _size_cap(src):
         return "file exceeds 20 MB"
     try:
         real = src.resolve(strict=True)
@@ -703,7 +783,7 @@ def _unsafe_reason(src: Path) -> str:
         return "file not found"
     if stat.S_ISLNK(real_info.st_mode) or not stat.S_ISREG(real_info.st_mode):
         return "not a regular file"
-    if real_info.st_size > _MAX_BYTES:
+    if real_info.st_size > _size_cap(src):
         return "file exceeds 20 MB"
     return ""
 

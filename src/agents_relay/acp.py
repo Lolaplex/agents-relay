@@ -1994,7 +1994,9 @@ def run_acp_turn(
         if message.startswith("/"):
             # An agent only reads a command at the very start.
             blocks.sort(key=lambda block: block.get("text") != message)
-        _record_acp_chat(trace_store, role="user", content=message, **trace_kwargs)
+        sent = "\n".join(
+            [message, *(f"[attach] {path}" for path in attachments if path)]).strip()
+        _record_acp_chat(trace_store, role="user", content=sent, **trace_kwargs)
         prompt_error = ""
         timed_out = False
         prompted = True

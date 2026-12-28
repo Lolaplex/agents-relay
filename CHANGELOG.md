@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Static files are read and gzipped once per file version and served from memory. Files with a content hash in their name are `immutable`, so a browser or CDN never asks for them again; everything else carries an `ETag` and answers `304`.
 
 ### Added
+- Files of any size (`POST /v1/workspaces/<ws>/artifacts`): the bytes go to disk in pieces instead of inside the message, only a nearly full disk refuses them. Files people send are kept in the workspace under their name, and external agents record them with the message.
 - External agents (`acp.py`): their slash commands are offered in the chat, a refused model or setting shows as a failed step instead of silently falling back, the cost of a turn is counted when the agent reports it, and in every chat they learn who they talk to.
 - `/v1/model` keeps a second model per person with `scope=helpers`, for work the chat hands out. Empty means the model of the chat.
 - A computer paired by its address in the local network is found again when that address changes (`relocate.py`). After a few failed connects the own network is searched; the paired computer proves itself with the key from pairing, bound to the address it was reached at, before anything is sent to it.

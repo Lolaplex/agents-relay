@@ -207,12 +207,30 @@ def resolve_workspace_artifact(ws, artifact_id: str):
                     status=422)
         return row, resolved
 
+    fetched = _fetch_verified(ws, artifact_id, sha)
+    return None if fetched is None else (row, fetched)
+
+
+def workspace_file(ws, artifact_id: str, sha256: str = "") -> Path | None:
+    """Local path of a file of this workspace, fetched from a peer if needed.
+
+    A turn can arrive before the synced index row of its file does. The
+    sender then names the digest, which is enough to ask for the bytes.
+    """
+    if not isinstance(artifact_id, str) or not ARTIFACT_ID_RE.match(artifact_id):
+        return None
+    found = resolve_workspace_artifact(ws, artifact_id)
+    if found is not None:
+        return found[1]
+    return _fetch_verified(ws, artifact_id, str(sha256 or "").strip().lower())
+
+
+def _fetch_verified(ws, artifact_id: str, sha: str) -> Path | None:
     # Indexed-but-absent bytes are the normal state on a non-producing
     # ws-share peer.  The host can register a content-addressed fetcher;
     # without one this remains an ordinary unknown/missing artifact.  With
     # one, transport and digest failures are loud named errors — never an
     # empty or substituted download.
-    sha = str(row.get("sha256") or "").strip().lower()
     if artifact_fetch_fn is None or not _SHA256_RE.fullmatch(sha):
         return None
     try:
@@ -245,7 +263,12 @@ def resolve_workspace_artifact(ws, artifact_id: str):
             "blob_digest_mismatch",
             f"artifact bytes digest mismatch: expected {sha}, got {actual}",
             status=422)
-    return row, fetched_path
+    return fetched_path
+
+
+def is_upload(row: dict) -> bool:
+    """A file a person sent. It belongs to their message, never to a reply."""
+    return row.get("module") == "upload"
 
 
 def list_workspace_artifacts(ws, *, session: str = "", run: str = "") -> list[dict]:
