@@ -16,9 +16,11 @@ from unittest.mock import patch
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
+from agents_relay import acp  # noqa: E402
 from agents_relay.acp import _mcp_inject_servers, run_acp_turn  # noqa: E402
 from agents_relay.acp_permissions import decide_permission, resolve_permission_mode  # noqa: E402
 from agents_relay.config import RelayConfig  # noqa: E402
+from agents_relay.turn import SIDEBAND_PREFIX  # noqa: E402
 
 FAKE_AGENT = r'''
 import json, os, sys
@@ -159,6 +161,78 @@ class TestAgentsTakeTurns(unittest.TestCase):
         old = json.loads(path.read_text(encoding="utf-8"))["agents"]["acp.a"]
         path.write_text(json.dumps({"acpSessionId": old["acpSessionId"]}), encoding="utf-8")
         self.assertEqual(self.say("acp.a", "second")[1], "session/load")
+
+
+RICH_AGENT = r'''
+import json, os, sys
+def out(**row): print(json.dumps({"jsonrpc": "2.0", **row}), flush=True)
+def update(**row): out(method="session/update", params={"sessionId": "s", "update": row})
+for line in sys.stdin:
+    m = json.loads(line); mid, method = m.get("id"), m.get("method")
+    if method == "initialize":
+        out(id=mid, result={"protocolVersion": 1, "agentCapabilities": {}})
+    elif method in ("session/new", "session/load"):
+        update(sessionUpdate="available_commands_update", availableCommands=[
+            {"name": "review", "description": "Look at the changes", "input": {"hint": "[branch]"}},
+            {"name": "two words"}, "broken"])
+        out(id=mid, result={"sessionId": "s"})
+    elif method == "session/set_config_option":
+        out(id=mid, error={"code": -32602, "message": "Invalid params", "data": "no such model"})
+    elif method == "session/prompt":
+        with open(os.environ["AGENT_LOG"], "a", encoding="utf-8") as fh:
+            fh.write(json.dumps([b["text"] for b in m["params"]["prompt"]]) + "\n")
+        total = 0.25 * len(open(os.environ["AGENT_LOG"], encoding="utf-8").readlines())
+        update(sessionUpdate="usage_update", used=10, size=100, cost={"amount": total, "currency": "USD"})
+        update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "done"})
+        out(id=mid, result={"stopReason": "end_turn", "usage": {"inputTokens": 9, "outputTokens": 1}})
+'''
+
+
+class TestWhatAnAgentReports(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        (self.home / "agent.py").write_text(RICH_AGENT, encoding="utf-8")
+        self.log = self.home / "log"
+        env = patch.dict(os.environ, {
+            "AGENT_LOG": str(self.log), "AGENTS_HOST_DIR": tmp.name,
+            "AGENTS_TRACES_DIR": str(self.home / "traces"), "AGENTS_CLOCK": "0"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.config = replace(RelayConfig.from_env(), state_dir=str(self.home))
+
+    def turn(self, message: str, **kw) -> list[dict]:
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(run_acp_turn(
+                agent_argv=[sys.executable, str(self.home / "agent.py")], message=message,
+                session="s1", provider="acp.rich", workdir=str(self.home), config=self.config, **kw), 0)
+        return [json.loads(line.split(SIDEBAND_PREFIX, 1)[1])
+                for line in err.getvalue().splitlines() if SIDEBAND_PREFIX in line]
+
+    def test_cost_is_the_one_of_the_turn_not_of_the_session(self):
+        for _ in range(2):
+            usage, = [row for row in self.turn("hi") if row["type"] == "usage"]
+            self.assertEqual((usage["est_cost_usd"], usage["tokens_in"]), (0.25, 9))
+
+    def test_a_refused_model_is_shown(self):
+        failed, = [row for row in self.turn("hi", model="nope") if row["type"] == "tool_end"]
+        self.assertFalse(failed["ok"])
+        self.assertIn("nope", failed["error"])
+        self.assertIn("no such model", failed["error"])
+
+    def test_commands_are_kept_for_the_chat_and_reach_the_agent_first(self):
+        path = acp.acp_models_cache_path("acp.rich")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"models": ["m1"], "ts": 1}), encoding="utf-8")
+        with patch("agents_relay.acp._host_note", return_value="RULES"):
+            self.turn("/review dev")
+        self.assertEqual(json.loads(self.log.read_text(encoding="utf-8")), ["/review dev", "RULES"])
+        kept = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(kept["models"], ["m1"])
+        self.assertEqual(kept["commands"], [
+            {"name": "review", "description": "Look at the changes", "hint": "[branch]"}])
 
 
 class TestPermissionModes(unittest.TestCase):
