@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import pickle
 import time
 from datetime import datetime
 from pathlib import Path
@@ -323,7 +324,40 @@ def _meta_for(conn, session_id: str, live: list[dict]) -> dict[str, Any]:
         session_id, _session_attrs(conn, session_id), live)
 
 
+_SESSIONS_SEEN: dict[str, tuple[tuple, bytes]] = {}
+
+
+def _store_stamp(db: Path) -> tuple:
+    """Changes with every write to the store, from whichever process."""
+    out: list = []
+    for path in (db, db.with_name(db.name + "-wal")):
+        try:
+            info = path.stat()
+            out.append((info.st_ino, info.st_size, info.st_mtime_ns))
+        except OSError:
+            out.append(None)
+    return tuple(out)
+
+
 def synced_sessions(ws) -> dict:
+    """``_read_sessions``, read again only after the store has changed.
+
+    The read covers every message of the workspace, so without this the chat
+    list gets slower with each message ever written.
+    """
+    db = Path(getattr(ws, "store_db", None) or Path(ws.dir) / "store.db")
+    # Taken before the read: a write in between only costs one more read.
+    stamp = _store_stamp(db)
+    seen = _SESSIONS_SEEN.get(str(db))
+    if seen is not None and seen[0] == stamp:
+        return pickle.loads(seen[1])
+    out = _read_sessions(ws)
+    if out["live"] or out["dead"]:  # an empty answer may be a failed read
+        _SESSIONS_SEEN[str(db)] = (stamp, pickle.dumps(out))
+    return out
+
+
+def _read_sessions(ws) -> dict:
     """All projected sessions: ``{"live": {sid: meta}, "dead": set}``.
 
     ``dead`` holds sessions whose msgs are all deleted OR whose
