@@ -217,6 +217,10 @@ def _ensure_workspace_origin(host: Host, ws: Workspace) -> None:
     """Backfill origin_host_id for older agents-workspace creates."""
     path = Path(getattr(ws, "workspace_file", Path(ws.dir) / "workspace.json"))
     meta = _read_json_object(path)
+    if not meta:
+        # Absent/unreadable meta: stamping a single-key dict would clobber
+        # (or mint) a broken workspace.json — never write past it.
+        return
     if str(meta.get("origin_host_id") or ""):
         return
     try:
