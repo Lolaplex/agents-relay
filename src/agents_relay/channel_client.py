@@ -28,6 +28,9 @@ log = logging.getLogger(__name__)
 
 _RECONNECT_MIN = 1.0
 _RECONNECT_MAX = 60.0
+# The local network is searched for the hub after 4 failed connects, then
+# about every quarter of an hour.
+_LOOK_AROUND_AT, _LOOK_AROUND_EVERY = 4, 15
 _CONTROL_KINDS = frozenset({
     "ack", "user:ack", "resync", "ws:revoke", "approval-res"})
 
@@ -1469,14 +1472,36 @@ class ChannelClient:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _look_around(self) -> bool:
+        """Follow a hub of the local network to its new address."""
+        from .relocate import find_moved_hub
+
+        try:
+            found = find_moved_hub(self.hub_url, self.hub_did, self.device_id)
+            if not found:
+                return False
+            with _HUBS_LOCK:
+                rows = _load_hubs()
+                if self.hub_id not in rows:
+                    return False
+                rows[self.hub_id]["hub_url"] = found
+                _store_hubs(rows)
+        except Exception as exc:  # noqa: BLE001 - the next round tries again
+            log.warning("looking for the paired computer failed: %s", exc)
+            return False
+        self.hub_url = found
+        return True
+
     def run_forever(self) -> None:
         sender = threading.Thread(target=self._sender, daemon=True)
         sender.start()
         threading.Thread(target=self._sync_sender, daemon=True).start()
         backoff = _RECONNECT_MIN
+        unreachable = 0
         while not self._stop.is_set():
             try:
                 for msg in self._read_stream():
+                    unreachable = 0
                     kind = msg.get("kind")
                     seq = int(msg.get("seq") or 0)
                     if seq:
@@ -1531,6 +1556,7 @@ class ChannelClient:
                     self._mark_revoked()
                     break
                 log.warning("channel disconnected: %s", exc)
+                unreachable = 0
             except (http.client.IncompleteRead,
                     http.client.RemoteDisconnected,
                     http.client.BadStatusLine,
@@ -1538,6 +1564,9 @@ class ChannelClient:
                 log.exception("channel stream error — reconnecting: %s", exc)
             except (urllib.error.URLError, OSError, TimeoutError) as exc:
                 log.warning("channel disconnected: %s", exc)
+                unreachable += 1
+                if unreachable % _LOOK_AROUND_EVERY == _LOOK_AROUND_AT and self._look_around():
+                    backoff = _RECONNECT_MIN
             except Exception as exc:  # noqa: BLE001 - the channel must never die permanently
                 log.exception("channel stream error — reconnecting: %s", exc)
             if self._stop.is_set():
