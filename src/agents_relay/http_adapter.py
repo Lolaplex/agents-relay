@@ -4666,6 +4666,8 @@ class TurnHandler(BaseHTTPRequestHandler):
                 ProviderError,
                 clear_session_pick,
                 clear_user_pick,
+                helper_key,
+                helper_pick,
                 resolve_pick_user,
                 set_session_pick,
                 set_user_pick,
@@ -4674,8 +4676,8 @@ class TurnHandler(BaseHTTPRequestHandler):
             session = str(body.get("session") or query_params.get("session") or "").strip()
             persona = str(body.get("persona") or query_params.get("persona") or "").strip()
             requested_scope = str(body.get("scope") or query_params.get("scope") or "").strip().lower()
-            if requested_scope and requested_scope not in {"session", "persona", "workspace", "user"}:
-                self.send_error(400, "scope must be session, persona, workspace, or user")
+            if requested_scope and requested_scope not in {"session", "persona", "workspace", "user", "helpers"}:
+                self.send_error(400, "scope must be session, persona, workspace, user, or helpers")
                 return
             if requested_scope == "session" and not session:
                 self.send_error(400, "scope=session requires session")
@@ -4706,6 +4708,8 @@ class TurnHandler(BaseHTTPRequestHandler):
                         create_persona(ws, persona, {"provider": "", "model": ""})
                     elif scope == "user":
                         clear_user_pick(user)
+                    elif scope == "helpers":
+                        clear_user_pick(helper_key(user))
                     elif requested_scope == "workspace":
                         clear(workspace=ws)
                     else:
@@ -4730,7 +4734,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                     # publish one person's execution pick into shared workspace
                     # config; its exact/recency rows are the durable state.
                     user_supplied = bool(str(body.get("user") or query_params.get("user") or "").strip())
-                    if user_supplied or requested_scope in {"session", "persona", "user"}:
+                    if user_supplied or requested_scope in {"session", "persona", "user", "helpers"}:
                         from runner.providers import find_provider
 
                         if find_provider(provider) is None:
@@ -4753,6 +4757,8 @@ class TurnHandler(BaseHTTPRequestHandler):
                             create_persona(ws, persona, {"provider": provider, "model": model})
                         elif scope == "user":
                             set_user_pick(user, provider, model, **pick_kwargs)
+                        elif scope == "helpers":
+                            set_user_pick(helper_key(user), provider, model, **pick_kwargs)
                         elif scope == "workspace":
                             use(provider, model, workspace=ws)
                     elif session:
@@ -4769,7 +4775,8 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(500, f"model switch failed: {exc}")
                 return
             try:
-                out = _resolved_model_pick(self._cfg(), ws, session, user, persona=persona)
+                out = (helper_pick(user) if scope == "helpers"
+                       else _resolved_model_pick(self._cfg(), ws, session, user, persona=persona))
             except Exception as exc:
                 self.send_error(500, f"model switch failed: {exc}")
                 return
@@ -6961,8 +6968,8 @@ class TurnHandler(BaseHTTPRequestHandler):
                 session = str(query_params.get("session") or "").strip()
                 persona = str(query_params.get("persona") or "").strip()
                 scope = str(query_params.get("scope") or "").strip().lower()
-                if scope and scope not in {"session", "persona", "workspace", "user"}:
-                    self.send_error(400, "scope must be session, persona, workspace, or user")
+                if scope and scope not in {"session", "persona", "workspace", "user", "helpers"}:
+                    self.send_error(400, "scope must be session, persona, workspace, user, or helpers")
                     return
                 if scope == "session" and not session:
                     self.send_error(400, "scope=session requires session")
@@ -6970,14 +6977,15 @@ class TurnHandler(BaseHTTPRequestHandler):
                 if scope == "persona" and not persona:
                     self.send_error(400, "scope=persona requires persona")
                     return
-                from .providers_api import ProviderError, provider_rows, resolve_pick_user
+                from .providers_api import ProviderError, helper_pick, provider_rows, resolve_pick_user
 
                 try:
                     user = resolve_pick_user(str(query_params.get("user") or ""))
                 except ProviderError as exc:
                     self.send_error(exc.status, exc.message)
                     return
-                pick = _resolved_model_pick(self._cfg(), ws, session, user, persona=persona)
+                pick = (helper_pick(user) if scope == "helpers"
+                        else _resolved_model_pick(self._cfg(), ws, session, user, persona=persona))
                 rows = provider_rows(
                     self._cfg(),
                     refresh=str(query_params.get("refresh") or "") == "1")

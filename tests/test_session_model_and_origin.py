@@ -200,3 +200,28 @@ def test_session_listing_includes_origin_channel_and_title():
     listed = next(item for item in list_sessions(ws, include_empty=True) if item["id"] == row["id"])
     assert listed["origin_channel"] == "telegram"
     assert listed["title"] == "Origin check"
+
+
+def test_model_for_helpers_is_kept_apart_from_the_chat():
+    _ws()
+    server, thread = _server(_cfg())
+    helpers = {"scope": "helpers"}
+    try:
+        assert _request(server, "GET", "/v1/model?scope=helpers")[1]["provider"] == ""
+        _request(server, "POST", "/v1/model", {"provider": "echo", "model": "lead", "scope": "user"})
+        status, saved = _request(server, "POST", "/v1/model", {
+            "provider": "echo", "model": "small", "options": {"reasoning": "low"}, **helpers})
+        assert status == 200 and (saved["model"], saved["scope"]) == ("small", "helpers")
+        found = _request(server, "GET", "/v1/model?scope=helpers")[1]
+        assert (found["model"], found["options"]) == ("small", {"reasoning": "low"})
+        assert _request(server, "GET", "/v1/model?scope=user")[1]["model"] == "lead"
+        status, kept = _request(server, "POST", "/v1/model", {
+            "provider": "echo", "model": "small", **helpers})
+        assert kept["options"] == {"reasoning": "low"}, "a client without options keeps them"
+        cleared = _request(server, "POST", "/v1/model", {"clear": True, **helpers})[1]
+        assert (cleared["provider"], cleared["scope"]) == ("", "helpers")
+        assert _request(server, "GET", "/v1/model?scope=user")[1]["model"] == "lead"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
