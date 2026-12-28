@@ -3812,7 +3812,13 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self._write_json(
                     {"ok": False, "error": "unknown device"}, 404)
                 return
-            self._write_json({"ok": True, **mint_nonce(device_id)}, 200)
+            out = {"ok": True, **mint_nonce(device_id)}
+            locate = str(body.get("locate") or "")
+            if 16 <= len(locate) <= 128:
+                from .relocate import prove_address
+
+                out.update(prove_address(locate, self.connection))
+            self._write_json(out, 200)
             return
         if path == "/v1/hub/send":
             # Upstream batch from a connected device (agents-relay#40).

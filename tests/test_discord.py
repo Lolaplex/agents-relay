@@ -1124,7 +1124,7 @@ class TestDiscordGateway(unittest.TestCase):
 class TestDiscordFailClosedRegression(unittest.TestCase):
     """P0: room membership refinement must never bypass the platform user gate."""
 
-    def test_guild_room_non_allowlisted_user_denied_without_known_as(self):
+    def test_stranger_outside_the_open_channels_is_denied_without_known_as(self):
         import tempfile
         from pathlib import Path
 
@@ -1132,17 +1132,19 @@ class TestDiscordFailClosedRegression(unittest.TestCase):
         from agents_relay.discord_adapter import dispatch_message
         from agents_relay.jobs import JobRegistry
 
-        calls = []
+        registry, submitted = JobRegistry(), []
+        submit = registry.submit
+        registry.submit = lambda *a, **kw: submitted.append(a) or submit(*a, **kw)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"AGENTS_HOST_DIR": str(Path(tmp) / "host")}, clear=False):
             Host(dir=Path(tmp) / "host").create("demo")
             dispatch_message(
-                _message("<@999> hi", author_id="99"),
+                _message("<@999> hi", author_id="99", channel_id="555"),
                 config=_cfg(discord_allowed_user_ids=(42,)),
-                on_turn=lambda **kw: calls.append(kw) or _result(),
-                registry=JobRegistry(),
+                on_turn=lambda **_kw: _result(),
+                registry=registry,
                 bot_user_id=999,
             )
-        self.assertEqual(calls, [])
+        self.assertEqual(len(submitted), 0)
 
     def test_known_as_member_retains_room_access_but_outsider_fails_closed(self):
         from agents_workspace import Host
@@ -1155,9 +1157,10 @@ class TestDiscordFailClosedRegression(unittest.TestCase):
             {"id": "u_member", "role": "member", "known_as": [{"provider": "discord", "subject": "99"}]},
         ])
         io = DiscordIoCapture()
-        registry = JobRegistry()
+        registry, submitted = JobRegistry(), []
+        submit = registry.submit
+        registry.submit = lambda *a, **kw: submitted.append(a) or submit(*a, **kw)
         done = threading.Event()
-        calls = []
         with io.patch():
             dispatch_message(
                 _message("<@999> hi", author_id="99"),
@@ -1167,15 +1170,16 @@ class TestDiscordFailClosedRegression(unittest.TestCase):
                 bot_user_id=999,
             )
             self.assertTrue(done.wait(2), "known_as-bound member should retain room chat access")
+            started = len(submitted)
             dispatch_message(
-                _message("<@999> hi", author_id="100"),
+                _message("<@999> hi", author_id="100", channel_id="555"),
                 config=_cfg(discord_allowed_user_ids=(42,)),
-                on_turn=lambda **kw: calls.append(kw) or _result(),
+                on_turn=lambda **_kw: _result(),
                 registry=registry,
                 bot_user_id=999,
             )
+            self.assertEqual(len(submitted), started)
         registry.shutdown()
-        self.assertEqual(calls, [])
 
     def test_slash_control_commands_deny_non_allowlisted_user_in_guild_and_dm(self):
         import tempfile
