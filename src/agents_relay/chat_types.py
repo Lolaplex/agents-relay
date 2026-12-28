@@ -90,6 +90,9 @@ class ChatActor:
     server_nick: str = ""
     user_id: str = ""
     did: str = ""
+    # The person whose memory and profile belong to the turn. Set by the
+    # relay only, never taken from a message.
+    uid: str = ""
 
     def to_dict(self) -> dict[str, str]:
         out = {
@@ -97,7 +100,7 @@ class ChatActor:
             "provider": self.provider.lower(),
             "subject": str(self.subject),
         }
-        for key in ("username", "display_name", "server_nick", "user_id", "did"):
+        for key in ("username", "display_name", "server_nick", "user_id", "did", "uid"):
             value = str(getattr(self, key) or "")
             if value:
                 out[key] = value
@@ -114,6 +117,7 @@ class ChatActor:
             server_nick=str(data.get("server_nick") or ""),
             user_id=str(data.get("user_id") or ""),
             did=str(data.get("did") or ""),
+            uid=str(data.get("uid") or ""),
         )
 
 

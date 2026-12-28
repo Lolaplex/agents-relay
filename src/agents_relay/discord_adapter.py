@@ -30,7 +30,7 @@ from .approvals import (
     wait_for_decision,
 )
 from .attachments import MAX_ATTACHMENT_BYTES, apply_notes, read_capped, safe_filename
-from .chat_auth import ChatAccess, access_for_actor, actor_with_member
+from .chat_auth import ChatAccess, access_for_actor, actor_with_member, sole_person
 from .chat_control import jobs_text, parse_control_command
 from .chat_feedback import reaction_target
 from .chat_types import ChatActor, ConversationRef, actor_display
@@ -245,7 +245,7 @@ def _message_access(
         legacy_dm_allowed=legacy_dm,
         platform_user_allowed=platform_user_allowed,
     )
-    return actor_with_member(actor, access), access
+    return actor_with_member(actor, access, owner=sole_person(config.discord_allowed_user_ids)), access
 
 
 def _api_request(
@@ -1617,7 +1617,7 @@ def _approval_access(interaction: dict, config: RelayConfig, record: dict) -> tu
         legacy_dm_allowed=legacy_dm,
         platform_user_allowed=platform_user_allowed,
     )
-    return actor_with_member(actor, access), access
+    return actor_with_member(actor, access, owner=sole_person(config.discord_allowed_user_ids)), access
 
 
 def conversation_from_interaction(interaction: dict) -> ConversationRef:
@@ -1670,7 +1670,7 @@ def _interaction_access(
         legacy_dm_allowed=legacy_dm,
         platform_user_allowed=platform_user_allowed,
     )
-    return actor_with_member(actor, access), access
+    return actor_with_member(actor, access, owner=sole_person(config.discord_allowed_user_ids)), access
 
 
 def handle_application_command(

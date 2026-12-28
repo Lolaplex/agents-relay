@@ -497,6 +497,61 @@ class TestStrictRoomAuthorization(unittest.TestCase):
 
 
 
+class TestOwnerInPrivateChat(unittest.TestCase):
+    """The only allowed account writes as the owner, a second one does not."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name) / "host"
+        env = patch.dict(os.environ, {
+            "AGENTS_HOST_DIR": str(root), "AGENTS_WORKSPACE": "demo",
+            "AGENTS_USERS_FILE": str(root / "users.json")})
+        env.start()
+        self.addCleanup(env.stop)
+        from agents_traces.identity import IdentityStore
+        from agents_workspace import Host
+
+        host = Host(dir=root)
+        host.create("demo")
+        store = IdentityStore()
+        self.owner = store.resolve(channel="web", user="me", new_session=True).user.id
+        host.set_owner_user(self.owner)
+        self.before = store.resolve(channel="telegram", user="42", new_session=True).user.id
+        self.assertNotEqual(self.before, self.owner)
+
+    def _telegram(self, allowed, sender=42):
+        from agents_relay.telegram_adapter import _message_access
+
+        message = {"chat": {"id": sender, "type": "private"}, "from": {"id": sender}, "text": "hi"}
+        return _message_access(message, _cfg(telegram_allowed_chat_ids=allowed), f"telegram:dm:{sender}", False)
+
+    def test_telegram_and_web_are_one_person(self):
+        from agents_traces.identity import IdentityStore
+
+        actor, access = self._telegram((42, -100200))
+        self.assertTrue(access.can_chat)
+        self.assertEqual(actor.user_id, self.owner)
+        from agents_workspace import Host
+        from agents_workspace.actorplane import resolve_actor_plane_uid
+
+        ws = Host.from_env().workspace("demo")
+        self.assertEqual(resolve_actor_plane_uid(ws, actor.to_dict()), self.owner)
+        self.assertEqual(IdentityStore().find_by_alias("telegram:42").id, self.owner)
+
+    def test_with_two_people_allowed_nobody_is_the_owner(self):
+        for sender in (42, 43):
+            self.assertEqual(self._telegram((42, 43), sender)[0].user_id, "")
+
+    def test_discord_and_web_are_one_person_only_in_private(self):
+        from agents_relay.discord_adapter import _message_access
+
+        cfg = _cfg(discord_allowed_user_ids=(42,))
+        message = {"channel_id": "9", "author": {"id": "42", "username": "x"}, "content": "hi"}
+        self.assertEqual(_message_access(message, cfg, "discord:dm:9", False)[0].user_id, self.owner)
+        self.assertEqual(_message_access(dict(message, guild_id="7"), cfg, "discord:7:9", True)[0].user_id, "")
+
+
 class TestTraceSyncScopePropagation(unittest.TestCase):
     def test_prepare_loop_sets_scope_by_workspace_policy_and_room_mode(self):
         from agents_workspace import Host
