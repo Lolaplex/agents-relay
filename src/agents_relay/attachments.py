@@ -278,6 +278,15 @@ def materialize_for_turn(
 
         return materialize_attachments(
             items, inbox_dir(config), allowed_root=allowed_attach_root(config), notes=notes)
+    from .temporary import is_temporary
+
+    if is_temporary(session):
+        from agents_workspace import temporary
+
+        # Only in the folder of the chat, never in the store of the workspace.
+        return materialize_attachments(
+            items, temporary.folder(ws, session) / "inbox",
+            allowed_root=ws.relay_state, notes=notes)
     dest = ws.relay_state / "inbox"
     if not isinstance(items, list):
         return materialize_attachments(items, dest, allowed_root=ws.relay_state, notes=notes)

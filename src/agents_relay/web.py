@@ -936,6 +936,12 @@ def handle_chat_stream(
         handler._write_json({"ok": False, "error": directive_error}, 400)  # type: ignore[attr-defined]
         return False
     text = str(body.get("text") or "").strip()
+    from .temporary import refusal
+
+    refused = refusal(body.get("session"))
+    if refused:
+        handler._write_json({"ok": False, "error": refused}, 400)  # type: ignore[attr-defined]
+        return False
     raw_attachments = body.get("attachments")
     if not text and not raw_attachments:
         handler._write_json({"ok": False, "error": "text is required"}, 400)  # type: ignore[attr-defined]
@@ -1618,6 +1624,23 @@ def _follow_entry(
 _KEEPALIVE_WAIT_SEC = 12.0
 _DETACHED_POLL_SEC = 0.5
 _DETACHED_ORPHAN_GRACE_SEC = 2.0
+
+
+def stop_session(workspace: str, session: str, *, wait_sec: float = 10.0) -> None:
+    """Cancel the runs of one chat and wait until they no longer write."""
+    with _ACTIVE_LOCK:
+        entries = [
+            entry for entry in _ACTIVE.values()
+            if (entry.get("meta") or {}).get("session") == session
+            and (entry.get("meta") or {}).get("workspace") in ("", workspace)
+        ]
+    for entry in entries:
+        entry["cancel"].set()
+    deadline = time.monotonic() + wait_sec
+    for entry in entries:
+        with entry["cond"]:
+            while not entry.get("done") and time.monotonic() < deadline:
+                entry["cond"].wait(0.2)
 
 
 def handle_chat_stop(handler: BaseHTTPRequestHandler, body: dict) -> None:

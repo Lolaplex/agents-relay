@@ -17,6 +17,7 @@ from agents_workspace.workspace import _valid_id
 
 from .read_cache import relay_read_cache
 from .storeproj import _clip_preview, _timestamp_ms
+from .temporary import traces_dir
 
 
 log = logging.getLogger("agents_relay.workspaces")
@@ -1303,7 +1304,7 @@ def _trace_message_preview(ws: Workspace, session_id: str) -> tuple[str, str, st
         return None
     latest: tuple[str, str, str] | None = None
     try:
-        for e in TraceStore(ws.traces).iter_events(session_id=session_id):
+        for e in TraceStore(traces_dir(ws, session_id)).iter_events(session_id=session_id):
             if e.type != "message":
                 continue
             md = e.metadata or {}

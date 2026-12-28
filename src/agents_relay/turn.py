@@ -661,6 +661,9 @@ def prepare_loop(params: TurnParams, config: RelayConfig) -> tuple[TurnParams, l
         extra["AGENTS_STEER_FILE"] = params.steer_file
     if prepared.allow_root:
         extra["AGENTS_WORKDIR_ALLOW"] = prepared.allow_root
+    from .temporary import child_env
+
+    extra.update(child_env(params.workspace, params.session, prepared.paths))
     updated = replace(
         params,
         attachments=prepared.paths,
@@ -869,7 +872,9 @@ def _approval_binding_kwargs(params: TurnParams) -> dict[str, str]:
 
 def _emit_session_changed_event(session: str, workspace: str = "", persona: str = "") -> None:
     """Completion event for runner.loop and foreign-ACP loop turns."""
-    if not session:
+    from .temporary import is_temporary
+
+    if not session or is_temporary(session):
         return
     try:
         from .events import emit_event
@@ -885,8 +890,10 @@ def _emit_session_changed_event(session: str, workspace: str = "", persona: str 
 
 def _stamp_session_uid(workspace: str, session: str, user_id: str) -> None:
     """Persist canonical actor uid ownership for a continuum turn."""
+    from .temporary import is_temporary
+
     uid = str(user_id or "").strip()
-    if not uid or not session:
+    if not uid or not session or is_temporary(session):
         return
     try:
         from .workspaces import stamp_session_uid
