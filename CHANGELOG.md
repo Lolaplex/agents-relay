@@ -49,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The minimum `agents-wire` version is now `0.2.0` so signed workspace grant wire contracts are available to installations.
 
 ### Fixed
+- A private Telegram or Discord chat with the only allowed account is the owner of the host (`chat_auth.py`): same person, memory and profile as in the app. Before it ran as a stranger without memory. With two accounts allowed nobody is taken for the owner; link them with `known_as`.
 - A prompt sent on to another computer is no longer refused with `dispatch_auth_failed`: the handler keeps the received bytes (`received_body`), so the host checks the signature against them and not against the body the route has added the user to.
 - Word, Excel and PowerPoint files keep their name ending and reach the workspace, so the model can read them. They used to arrive as `.bin` (`attachments.py`).
 - A device no longer throws away a connection it has just opened, and a forced reconnect cannot hang (`channel_client.py`): the hub's "not connected" from a moment earlier was taken for a dead stream, and closing the socket from another thread could leave the reader waiting for up to 90 seconds without receiving anything.

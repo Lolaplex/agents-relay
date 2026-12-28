@@ -31,7 +31,7 @@ from .approvals import (
     wait_for_decision,
 )
 from .attachments import MAX_ATTACHMENT_BYTES, read_capped, safe_filename
-from .chat_auth import ChatAccess, access_for_actor, actor_with_member
+from .chat_auth import ChatAccess, access_for_actor, actor_with_member, sole_person
 from .chat_control import jobs_text as _jobs_text
 from .chat_control import parse_control_command, parse_telegram_control_command
 from .chat_feedback import reaction_target
@@ -236,7 +236,7 @@ def _message_access(message: dict, config: RelayConfig, pref_key: str, room_mode
         legacy_dm_allowed=legacy_dm,
         platform_user_allowed=platform_user_allowed,
     )
-    return actor_with_member(actor, access), access
+    return actor_with_member(actor, access, owner=sole_person(config.telegram_allowed_chat_ids)), access
 
 
 def _approval_access(callback: dict, config: RelayConfig, record: dict, room_mode: bool) -> tuple[ChatActor, ChatAccess]:
@@ -258,7 +258,7 @@ def _approval_access(callback: dict, config: RelayConfig, record: dict, room_mod
     if ws is None:
         return actor, ChatAccess(actor=actor, room_mode=room_mode, legacy_dm_fallback=legacy_dm)
     access = access_for_actor(ws, actor, room_mode=room_mode, legacy_dm_allowed=legacy_dm)
-    return actor_with_member(actor, access), access
+    return actor_with_member(actor, access, owner=sole_person(config.telegram_allowed_chat_ids)), access
 
 
 def _target_matches_telegram_chat(target: str, chat_id: int, message: dict | None = None) -> bool:

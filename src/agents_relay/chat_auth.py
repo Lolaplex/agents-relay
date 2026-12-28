@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
 from .chat_types import ChatActor
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -132,9 +135,46 @@ def access_for_actor(
     )
 
 
-def actor_with_member(actor: ChatActor, access: ChatAccess) -> ChatActor:
-    """Attach canonical workspace member identity when known."""
-    if not access.member_id or actor.user_id == access.member_id:
+def sole_person(allowed) -> str:
+    """The one private account on an allowlist, else empty.
+
+    Groups have negative ids on Telegram. With two people on the list nobody
+    is taken for the owner: that needs an explicit ``known_as``.
+    """
+    people = [int(item) for item in allowed or () if int(item) > 0]
+    return str(people[0]) if len(people) == 1 else ""
+
+
+def _owner_id(actor: ChatActor) -> str:
+    """The owner of this host, with the channel handle moved to them."""
+    try:
+        from agents_traces.identity import IdentityStore, alias_id
+        from agents_workspace import Host
+
+        owner = Host.from_env().owner_user_id(create=False)
+        if not owner:
+            return ""
+        store = IdentityStore()
+        alias = alias_id(actor.provider, actor.subject)
+        known = store.find_by_alias(alias)
+        if store.get_user(owner) and (known is None or known.id != owner):
+            store.bind_alias(owner, alias)
+        return owner
+    except Exception:  # noqa: BLE001 - the chat still works without it
+        log.warning("owner of this host could not be resolved", exc_info=True)
+        return ""
+
+
+def actor_with_member(actor: ChatActor, access: ChatAccess, *, owner: str = "") -> ChatActor:
+    """Attach the canonical person when known.
+
+    ``owner`` is the account of ``sole_person``: in its private chat the
+    owner of this host is writing, the same person as in the app.
+    """
+    person, uid = access.member_id, actor.uid
+    if not person and access.legacy_dm_fallback and owner and str(actor.subject) == owner:
+        person = uid = _owner_id(actor)
+    if not person or actor.user_id == person:
         return actor
     return ChatActor(
         kind=actor.kind,
@@ -143,6 +183,7 @@ def actor_with_member(actor: ChatActor, access: ChatAccess) -> ChatActor:
         username=actor.username,
         display_name=actor.display_name,
         server_nick=actor.server_nick,
-        user_id=access.member_id,
+        user_id=person,
         did=actor.did,
+        uid=uid,
     )
