@@ -529,5 +529,157 @@ class TestTraceSyncScopePropagation(unittest.TestCase):
             )
         self.assertEqual(extra["AGENTS_TRACE_SYNC_SCOPE"], "none")
 
+
+class TestFirstContactMemberClaims(unittest.TestCase):
+    """Channel adapters author members.json: an authorized first contact
+    provisions the member row and its known_as binding once."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.env = patch.dict(
+            os.environ, {"AGENTS_HOST_DIR": str(root / "host"), "AGENTS_WORKSPACE": "demo"}
+        )
+        self.env.start()
+        from agents_workspace import Host
+
+        self.host = Host(dir=root / "host")
+        self.ws = self.host.create("demo")
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def _actor(self, provider="telegram", subject="999", **kw):
+        from agents_relay.chat_types import ChatActor
+
+        return ChatActor(kind="user", provider=provider, subject=subject, **kw)
+
+    def test_authorized_first_contact_provisions_member_and_binding(self):
+        from agents_relay.chat_auth import access_for_actor
+        from agents_workspace.members import read_members
+
+        actor = self._actor(
+            username="newguy", display_name="New Guy", server_nick="NG"
+        )
+        access = access_for_actor(
+            self.ws,
+            actor,
+            room_mode=False,
+            legacy_dm_allowed=True,
+            platform_user_allowed=True,
+        )
+        self.assertTrue(access.can_chat)
+        self.assertTrue(access.member_id)
+        self.assertTrue(access.member_id.startswith("u_"))
+        members = read_members(self.ws)
+        self.assertEqual(len(members), 1)
+        row = members[0]
+        self.assertEqual(row["id"], access.member_id)
+        self.assertEqual(row["user_id"], access.member_id)
+        (binding,) = row["known_as"]
+        self.assertEqual(binding["provider"], "telegram")
+        self.assertEqual(binding["subject"], "999")
+        self.assertEqual(binding["username"], "newguy")
+        self.assertEqual(binding["display_name"], "New Guy")
+        self.assertEqual(binding["server_nick"], "NG")
+        self.assertEqual(binding["proof"], "channel-first-contact")
+        self.assertTrue(binding["valid_from"])
+
+    def test_member_id_is_the_identity_plane_uid(self):
+        from agents_relay.chat_auth import access_for_actor
+        from agents_traces.identity import IdentityStore
+
+        access = access_for_actor(
+            self.ws,
+            self._actor(),
+            room_mode=False,
+            legacy_dm_allowed=True,
+            platform_user_allowed=True,
+        )
+        resolved = IdentityStore(workspace=self.ws).resolve(
+            channel="telegram", user="999"
+        )
+        self.assertEqual(access.member_id, resolved.user.id)
+
+    def test_first_user_seen_becomes_owner_later_contacts_member(self):
+        from agents_relay.chat_auth import access_for_actor
+        from agents_workspace.members import member_role
+
+        first = access_for_actor(
+            self.ws,
+            self._actor(),
+            room_mode=False,
+            legacy_dm_allowed=True,
+            platform_user_allowed=True,
+        )
+        second = access_for_actor(
+            self.ws,
+            self._actor(subject="555"),
+            room_mode=True,
+            room_open=True,
+        )
+        self.assertEqual(member_role(self.ws, first.member_id), "owner")
+        self.assertEqual(member_role(self.ws, second.member_id), "member")
+        self.assertTrue(second.can_chat)
+        self.assertFalse(second.can_approve)
+
+    def test_denied_actor_mints_nothing(self):
+        from agents_relay.chat_auth import access_for_actor
+        from agents_workspace.members import read_members
+
+        access = access_for_actor(
+            self.ws,
+            self._actor(),
+            room_mode=True,
+            room_open=False,
+            platform_user_allowed=False,
+        )
+        self.assertFalse(access.can_chat)
+        self.assertEqual(read_members(self.ws), [])
+        self.assertFalse(self.ws.members.is_file())
+
+    def test_second_contact_reuses_binding_without_duplicating(self):
+        from agents_relay.chat_auth import access_for_actor
+        from agents_workspace.members import read_members
+
+        actor = self._actor()
+        first = access_for_actor(
+            self.ws, actor, room_mode=False, legacy_dm_allowed=True,
+            platform_user_allowed=True,
+        )
+        second = access_for_actor(
+            self.ws, actor, room_mode=False, legacy_dm_allowed=True,
+            platform_user_allowed=True,
+        )
+        self.assertEqual(first.member_id, second.member_id)
+        members = read_members(self.ws)
+        self.assertEqual(len(members), 1)
+        self.assertEqual(len(members[0]["known_as"]), 1)
+        self.assertEqual(second.matched_known_as["subject"], "999")
+
+    def test_same_person_second_channel_binds_existing_member(self):
+        """A second (provider, subject) on the same uid folds into the row."""
+        from agents_relay.chat_auth import access_for_actor
+        from agents_traces.identity import IdentityStore
+        from agents_workspace.members import read_members
+
+        tg = access_for_actor(
+            self.ws, self._actor(), room_mode=False,
+            legacy_dm_allowed=True, platform_user_allowed=True,
+        )
+        # Same host identity behind a second channel alias.
+        store = IdentityStore(workspace=self.ws)
+        store.resolve(channel="discord", user="42", user_id=tg.member_id)
+        dc = access_for_actor(
+            self.ws, self._actor(provider="discord", subject="42"),
+            room_mode=False, platform_user_allowed=True,
+        )
+        self.assertEqual(dc.member_id, tg.member_id)
+        (row,) = read_members(self.ws)
+        providers = {b["provider"] for b in row["known_as"]}
+        self.assertEqual(providers, {"telegram", "discord"})
+
+
 if __name__ == "__main__":
     unittest.main()
