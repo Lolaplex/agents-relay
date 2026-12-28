@@ -980,7 +980,7 @@ def _acp_probe_defaults() -> dict[str, Any]:
         "mode": "", "modes": [],
         "thought_level": "", "thought_levels": [],
         "speed": "", "speeds": [],
-        "config_options": [],
+        "config_options": [], "commands": [],
         "auth_methods": [], "auth_required": False,
     }
 
@@ -991,7 +991,7 @@ def _normalize_acp_probe(data: dict[str, Any]) -> dict[str, Any]:
     if isinstance(data, dict):
         out.update(data)
     for key in ("models", "modes", "thought_levels", "speeds",
-                "config_options", "auth_methods"):
+                "config_options", "commands", "auth_methods"):
         if not isinstance(out.get(key), list):
             out[key] = []
     for key in ("model", "mode", "thought_level", "speed"):
@@ -1084,9 +1084,7 @@ def _prepare_turn(args: list[str]) -> None:
 
 
 def _host_note(persona: str = "") -> str:
-    """Rules for this turn, or ``""`` when the host set no mode."""
-    if not os.environ.get("AGENTS_ORCHESTRATOR_MODE", "").strip():
-        return ""
+    """Who the agent talks to and the rules of this turn, or ``""``."""
     try:
         from runner.orchestrator import external_note
     except ImportError:
@@ -1249,6 +1247,8 @@ def acp_agent_info(
         data = _normalize_acp_probe(probe_acp_agent(
             shlex.split(cmd, posix=(os.name != "nt")), provider=provider
         ))
+        # Agents name their commands during a session, not to a short probe.
+        data["commands"] = data["commands"] or cached.get("commands") or []
         data["ts"] = time.time()
         if "error" not in data:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -1313,7 +1313,7 @@ def acp_provider_rows(config: RelayConfig, refresh: bool = False) -> list[dict[s
             info = _read_acp_models_cache(acp_models_cache_path(name, config))
         for key in ("model", "models", "mode", "modes",
                     "thought_level", "thought_levels", "speed", "speeds",
-                    "config_options", "error",
+                    "config_options", "commands", "error",
                     "auth_methods", "auth_required"):
             if info.get(key):
                 row[key] = info[key]
@@ -1461,17 +1461,71 @@ def _emit_acp_plan(entries: Any) -> None:
         )
 
 
-def _emit_acp_usage(result: Any, model: str) -> None:
-    """Tokens of the turn. ACP gives the cost only as a session total."""
+def _emit_acp_usage(result: Any, model: str, cost_usd: float = 0.0) -> None:
+    """Tokens and cost of the turn, as far as the agent reports them."""
     usage = result.get("usage") if isinstance(result, dict) else None
     if not isinstance(usage, dict):
+        usage = {}
+    if not usage and cost_usd <= 0:
         return
     _emit_acp_sideband(
         "usage",
         tokens_in=usage.get("inputTokens"),
         tokens_out=usage.get("outputTokens"),
         model=model,
+        **({"est_cost_usd": round(cost_usd, 6)} if cost_usd > 0 else {}),
     )
+
+
+def _emit_acp_refusal(config_id: str, value: str, error: Any) -> None:
+    """A choice the agent did not accept, as a failed step in the chat."""
+    detail = error.get("data") or error.get("message") if isinstance(error, dict) else error
+    step, tool = f"set-{config_id}", f"set {config_id.replace('_', ' ')}"
+    _emit_acp_sideband("tool_start", id=step, tool=tool, title=f"{tool}: {value}")
+    _emit_acp_sideband(
+        "tool_end", id=step, tool=tool, ok=False,
+        error=f"{value} was not accepted, the agent keeps its default ({detail})")
+
+
+def _session_cost_usd(update: dict[str, Any]) -> float | None:
+    """What the agent session cost so far, or ``None`` when it does not say."""
+    cost = update.get("cost")
+    if not isinstance(cost, dict) or str(cost.get("currency") or "").upper() != "USD":
+        return None
+    try:
+        return float(cost.get("amount"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _agent_commands(raw: Any) -> list[dict[str, str]]:
+    """Slash commands of an agent as ``{name, description, hint}`` rows."""
+    out = []
+    for row in raw if isinstance(raw, list) else []:
+        name = str(row.get("name") or "").strip().lstrip("/") if isinstance(row, dict) else ""
+        if not name or any(ch.isspace() for ch in name):
+            continue
+        hint = row["input"].get("hint") if isinstance(row.get("input"), dict) else ""
+        out.append({"name": name, "description": str(row.get("description") or "")[:200],
+                    "hint": str(hint or "")[:80]})
+    return out
+
+
+def _remember_commands(provider: str, raw: Any) -> None:
+    """Keep the agent's commands beside its models, so the chat can offer them.
+
+    A turn runs with the relay state of its workspace, but the provider list
+    is read by the host, so this always goes to the host's cache.
+    """
+    path = acp_models_cache_path(provider)
+    cached = _read_acp_models_cache(path)
+    commands = _agent_commands(raw)
+    if not cached or cached["commands"] == commands:
+        return
+    try:
+        write_json_atomic(path, {**cached, "commands": commands})
+    except OSError as exc:
+        sys.stderr.write(f"acp: commands of the agent not kept: {exc}\n")
 
 
 def _json_preview(value: Any, limit: int = 300) -> str:
@@ -1766,6 +1820,12 @@ def run_acp_turn(
                 f"acp agent requests auth ({', '.join(str(m.get('id')) for m in auth_methods)}) — "
                 "set AGENTS_ACP_API_KEY or the per-provider variant in env/host vault\n"
             )
+        def _on_setup(params: dict[str, Any]) -> None:
+            update = params.get("update") or {}
+            if update.get("sessionUpdate") == "available_commands_update":
+                _remember_commands(provider, update.get("availableCommands"))
+
+        conn.on_update = _on_setup
         acp_sid = str(stored.get("acpSessionId") or "")
         loaded = False
         if acp_sid:
@@ -1799,6 +1859,7 @@ def run_acp_turn(
                 return 1
             stored["acpSessionId"] = acp_sid
             stored.pop("seen", None)
+            stored.pop("costUsd", None)
             _save_state()
 
         for config_id, value in (
@@ -1817,8 +1878,10 @@ def run_acp_turn(
                 sys.stderr.write(
                     f"acp set {config_id} {value!r} failed: {res['error']} — agent default stays\n"
                 )
+                _emit_acp_refusal(config_id, value, res["error"])
 
         pieces: list[str] = []
+        spent = {"now": 0.0}
         tool_calls: dict[str, dict[str, Any]] = {}
         terminal_statuses = {"completed", "failed", "cancelled"}
 
@@ -1887,6 +1950,10 @@ def run_acp_turn(
                     _emit_acp_sideband("thought", text=text)
             elif kind == "plan":
                 _emit_acp_plan(update.get("entries"))
+            elif kind == "usage_update":
+                spent["now"] = _session_cost_usd(update) or spent["now"]
+            elif kind == "available_commands_update":
+                _on_setup(params)
             elif kind in ("tool_call", "tool_call_update"):
                 tool_id, state = _merge_tool_state(update)
                 if not tool_id:
@@ -1924,6 +1991,9 @@ def run_acp_turn(
             blocks.insert(0, {"type": "text", "text": note})
             stored["hostNote"] = note
             _save_state()
+        if message.startswith("/"):
+            # An agent only reads a command at the very start.
+            blocks.sort(key=lambda block: block.get("text") != message)
         _record_acp_chat(trace_store, role="user", content=message, **trace_kwargs)
         prompt_error = ""
         timed_out = False
@@ -1944,7 +2014,10 @@ def run_acp_turn(
         except Exception as exc:  # noqa: BLE001 - preserve partial streamed output
             prompt_error = " ".join(str(exc).split()) or exc.__class__.__name__
             res = {"error": prompt_error}
-        _emit_acp_usage(res.get("result"), model or provider)
+        # The agent gives a total for its session, the chat wants this turn.
+        before = float(stored.get("costUsd") or 0)
+        _emit_acp_usage(res.get("result"), model or provider, spent["now"] - before)
+        stored["costUsd"] = max(before, spent["now"])
         reply_text = "".join(pieces)
         if deliver != "stream" and reply_text:
             sys.stdout.write(reply_text)
