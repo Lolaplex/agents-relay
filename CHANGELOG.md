@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- The chat list reads the messages of a workspace again only after its store has changed. Before, every look at the list read all of them, which got slower with each message.
 - Voice goes through agents-ears (listening) and agents-voice (speaking) for Telegram and the web. The relay has no provider code of its own any more; a provider or voice saved there now applies here too. Without the packages voice is off and the status says why.
 - Static files are read and gzipped once per file version and served from memory. Files with a content hash in their name are `immutable`, so a browser or CDN never asks for them again; everything else carries an `ETag` and answers `304`.
 

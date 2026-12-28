@@ -734,6 +734,24 @@ def test_synced_session_past_sqlite_variable_limit(ws, store_db):
     assert rows[0]["id"] == "s2"
 
 
+def test_the_chat_list_is_read_again_only_after_a_change(ws, store_db, monkeypatch):
+    from agents_relay import storeproj
+
+    reads = []
+    read = storeproj._read_sessions
+    monkeypatch.setattr(storeproj, "_read_sessions", lambda w: reads.append(1) or read(w))
+    _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user", "one", seq=1)
+    first = synced_sessions(ws)
+    first["live"]["s1"]["title"] = "changed by a caller"
+    assert synced_sessions(ws)["live"]["s1"]["title"] == "one"
+    assert len(reads) == 1
+    _msg(store_db, "s1", "2026-11-20T09:00:05Z", "assistant", "two", seq=2)
+    assert synced_sessions(ws)["live"]["s1"]["last_message"] == "two"
+    assert tombstone_session(ws, "s1") is True
+    assert "s1" in synced_sessions(ws)["dead"]
+    assert len(reads) == 3
+
+
 def test_tombstone_blocks_synced_resurrection(ws, store_db):
     _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user", "hi", seq=1)
     # synced-only session deletes via tombstone — no local JSON exists
