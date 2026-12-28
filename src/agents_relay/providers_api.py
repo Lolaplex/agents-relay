@@ -1297,6 +1297,18 @@ def user_pick(user: str) -> dict[str, Any]:
     return _pick_wire(row, "user" if row else "")
 
 
+def helper_key(user: str) -> str:
+    """The row of ``user`` that holds the model for helpers, not for the chat."""
+    uid = user.strip()
+    return f"{uid}#helpers" if uid else ""
+
+
+def helper_pick(user: str) -> dict[str, Any]:
+    """The model a person chose for helpers; empty means "same as the chat"."""
+    pick = user_pick(helper_key(user))
+    return {**pick, "scope": "helpers"}
+
+
 def session_pick(session: str, user: str = "") -> dict[str, Any]:
     """Stored pick for one session/user in resolution order.
 
