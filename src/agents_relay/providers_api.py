@@ -1414,6 +1414,20 @@ def set_user_pick(
     return _pick_wire(row)
 
 
+def forget_session_pick(session: str) -> None:
+    """Remove every mention of one chat. The model somebody likes stays."""
+    sid = session.strip()
+    with _PICK_LOCK:
+        data = _load_session_picks()
+        found = (data.get("sessions") or {}).pop(sid, None) is not None
+        for row in (data.get("users") or {}).values():
+            if isinstance(row, dict) and row.get("session") == sid:
+                del row["session"]
+                found = True
+        if found:
+            _write_session_picks(data)
+
+
 def clear_session_pick(session: str, user: str = "") -> dict[str, Any]:
     """Clear the session override only; the user's recency ledger survives.
 

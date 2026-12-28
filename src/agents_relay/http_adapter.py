@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 from . import __version__
 from .config import RelayConfig
 from .read_cache import cache_key, host_dir_key, relay_read_cache
+from .temporary import traces_dir
 
 
 def _lazy_call(module: str, attr: str):
@@ -2373,6 +2374,9 @@ class TurnHandler(BaseHTTPRequestHandler):
             length = 0
         if not name or length <= 0:
             self.send_error(400, "X-File-Name and a non-empty body are required")
+            return
+        if session.startswith("ses_tmp"):
+            self.send_error(400, "a temporary chat stores no files in the workspace")
             return
         try:
             if not valid_id(ws_ref):
@@ -5638,7 +5642,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            base_store = TraceStore(ws.traces)
+            base_store = TraceStore(traces_dir(ws, sid))
             local_events = [
                 e.to_dict() if hasattr(e, "to_dict") else dict(e)
                 for e in base_store.iter_events(session_id=sid)
@@ -5768,7 +5772,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             from agents_traces.store import TraceStore
             events = [
                 e.to_dict() if hasattr(e, "to_dict") else dict(e)
-                for e in TraceStore(ws.traces).iter_events(session_id=sid)
+                for e in TraceStore(traces_dir(ws, sid)).iter_events(session_id=sid)
             ]
         except ImportError:
             events = []
@@ -5870,7 +5874,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             return
 
         tail: deque[str] = deque(maxlen=limit)
-        troot = Path(ws.traces)
+        troot = traces_dir(ws, sid)
         if troot.is_dir():
             for path in sorted(troot.glob("*.jsonl")):
                 try:
@@ -8364,8 +8368,13 @@ class TurnHandler(BaseHTTPRequestHandler):
             if not _session_read_allowed_for_ctx(self._auth_ctx(), ws, sid, persona):
                 self.send_error(404, "unknown session")
                 return
+            from .temporary import close, is_temporary
             from .workspaces import delete_session
 
+            if is_temporary(sid):
+                close(ws, sid)
+                self._write_json({"ok": True, "session": sid}, 200)
+                return
             try:
                 removed = delete_session(ws, persona, sid)
             except RuntimeError as exc:
@@ -8493,6 +8502,14 @@ def serve_http(
                 log.info("swept %d stale klanker-ws containers", len(removed))
         except Exception as exc:
             _note_init_error("workspace sweep", exc)
+        while True:
+            try:
+                from .temporary import sweep as sweep_temporary
+
+                sweep_temporary()
+            except Exception as exc:  # noqa: BLE001 - cleaning never stops the server
+                log.warning("temporary chats not cleaned: %s", exc)
+            time.sleep(3600)
 
     def _post_bind_init() -> None:
         try:
