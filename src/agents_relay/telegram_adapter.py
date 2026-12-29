@@ -55,6 +55,48 @@ log = logging.getLogger("agents_relay.telegram")
 API_BASE = "https://api.telegram.org"
 
 
+def _upsert_owner_known_as(ws, *, provider: str, subject: str, username: str = "", display_name: str = "") -> bool:
+    """Bind ``known_as(provider, subject)`` onto the sole owner member of a workspace.
+
+    Write side of portable actor identity: idempotent (``upsert_known_as``
+    replaces an identical binding in place) and fail-soft — no members
+    store, zero or multiple owners, an empty subject, or an active binding
+    already held by a different member all mean no write.
+    """
+    try:
+        from agents_workspace.members import (
+            find_member_by_known_as,
+            read_members,
+            upsert_known_as,
+        )
+    except ImportError:
+        return False
+    try:
+        clean = str(subject or "").strip()
+        if ws is None or not clean:
+            return False
+        owners = [
+            row for row in read_members(ws)
+            if str(row.get("role") or "") == "owner" and str(row.get("id") or "").strip()
+        ]
+        if len(owners) != 1:
+            return False
+        owner_id = str(owners[0].get("id") or "")
+        existing = find_member_by_known_as(ws, provider, clean)
+        if existing is not None and str(existing.get("id") or "") != owner_id:
+            return False
+        binding: dict = {"provider": provider, "subject": clean}
+        if str(username or "").strip():
+            binding["username"] = str(username).strip()
+        if str(display_name or "").strip():
+            binding["display_name"] = str(display_name).strip()
+        upsert_known_as(ws, owner_id, binding)
+        return True
+    except Exception:  # noqa: BLE001 - identity hints never break a turn
+        log.debug("owner known_as binding skipped", exc_info=True)
+        return False
+
+
 def _prefs_path(config: RelayConfig | None = None) -> Path:
     del config
     return Host.from_env().clients / "telegram.json"
@@ -236,7 +278,18 @@ def _message_access(message: dict, config: RelayConfig, pref_key: str, room_mode
         legacy_dm_allowed=legacy_dm,
         platform_user_allowed=platform_user_allowed,
     )
-    return actor_with_member(actor, access, owner=sole_person(config.telegram_allowed_chat_ids)), access
+    owner = sole_person(config.telegram_allowed_chat_ids)
+    if not room_mode and platform_user_allowed and owner and actor.subject == owner:
+        # Private DM with the sole allowlisted owner: bind the sender's
+        # portable identity onto the owner member. Room senders stay guests.
+        _upsert_owner_known_as(
+            ws,
+            provider="telegram",
+            subject=actor.subject,
+            username=actor.username,
+            display_name=actor.display_name,
+        )
+    return actor_with_member(actor, access, owner=owner), access
 
 
 def _approval_access(callback: dict, config: RelayConfig, record: dict, room_mode: bool) -> tuple[ChatActor, ChatAccess]:

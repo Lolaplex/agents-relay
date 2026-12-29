@@ -885,6 +885,53 @@ def _status_text(raw: str) -> str:
 _RUN_MODES = frozenset({"interactive", "background"})
 
 
+def _upsert_owner_known_as(ws, *, provider: str, subject: str, username: str = "", display_name: str = "") -> bool:
+    """Bind ``known_as(provider, subject)`` onto the sole owner member of a workspace.
+
+    Write side of portable actor identity: idempotent (``upsert_known_as``
+    replaces an identical binding in place) and fail-soft — no members
+    store, zero or multiple owners, an empty subject, or an active binding
+    already held by a different member all mean no write.
+    """
+    try:
+        from agents_workspace.members import (
+            find_member_by_known_as,
+            read_members,
+            upsert_known_as,
+        )
+    except ImportError:
+        return False
+    try:
+        clean = str(subject or "").strip()
+        if ws is None or not clean:
+            return False
+        owners = [
+            row for row in read_members(ws)
+            if str(row.get("role") or "") == "owner" and str(row.get("id") or "").strip()
+        ]
+        if len(owners) != 1:
+            return False
+        owner_id = str(owners[0].get("id") or "")
+        existing = find_member_by_known_as(ws, provider, clean)
+        if existing is not None and str(existing.get("id") or "") != owner_id:
+            return False
+        binding: dict[str, Any] = {"provider": provider, "subject": clean}
+        if str(username or "").strip():
+            binding["username"] = str(username).strip()
+        if str(display_name or "").strip():
+            binding["display_name"] = str(display_name).strip()
+        upsert_known_as(ws, owner_id, binding)
+        return True
+    except Exception:  # noqa: BLE001 - identity hints never break a turn
+        log.debug("owner known_as binding skipped", exc_info=True)
+        return False
+
+
+def bind_web_operator(ws, user: str) -> bool:
+    """Record the authenticated web operator as ``known_as(web, user)`` on the owner member."""
+    return _upsert_owner_known_as(ws, provider="web", subject=user)
+
+
 def apply_job_mode(body: dict) -> str:
     """Normalize ``body["mode"]`` and isolate background jobs on a job key.
 
@@ -972,6 +1019,10 @@ def handle_chat_stream(
         except ValueError as exc:
             handler._write_json({"ok": False, "error": str(exc)}, 400)  # type: ignore[attr-defined]
             return False
+    if ws is not None:
+        # The operator session is already authenticated at the HTTP layer;
+        # bind its portable identity onto the workspace owner member.
+        bind_web_operator(ws, config.web_user)
     if persona_ref:
         from .turn import valid_id
 

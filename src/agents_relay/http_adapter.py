@@ -1042,6 +1042,17 @@ def _check_device(handler: BaseHTTPRequestHandler) -> str:
 
         meta = load_devices().get(bearer_did) or {}
         has_key = bool(meta.get("pubkey_did") or "")
+        strict = os.environ.get(
+            "RELAY_REQUIRE_DEVICE_KEYAUTH", "").strip().lower() in (
+                "1", "true", "yes")
+        if strict and has_key:
+            log.warning(
+                "keyauth_required REFUSAL for device %s: bearer-only auth "
+                "rejected in strict mode — a device key is registered, "
+                "present X-Device-Nonce + X-Device-Sig proof",
+                bearer_did)
+            handler._keyauth_required = True  # type: ignore[attr-defined]
+            return ""
         if bearer_did not in _KEYAUTH_GRACE_WARNED:
             _KEYAUTH_GRACE_WARNED.add(bearer_did)
             if has_key:
@@ -2423,7 +2434,13 @@ class TurnHandler(BaseHTTPRequestHandler):
             {"ok": True, "artifact": sanitize_artifact_refs(ws.id, [ref])[0]}, 201)
 
     def _write_json(self, payload: dict, status: int) -> None:
-        if status == 401 and getattr(self, "_strict_legacy_bearer", False):
+        if status == 401 and getattr(self, "_keyauth_required", False):
+            try:
+                delattr(self, "_keyauth_required")
+            except AttributeError:
+                pass
+            payload = {"ok": False, "error": "keyauth_required"}
+        elif status == 401 and getattr(self, "_strict_legacy_bearer", False):
             try:
                 delattr(self, "_strict_legacy_bearer")
             except AttributeError:
@@ -2447,6 +2464,13 @@ class TurnHandler(BaseHTTPRequestHandler):
     def send_error(self, code: int, message: str | None = None,
                    explain: str | None = None) -> None:
         """Strict-bearer cutover: upgrade legacy-secret 401s to JSON."""
+        if code == 401 and getattr(self, "_keyauth_required", False):
+            try:
+                delattr(self, "_keyauth_required")
+            except AttributeError:
+                pass
+            self._write_json({"ok": False, "error": "keyauth_required"}, 401)
+            return
         if code == 401 and getattr(self, "_strict_legacy_bearer", False):
             try:
                 delattr(self, "_strict_legacy_bearer")
