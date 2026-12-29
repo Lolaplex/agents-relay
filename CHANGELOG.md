@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Added scanned-PDF vision fallback (`expand_scanned_pdfs`) in `attachments.py` with local/remote endpoint privacy disclosure and loud fallback notice when rasterization is unavailable.
+
 ### Changed
 - The chat list reads the messages of a workspace again only after its store has changed. Before, every look at the list read all of them, which got slower with each message.
 - Voice goes through agents-ears (listening) and agents-voice (speaking) for Telegram and the web. The relay has no provider code of its own any more; a provider or voice saved there now applies here too. Without the packages voice is off and the status says why.
