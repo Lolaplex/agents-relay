@@ -15,6 +15,7 @@ import shutil
 import stat
 import uuid
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -421,6 +422,21 @@ def prepare_turn_files(
                 )
             continue
         out.append(str(copied))
+    if session is not None:
+        vision_on, endpoint = _scanned_pdf_defaults(config)
+        if vision_on:
+            mirror = _mirror_root(session)
+            scan_notes: list[str] = []
+            if mirror is not None:
+                out = expand_scanned_pdfs(
+                    out, mirror,
+                    vision_enabled=True, endpoint_url=endpoint, notes=scan_notes)
+            elif any(Path(p).suffix.lower() == ".pdf" for p in out):
+                scan_notes.append(
+                    "Scanned PDF not shown to the model: no safe `.relay-inbox` "
+                    "directory to rasterize into."
+                )
+            notes.extend(scan_notes)
     unique_allow = list(dict.fromkeys(allow))
     return PreparedAttachments(tuple(out), tuple(notes), os.pathsep.join(unique_allow))
 
@@ -900,3 +916,141 @@ def _write_gitignore(target: Path) -> bool:
     except OSError:
         return False
     return True
+
+
+# --- Scanned-PDF rasterization fallback -------------------------------------
+
+SCANNED_PDF_UNAVAILABLE_PREFIX = "Scanned PDF not shown to the model:"
+SCANNED_PDF_PRIVACY_PREFIX = "Scanned PDF rasterized for the vision model:"
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+
+
+def _pdf_text(path: Path) -> str | None:
+    """Extracted text of one PDF. None when the extractor is unavailable.
+
+    Uses the optional `agents_terminal` package; the relay core stays stdlib.
+    """
+    try:
+        from agents_terminal.docextract import extract_text
+    except ImportError:
+        return None
+    try:
+        text = extract_text(str(path))
+    except Exception:
+        log.warning("pdf text extraction failed: %s", path.name)
+        return ""
+    return text if isinstance(text, str) else ""
+
+
+def _rasterize_pdf(path: Path, out_dir: Path, max_pages: int) -> tuple[list[str], str]:
+    """(png paths, error). Uses the optional `agents_terminal.pdfimage` module."""
+    try:
+        from agents_terminal.pdfimage import rasterize_pdf
+    except ImportError:
+        return [], "agents-terminal pdfimage rasterizer is not installed"
+    try:
+        produced = rasterize_pdf(str(path), str(out_dir), max_pages=max_pages)
+    except Exception as exc:
+        log.warning("pdf rasterization failed: %s", exc)
+        return [], f"rasterization failed ({exc.__class__.__name__})"
+    if not produced:
+        return [], "rasterizer produced no images"
+    return [str(item) for item in produced], ""
+
+
+def _endpoint_is_local(endpoint_url: str) -> bool:
+    raw = (endpoint_url or "").strip()
+    if not raw:
+        return False
+    if "://" not in raw:
+        raw = "http://" + raw
+    try:
+        host = (urllib.parse.urlsplit(raw).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in _LOCAL_HOSTS
+
+
+def scanned_pdf_privacy_notice(pdf_name: str, endpoint_url: str, page_count: int) -> str:
+    """User-visible disclosure of where the rasterized pages are sent."""
+    endpoint = (endpoint_url or "").strip()
+    if _endpoint_is_local(endpoint):
+        where = (
+            f"the pages stay on this machine (local endpoint {endpoint})."
+        )
+    else:
+        target = f" ({endpoint})" if endpoint else ""
+        where = (
+            "the pages leave this machine to the configured model provider"
+            + target
+            + "."
+        )
+    return (
+        f"{SCANNED_PDF_PRIVACY_PREFIX} {pdf_name} had no extractable text, so "
+        f"{page_count} page(s) were rasterized to images; {where}"
+    )
+
+
+def expand_scanned_pdfs(
+    paths: list[str] | tuple[str, ...],
+    out_dir,
+    *,
+    vision_enabled: bool,
+    endpoint_url: str = "",
+    max_pages: int = 5,
+    notes: list[str] | None = None,
+) -> list[str]:
+    """Rasterize scanned PDFs in `paths` into PNGs under `out_dir`.
+
+    A PDF whose text extraction yields nothing is scanned: the model cannot
+    read it as text, so with vision enabled its pages become images appended
+    after the original paths. Every fallback is disclosed: a privacy notice
+    names whether the vision endpoint is local or remote, and a missing or
+    failing rasterizer produces a loud notice instead of a silent drop.
+    """
+    out = list(paths)
+    if not vision_enabled:
+        return out
+    try:
+        dest = Path(out_dir)
+    except TypeError:
+        return out
+    for raw in paths:
+        path = Path(str(raw or ""))
+        if path.suffix.lower() != ".pdf":
+            continue
+        text = _pdf_text(path)
+        if text is None:
+            continue  # no extractor: cannot tell scanned from text PDF
+        if text.strip():
+            continue  # text PDF: the loop reads it as text
+        pngs, error = _rasterize_pdf(path, dest, max_pages)
+        if error:
+            _note(
+                notes,
+                f"{SCANNED_PDF_UNAVAILABLE_PREFIX} {path.name} has no extractable "
+                f"text and could not be rasterized ({error}). The model sees "
+                "nothing of this file.",
+            )
+            continue
+        out.extend(pngs)
+        _note(notes, scanned_pdf_privacy_notice(path.name, endpoint_url, len(pngs)))
+    return out
+
+
+def _scanned_pdf_defaults(config: RelayConfig | None) -> tuple[bool, str]:
+    """Vision decision and endpoint the preparation path uses by default.
+
+    Vision counts as enabled when the relay mode is `on` or `AGENTS_VISION`
+    forces it; `auto` cannot resolve a provider here, so it stays off.
+    The endpoint comes from `AGENTS_VISION_ENDPOINT` when set.
+    """
+    mode = vision_mode(config)
+    if mode == "on":
+        enabled = True
+    elif mode == "off":
+        enabled = False
+    else:
+        enabled = os.environ.get("AGENTS_VISION", "").strip().lower() in _ON
+    endpoint = os.environ.get("AGENTS_VISION_ENDPOINT", "").strip()
+    return enabled, endpoint
