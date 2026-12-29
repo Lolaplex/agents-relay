@@ -850,16 +850,6 @@ def _guest_provider_row(row: dict) -> dict:
             if k in _PROVIDER_GUEST_KEYS}
 
 
-def _device_role_is_host(device_id: str) -> bool:
-    """Registry role of ``device_id`` is exactly "host" — fail-closed."""
-    try:
-        from .devices import load_devices
-
-        meta = load_devices().get(device_id) or {}
-        return str(meta.get("role") or "") == "host"
-    except Exception:  # noqa: BLE001 - registry read fails closed
-        return False
-
 
 def _device_role_can_user_sync(device_id: str) -> bool:
     """Registry role may carry user-plane frames at transport level."""

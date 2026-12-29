@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import io
 import json
-import os
 from pathlib import Path
 from unittest import mock
 
@@ -21,7 +20,6 @@ def _clean_env(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTS_HOST_DIR", str(tmp_path / "agents"))
     for key in ("AGENTS_NO_UPDATE_CHECK", "CI", "GITHUB_ACTIONS", "XDG_CACHE_HOME"):
         monkeypatch.delenv(key, raising=False)
-    u._mcp_checked.clear()
     yield
 
 
@@ -110,12 +108,6 @@ def test_fetches_and_caches(monkeypatch):
     assert cached["latest_version"] == "2.0.0"
 
 
-def test_mcp_notice_once():
-    _write_cache("3.0.0")
-    first = u.mcp_update_notice(PKG, CUR)
-    second = u.mcp_update_notice(PKG, CUR)
-    assert first == f"{PKG} 3.0.0 available (you have {CUR}): uv tool upgrade {PKG}"
-    assert second == ""
 
 
 def test_stdout_untouched(monkeypatch):

@@ -188,7 +188,6 @@ class _Base(unittest.TestCase):
         self.host_dir = host_dir
         self.env = patch.dict(os.environ, {"AGENTS_HOST_DIR": str(host_dir)})
         self.env.start()
-        pairing.clear_revoked_grant_jtis()
         import agents_relay.http_adapter as ha
         from agents_relay import did_auth
         from agents_relay import webauthn

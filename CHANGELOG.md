@@ -239,6 +239,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `POST /v1/stream` materializes `attachments` the same way as `/v1/turn`. A web chat turn can send an attachment without text.
 
 ### Removed
+- Functions without a caller: `resolve_delivery`, the `paths` module with a migration that never ran, a second push helper, `synced_messages` and the update notice for an MCP server the relay does not have.
 - Bundled hand-written PWA (`src/agents_relay/web/`); the relay serves only a configured static dir (`RELAY_STATIC_DIR`/`AGENTS_RELAY_WEB_DIR`) - the dashboard build comes from klanker `web/` (option 1b).
 
 ### Added

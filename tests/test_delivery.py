@@ -10,7 +10,6 @@ from unittest.mock import patch
 from agents_relay.config import RelayConfig
 from agents_relay.http_adapter import serve_http
 from agents_relay.loop_client import LoopTurnResult
-from agents_relay.telegram_adapter import resolve_delivery
 
 
 def _config(tmp: str, allowed=(7, 9)) -> RelayConfig:
@@ -31,29 +30,6 @@ def _turn(**kw):
     return LoopTurnResult(reply="done", session="ses_1", user_id="u", alias="", returncode=0, stderr="")
 
 
-class ResolveDeliveryTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.cfg = _config(self.tmp.name)
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def test_specs(self):
-        cfg = self.cfg
-        cases = {
-            "telegram:7": ([7], []),
-            "7": ([7], []),
-            "telegram:*": ([7, 9], []),
-            "all": ([7, 9], []),
-            "telegram": ([7, 9], []),
-            "none": ([], []),
-            "telegram:999": ([], ["telegram:999"]),
-            "telegram:7,board:9,9": ([7, 9], ["board:9"]),
-            "telegram:7,telegram:7": ([7], []),
-        }
-        for spec, want in cases.items():
-            self.assertEqual(resolve_delivery(spec, cfg), want, spec)
 
 
 class NotifyMatrixTests(unittest.TestCase):

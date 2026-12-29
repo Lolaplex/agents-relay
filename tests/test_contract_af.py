@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from agents_relay.config import RelayConfig
 from agents_relay.http_adapter import serve_http
-from agents_relay.jobs import JobRegistry, kill_process_tree, reset_registry
+from agents_relay.jobs import JobRegistry, kill_process_tree
 from agents_relay.loop_client import LoopTurnResult
 from agents_relay.telegram_format import split_telegram_html, utf16_len
 
@@ -69,6 +69,14 @@ def _cfg(
         max_jobs_per_chat=max_jobs_per_chat,
         approver=approver,
         attach_dir=attach_dir,
+    )
+
+
+def _registry(cfg: RelayConfig) -> JobRegistry:
+    return JobRegistry(
+        max_per_chat=cfg.max_jobs_per_chat,
+        max_global=cfg.max_jobs,
+        interrupt_dir=str(Path(cfg.state_dir) / "interrupts"),
     )
 
 
@@ -134,7 +142,7 @@ class TestSplitHtml(unittest.TestCase):
             self.assertEqual(part.count("<a "), part.count("</a>"))
 
     def test_control_command_parse(self):
-        from agents_relay.telegram_adapter import parse_control_command
+        from agents_relay.chat_control import parse_control_command
 
         self.assertEqual(parse_control_command("/stop@klanker_bot abc"), ("stop", "abc"))
         self.assertEqual(parse_control_command("/jobs"), ("jobs", ""))
@@ -548,7 +556,7 @@ class TestConcurrency(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _cfg(Path(tmp), allowed=(1, 2))
-            registry = reset_registry(cfg)
+            registry = _registry(cfg)
             release = threading.Event()
             started: list[str] = []
             both = threading.Event()
@@ -579,7 +587,7 @@ class TestConcurrency(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _cfg(Path(tmp), allowed=(7,), max_jobs_per_chat=2, max_jobs=8)
-            registry = reset_registry(cfg)
+            registry = _registry(cfg)
             release = threading.Event()
             started: list[str] = []
 
@@ -611,7 +619,7 @@ class TestConcurrency(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _cfg(Path(tmp), allowed=(5,))
-            registry = reset_registry(cfg)
+            registry = _registry(cfg)
             release = threading.Event()
             running = threading.Event()
 
@@ -653,7 +661,7 @@ class TestConcurrency(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _cfg(Path(tmp), allowed=(5,))
-            registry = reset_registry(cfg)
+            registry = _registry(cfg)
             called: list[str] = []
 
             def turn(**kwargs):
@@ -674,7 +682,7 @@ class TestConcurrency(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _cfg(Path(tmp), allowed=(5,))
-            registry = reset_registry(cfg)
+            registry = _registry(cfg)
             release = threading.Event()
             running = threading.Event()
             second_done = threading.Event()
@@ -711,7 +719,7 @@ class TestConcurrency(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _cfg(Path(tmp), allowed=(5,))
-            registry = reset_registry(cfg)
+            registry = _registry(cfg)
             release = threading.Event()
             running = threading.Event()
 
@@ -738,7 +746,7 @@ class TestConcurrency(unittest.TestCase):
     def test_stop_touches_interrupt_file_before_kill(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _cfg(Path(tmp), allowed=(5,))
-            registry = reset_registry(cfg)
+            registry = _registry(cfg)
             release = threading.Event()
             running = threading.Event()
 
@@ -792,7 +800,7 @@ class TestConcurrency(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _cfg(Path(tmp), allowed=(5,))
-            registry = reset_registry(cfg)
+            registry = _registry(cfg)
             release = threading.Event()
 
             def turn(**_kwargs):

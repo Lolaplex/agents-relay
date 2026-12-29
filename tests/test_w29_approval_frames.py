@@ -55,8 +55,6 @@ class TestApprovalStreamFrames(unittest.TestCase):
         Host(self.host_dir).create("default", "default")
         self.env = patch.dict(os.environ, {"AGENTS_HOST_DIR": str(self.host_dir)})
         self.env.start()
-        self.push = patch("agents_relay.push.notify_approval_pending", lambda *args, **kwargs: None)
-        self.push.start()
         self.cfg = _cfg()
         with web_mod._ACTIVE_LOCK:
             self.old_active = dict(web_mod._ACTIVE)
@@ -66,7 +64,6 @@ class TestApprovalStreamFrames(unittest.TestCase):
         with web_mod._ACTIVE_LOCK:
             web_mod._ACTIVE.clear()
             web_mod._ACTIVE.update(self.old_active)
-        self.push.stop()
         self.env.stop()
         self.td.cleanup()
 
@@ -334,8 +331,6 @@ class TestApprovalRequestStreamWiring(unittest.TestCase):
         Host(self.host_dir).create("default", "default")
         self.env = patch.dict(os.environ, {"AGENTS_HOST_DIR": str(self.host_dir)})
         self.env.start()
-        self.push = patch("agents_relay.push.notify_approval_pending", lambda *args, **kwargs: None)
-        self.push.start()
         self.cfg = _cfg()
         self.server = serve_http(self.cfg)
         self.host, self.port = self.server.server_address  # type: ignore[misc]
@@ -352,7 +347,6 @@ class TestApprovalRequestStreamWiring(unittest.TestCase):
         self.server.shutdown()
         self.thread.join(timeout=2)
         self.server.server_close()
-        self.push.stop()
         self.env.stop()
         self.td.cleanup()
 

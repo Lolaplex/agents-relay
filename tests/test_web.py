@@ -867,26 +867,6 @@ class TestTcpDropAndAuthStatus(unittest.TestCase):
         self.assertEqual(data["cookie_warning"], "")
 
 
-class TestApprovalPushPayload(unittest.TestCase):
-    def test_notify_approval_pending_has_title_and_body(self):
-        from agents_relay import push as push_mod
-
-        sent: dict = {}
-
-        def fake_send(config, payload, ws_ref=""):
-            sent["payload"] = payload
-            sent["ws_ref"] = ws_ref
-            return 1
-
-        with patch.object(push_mod, "send_push_all", fake_send):
-            push_mod.notify_approval_pending(
-                _cfg(), {"id": "a1", "summary": "rm -rf /tmp/x"}, ws_ref="demo")
-        payload = sent["payload"]
-        self.assertEqual(payload["title"], "Klanker needs approval")
-        self.assertEqual(payload["body"], "rm -rf /tmp/x")
-        self.assertEqual(payload["summary"], "rm -rf /tmp/x")
-        self.assertEqual(payload["type"], "approval")
-        self.assertEqual(sent["ws_ref"], "demo")
 
 
 class TestTurnSurvivesClientDrop(unittest.TestCase):

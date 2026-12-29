@@ -907,28 +907,6 @@ def _deliver_web_push(row: dict[str, Any], cfg: RelayConfig, prefs: dict[str, An
     return result
 
 
-def deliver_web_push_for_notification(
-    record: dict[str, Any],
-    config: RelayConfig | None = None,
-) -> dict[str, Any]:
-    """Deliver one already-stored notification over Web Push.
-
-    Replication/user-plane consumers use this after inserting an unread peer
-    record. The helper reuses the normal prefs, quiet-hours and ledger dedupe
-    guards instead of opening a second push path.
-    """
-    if not isinstance(record, dict):
-        raise ValueError("notification record must be an object")
-    row = copy.deepcopy(record)
-    row["scope"] = _scope(row.get("scope"), row.get("workspace"))
-    if row.get("read") or row.get("dismissed") or row.get("resolved_at"):
-        return {"status": "inactive", "target": f"ws:{row.get('workspace') or '*'}", "ts": time.time()}
-    cfg = config or RelayConfig.from_env()
-    prefs = get_prefs(cfg)
-    result = _deliver_web_push(row, cfg, prefs, quiet=_quiet_suppressed(row, prefs))
-    _record_delivery(str(row.get("id") or ""), "web_push", result)
-    return result
-
 
 def _canonical_or_legacy_target(spec: str, platform: str, cfg: RelayConfig) -> str:
     del cfg

@@ -5,10 +5,6 @@ from __future__ import annotations
 import json
 import threading
 from http.client import HTTPConnection
-from unittest.mock import patch
-
-import pytest
-
 from agents_relay import notifications as notif
 from agents_relay.config import RelayConfig
 
@@ -137,20 +133,6 @@ def test_http_scope_filter_and_create():
         thread.join(timeout=2)
 
 
-def test_deliver_web_push_for_notification_respects_dedupe_and_read_state():
-    cfg = _cfg()
-    notif.save_prefs({"channels": {"web_push": True}, "types": {"system": {"web_push": True}}})
-    rec = notif.emit_notification(cfg, type="system", title="push me", emit_external=False)
-    with patch("agents_relay.push.send_push_all", return_value=1) as push:
-        first = notif.deliver_web_push_for_notification(rec, cfg)
-        second = notif.deliver_web_push_for_notification(rec, cfg)
-    assert first["status"] == "sent"
-    assert second["status"] == "deduped"
-    assert push.call_count == 1
-
-    inactive = dict(rec)
-    inactive["read"] = True
-    assert notif.deliver_web_push_for_notification(inactive, cfg)["status"] == "inactive"
 
 
 def test_notify_cli_scope_roundtrip(capsys):
