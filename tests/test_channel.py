@@ -758,6 +758,24 @@ class TestChannelE2E(unittest.TestCase):
         self.assertTrue(client.revoked)
         self.assertTrue(client._stop.is_set())
 
+    def test_missing_key_proof_is_not_a_revocation(self):
+        import threading as th
+
+        client = ChannelClient.__new__(ChannelClient)
+        client._stop = th.Event()
+        client.revoked = False
+        client.hub_url = "http://127.0.0.1:9"
+        client.hub_id = "h"
+        client.device_id = "d"
+        client._nonce = "old"
+        answers = [(401, b'{"ok": false, "error": "keyauth_required"}'), (200, b"{}")]
+        with patch.object(channel_client, "_post_transport", lambda *_a: answers.pop(0)):
+            self.assertFalse(client._post_send([{"kind": "op"}]))
+            self.assertFalse(client.revoked)
+            self.assertFalse(client._stop.is_set())
+            self.assertEqual(client._nonce, "")
+            self.assertTrue(client._post_send([{"kind": "op"}]))
+
     def test_disconnect_releases_stream(self):
         hub = channel.hub()
         link = hub.connect("d1")[0]

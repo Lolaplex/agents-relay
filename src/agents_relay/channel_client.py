@@ -1169,6 +1169,19 @@ class ChannelClient:
             **self._keyauth_headers(),
         }
 
+    def _must_sign_again(self, body: bytes | str) -> bool:
+        """A hub that insists on the key proof says ``keyauth_required`` when
+        the proof was missing, for instance because the request for the nonce
+        got lost. The device is not revoked: fetch a new nonce, try again."""
+        try:
+            answer = json.loads(body or b"{}")
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(answer, dict) or answer.get("error") != "keyauth_required":
+            return False
+        self._nonce = ""
+        return True
+
     def _mark_revoked(self) -> None:
         """Hub said 401: the credential is dead — stop permanently and
         notify the wiring layer once (agents-relay#44)."""
@@ -1255,6 +1268,9 @@ class ChannelClient:
         except (urllib.error.URLError, http.client.HTTPException,
                 OSError) as exc:
             log.warning("hub send failed: %s", exc)
+            return False
+        if status == 401 and self._must_sign_again(raw):
+            log.warning("hub send refused without key proof, trying again")
             return False
         if status == 401:
             # Revoked device: retrying can never succeed — stop the
@@ -1551,11 +1567,14 @@ class ChannelClient:
                 self._persist_seq(force=True)
                 backoff = _RECONNECT_MIN
             except urllib.error.HTTPError as exc:
-                if exc.code == 401:
+                if exc.code == 401 and self._must_sign_again(exc.read(4096)):
+                    log.warning("stream refused without key proof, trying again")
+                elif exc.code == 401:
                     log.error("stream 401 — device revoked, stopping channel")
                     self._mark_revoked()
                     break
-                log.warning("channel disconnected: %s", exc)
+                else:
+                    log.warning("channel disconnected: %s", exc)
                 unreachable = 0
             except (http.client.IncompleteRead,
                     http.client.RemoteDisconnected,

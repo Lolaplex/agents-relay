@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A device that is refused with `keyauth_required` fetches a new nonce and tries again. It counted as revoked and stopped for good, so one lost nonce request would have cut it off with `RELAY_REQUIRE_DEVICE_KEYAUTH=1`.
+- Scanned PDFs are shown to every model that sees images. With the default `auto` they never were. Up to 10 pages, and a notice when there are more.
+
 ### Added
 - Enforced strict device key-auth (`RELAY_REQUIRE_DEVICE_KEYAUTH=1`) refusing bearer-only auth for keyed devices with HTTP 401 `keyauth_required`.
 - Wired portable actor identity (`upsert_known_as`) into web, Telegram DM, and Discord DM owner ingress paths.

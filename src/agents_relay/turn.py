@@ -620,13 +620,14 @@ def prepare_loop(params: TurnParams, config: RelayConfig) -> tuple[TurnParams, l
         vision_notice,
     )
 
+    provider = (params.provider or config.loop_provider).strip() or config.loop_provider
     prepared = prepare_turn_files(
         params.attachments,
         config=config,
         workspace=params.workspace,
         workdir=params.workdir,
+        provider=provider,
     )
-    provider = (params.provider or config.loop_provider).strip() or config.loop_provider
     active = vision_active(config, provider)
     acp_probe_pending = provider.startswith("acp.") and acp_image_capability_unknown(
         config, provider
