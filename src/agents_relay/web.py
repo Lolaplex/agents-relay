@@ -944,6 +944,8 @@ def apply_job_mode(body: dict) -> str:
     collide with the interactive lane.
     """
     mode = str((body or {}).get("mode") or "interactive").strip().lower()
+    if mode == str((body or {}).get("acp_mode") or "").strip().lower():
+        mode = "interactive"  # apps up to 0.3.0-37 send an agent's level here too
     if mode not in _RUN_MODES:
         raise ValueError(f"invalid mode: {(body or {}).get('mode')!r}")
     if mode != "background":

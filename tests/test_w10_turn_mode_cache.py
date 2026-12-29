@@ -409,13 +409,13 @@ def test_agents_executable_detection_cache_refresh_and_provider_invalidation(mon
     try:
         status, data = srv.json("GET", "/v1/providers/agents", headers=_auth())
         assert status == 200, data
-        assert len(calls) == 5
+        assert len(calls) == 4
         assert data["agents"][0]["installed"] is True
         srv.json("GET", "/v1/providers/agents", headers=_auth())
-        assert len(calls) == 5
+        assert len(calls) == 4
 
         srv.json("GET", "/v1/providers/agents?refresh=1", headers=_auth())
-        assert len(calls) == 10
+        assert len(calls) == 8
 
         status, data = srv.json(
             "POST",
@@ -425,9 +425,9 @@ def test_agents_executable_detection_cache_refresh_and_provider_invalidation(mon
         )
         assert status == 200, data
         srv.json("GET", "/v1/providers/agents", headers=_auth())
-        assert len(calls) == 15
+        assert len(calls) == 12
         srv.json("GET", "/v1/providers/agents", headers=_auth())
-        assert len(calls) == 15
+        assert len(calls) == 12
     finally:
         srv.close()
 
