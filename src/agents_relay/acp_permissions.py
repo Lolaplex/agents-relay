@@ -11,9 +11,10 @@ decision accordingly:
 - ``ask``    — the request goes through the host approval plane
   (``AGENTS_APPROVAL_CMD``, the same subprocess contract harness-native tools
   use). No armed transport means fail-closed denial, never silent allow.
-- ``auto``   — existing policy/rules: ``deny`` rules always win, ``ask`` rules
-  prompt when approval transport is armed (auto never silently arms prompts on
-  unattended hosts), otherwise ordinary autonomous work proceeds.
+- ``auto``   — ``deny`` rules always win. In a chat with a picked level the agent
+  asks as often as that level says, so what it asks goes to the person. A helper
+  has no level of its own and works without asking, except under an ``ask`` rule.
+  With nobody to ask, a step that needs a yes does not run.
 
 Decisions are mirrored as ``acp.permission`` stderr sideband events, and
 decisions that go through ``agents-relay approve`` additionally land in the
@@ -23,6 +24,7 @@ exactly like harness-native tool approvals.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import shlex
@@ -105,7 +107,7 @@ def _options(params: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[st
     ]
     denies = [
         opt for opt in options
-        if isinstance(opt, dict) and str(opt.get("kind") or "").startswith("deny") and opt.get("optionId")
+        if isinstance(opt, dict) and str(opt.get("kind") or "").startswith(("reject", "deny")) and opt.get("optionId")
     ]
     return allows, denies
 
@@ -122,15 +124,29 @@ def deny_outcome(params: dict[str, Any]) -> dict[str, Any]:
     return {"outcome": {"outcome": "cancelled"}}
 
 
-def allow_outcome(params: dict[str, Any]) -> dict[str, Any] | None:
+def allow_outcome(params: dict[str, Any], always: bool = False) -> dict[str, Any] | None:
+    """Yes to this one step, or for good when the person said so."""
     allows, _denies = _options(params)
     if not allows:
         return None
-    return _outcome_selected(str(allows[0]["optionId"]))
+    wanted = "allow_always" if always else "allow_once"
+    pick = next((opt for opt in allows if opt.get("kind") == wanted), None)
+    if pick is None:
+        pick = next((opt for opt in allows if opt.get("kind") != "allow_always"), allows[0])
+    return _outcome_selected(str(pick["optionId"]))
+
+
+def _approval_command() -> str:
+    """How to reach the person: the host's own command, else the relay that
+    started this turn and gave it a token for that."""
+    command = os.environ.get("AGENTS_APPROVAL_CMD", "").strip()
+    if not command and all(os.environ.get(key, "").strip() for key in ("AGENTS_APPROVAL_TOKEN", "AGENTS_RELAY_URL")):
+        command = f'"{sys.executable}" -m agents_relay approve --timeout 300'
+    return command
 
 
 def approval_transport_armed() -> bool:
-    return bool(os.environ.get("AGENTS_APPROVAL_CMD", "").strip())
+    return bool(_approval_command())
 
 
 def run_approval_plane(
@@ -141,14 +157,15 @@ def run_approval_plane(
     session: str = "",
     user: str = "",
     timeout_sec: float = 330.0,
-) -> bool | None:
+) -> bool | str | None:
     """Run the host approval command with the standard harness payload.
 
-    Returns True/False for allow/deny, ``None`` when no transport is armed.
+    Returns True/False for allow/deny, ``"always"`` when the person allowed it
+    for good, ``None`` when no transport is armed.
     The payload contract is the same one ``runner.approval`` documents; the
     canonical implementation of the consumer side is ``agents-relay approve``.
     """
-    command = os.environ.get("AGENTS_APPROVAL_CMD", "").strip()
+    command = _approval_command()
     if not command:
         return None
     try:
@@ -188,7 +205,13 @@ def run_approval_plane(
         )
     except (subprocess.TimeoutExpired, OSError):
         return False
-    return proc.returncode == 0
+    if proc.returncode != 0:
+        return False
+    try:
+        answer = json.loads((proc.stdout or "").strip().splitlines()[-1])
+        return "always" if answer.get("remember") is True else True
+    except (AttributeError, IndexError, ValueError):
+        return True
 
 
 def _policy_decision(risk: str) -> str:
@@ -249,6 +272,7 @@ def decide_permission(
     session: str = "",
     user: str = "",
     agent: str = "",
+    level: str = "",
 ) -> dict[str, Any]:
     """Resolve one ``session/request_permission`` into an ACP outcome object."""
     params = params if isinstance(params, dict) else {}
@@ -262,11 +286,11 @@ def decide_permission(
         mirror_decision("deny", mode=mode, risk=risk, reason=reason, title=title)
         return deny_outcome(params)
 
-    def _allow(reason: str) -> dict[str, Any]:
+    def _allow(reason: str, always: bool = False) -> dict[str, Any]:
         if not allows:
             return _deny("agent offered no allow option")
         mirror_decision("allow", mode=mode, risk=risk, reason=reason, title=title)
-        outcome = allow_outcome(params)
+        outcome = allow_outcome(params, always)
         return outcome if outcome is not None else deny_outcome(params)
 
     if mode == "plan":
@@ -277,7 +301,7 @@ def decide_permission(
             return _deny("host policy deny rule wins over bypass")
         return _allow("bypass mode explicit opt-in")
 
-    summary = f"acp {agent or 'agent'}: {title or risk + ' tool call'}"
+    summary = f"{agent.removeprefix('acp.') or 'agent'}: {title or risk + ' tool call'}"
     if mode == "ask":
         if not approval_transport_armed():
             return _deny("ask mode without armed approval transport fails closed")
@@ -289,14 +313,16 @@ def decide_permission(
             user=user,
         )
         if approved:
-            return _allow("approved through host approval plane")
+            return _allow("approved through host approval plane", approved == "always")
         return _deny("denied through host approval plane")
 
     # auto: existing policy/rules
     rule = _policy_decision(risk)
     if rule == "deny":
         return _deny("host policy deny rule")
-    if rule == "ask" and approval_transport_armed():
+    if not level and rule != "ask":
+        return _allow("auto mode policy")
+    if approval_transport_armed():
         approved = run_approval_plane(
             tool="acp.permission",
             args={"title": title, "risk": risk, "toolCall": tool_call},
@@ -305,6 +331,6 @@ def decide_permission(
             user=user,
         )
         if approved:
-            return _allow("approved through host approval plane (policy ask rule)")
-        return _deny("denied through host approval plane (policy ask rule)")
-    return _allow("auto mode policy")
+            return _allow("approved by the person", approved == "always")
+        return _deny("refused by the person")
+    return _deny("needs a yes and nobody can be asked")

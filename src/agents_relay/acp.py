@@ -777,6 +777,8 @@ class _AgentConn:
         self.results: dict[Any, dict[str, Any]] = {}
         self.on_update: Callable[[dict[str, Any]], None] | None = None
         self.permission_context: dict[str, Any] = {}
+        self._titles: dict[str, str] = {}
+        self.refused = ""  # the last step that got a no
         self.last_activity = time.monotonic()
         self._reader = threading.Thread(target=self._pump, daemon=True)
         self._reader.start()
@@ -802,6 +804,9 @@ class _AgentConn:
                 continue
             if msg.get("method") == "session/update" and self.on_update:
                 self.last_activity = time.monotonic()
+                update = (msg.get("params") or {}).get("update") or {}
+                if update.get("title") and update.get("toolCallId"):
+                    self._titles[str(update["toolCallId"])] = str(update["title"])
                 self.on_update(msg.get("params") or {})
                 continue
             if msg.get("method") and mid is not None:
@@ -813,13 +818,30 @@ class _AgentConn:
         method = msg["method"]
         if method == "session/request_permission":
             ctx = dict(self.permission_context)
-            outcome = decide_permission(msg.get("params") or {}, **ctx)
+            params = dict(msg.get("params") or {})
+            call = params.get("toolCall")
+            if isinstance(call, dict) and not call.get("title"):
+                # Named when it started; nobody can say yes to a nameless step.
+                params["toolCall"] = {**call, "title": self._titles.get(str(call.get("toolCallId")), "")}
+            try:
+                outcome = decide_permission(params, **ctx)
+            except Exception as exc:  # noqa: BLE001 - an unanswered agent waits forever
+                sys.stderr.write(f"acp permission check failed, refused: {exc!r}\n")
+                outcome = {"outcome": {"outcome": "cancelled"}}
+            self._note_refusal(params, outcome)
             self.writer.respond(msg["id"], outcome)
         else:
             # fs/terminal/elicitation not advertised; refuse loudly.
             self.writer.respond_error(
                 msg["id"], ERR_METHOD_NOT_FOUND, f"client has no {method}"
             )
+
+    def _note_refusal(self, params: dict[str, Any], outcome: dict[str, Any]) -> None:
+        picked = (outcome.get("outcome") or {}).get("optionId")
+        allowed = any(
+            opt.get("optionId") == picked and str(opt.get("kind") or "").startswith("allow")
+            for opt in params.get("options") or [] if isinstance(opt, dict))
+        self.refused = "" if allowed else str((params.get("toolCall") or {}).get("title") or "a step")
 
     def request(
         self,
@@ -973,6 +995,41 @@ def acp_provider_name() -> str:
     return f"acp.{name}"
 
 
+def _authenticate(
+    conn: _AgentConn, methods: list[dict[str, Any]], provider: str, timeout: float = 0
+) -> Any:
+    """Sign in with the stored key, if there is one. Returns the agent's error."""
+    api_key = acp_api_key(provider)
+    if not methods or not api_key:
+        return None
+    method = next((m for m in methods if m.get("id") == "api-key"), None)
+    if method:
+        # The agent keeps this key instead of the login it has, so a person who
+        # signed in with a subscription would suddenly pay per use.
+        status = conn.request("authentication/status", {}, timeout=timeout).get("result") or {}
+        if status.get("type") in ("chat-gpt", "gateway"):
+            return None
+    return conn.request(
+        "authenticate",
+        {
+            "methodId": str((method or methods[0]).get("id")),
+            "meta": {"api_key": api_key},
+            "_meta": {"api-key": {"apiKey": api_key}},
+        },
+        timeout=timeout,
+    ).get("error")
+
+
+_OPTION_KINDS = ("model", "mode", "thought_level", "speed")
+
+
+def _option_kind(option: dict[str, Any]) -> str:
+    """Which of our settings an agent's option is. Agents choose the ids
+    themselves (Codex: ``reasoning_effort``), the category says what it means."""
+    oid = str(option.get("id") or "")
+    return oid if oid in _OPTION_KINDS else str(option.get("category") or "")
+
+
 def _acp_probe_defaults() -> dict[str, Any]:
     """Fresh probe row shape — lists must never be shared between rows."""
     return {
@@ -1028,20 +1085,11 @@ def probe_acp_agent(
         out["auth_methods"] = [
             str(m.get("id") or "") for m in auth_methods if m.get("id")
         ]
-        api_key = acp_api_key(provider)
-        if auth_methods and api_key:
-            res = conn.request(
-                "authenticate",
-                {
-                    "methodId": str(auth_methods[0].get("id")),
-                    "meta": {"api_key": api_key},
-                },
-                timeout=timeout,
-            )
-            if "error" in res:
-                out["error"] = f"authenticate: {res['error']}"
-                out["auth_required"] = True
-                return out
+        refused = _authenticate(conn, auth_methods, provider, timeout)
+        if refused:
+            out["error"] = f"authenticate: {refused}"
+            out["auth_required"] = True
+            return out
         res = conn.request(
             "session/new", {"cwd": os.getcwd(), "mcpServers": []}, timeout=timeout
         )
@@ -1063,9 +1111,10 @@ def probe_acp_agent(
                 "current": str(opt.get("currentValue") or ""),
                 "options": values,
             })
-            if oid in ("model", "mode", "thought_level", "speed"):
-                out[oid] = str(opt.get("currentValue") or "")
-                out[oid + "s"] = values
+            kind = _option_kind(opt)
+            if kind in _OPTION_KINDS and not out[kind + "s"]:
+                out[kind] = str(opt.get("currentValue") or "")
+                out[kind + "s"] = values
         return out
     finally:
         conn.close()
@@ -1468,9 +1517,13 @@ def _emit_acp_usage(result: Any, model: str, cost_usd: float = 0.0) -> None:
         usage = {}
     if not usage and cost_usd <= 0:
         return
+    tokens_in = usage.get("inputTokens")
+    if usage.get("totalTokens") and usage.get("outputTokens") is not None:
+        # Some agents leave out what came from the cache, the total has it.
+        tokens_in = usage["totalTokens"] - usage["outputTokens"]
     _emit_acp_sideband(
         "usage",
-        tokens_in=usage.get("inputTokens"),
+        tokens_in=tokens_in,
         tokens_out=usage.get("outputTokens"),
         model=model,
         **({"est_cost_usd": round(cost_usd, 6)} if cost_usd > 0 else {}),
@@ -1556,7 +1609,7 @@ def _acp_content_text(content: Any) -> str:
 
 
 def _tool_result_preview(update: dict[str, Any]) -> str:
-    text = _acp_content_text(update.get("content"))
+    text = _acp_content_text(update.get("content")) or str(update.get("output") or "")
     if text:
         return text[:400]
     return _json_preview(update.get("rawOutput"), 400)
@@ -1776,6 +1829,7 @@ def run_acp_turn(
             "session": session,
             "user": user,
             "agent": provider,
+            "level": acp_mode,
         }
     except (FileNotFoundError, OSError) as exc:
         detail = " ".join(str(exc).split()) or exc.__class__.__name__
@@ -1802,20 +1856,15 @@ def run_acp_turn(
             initialize_result=init_result,
         )
         auth_methods = init_result.get("authMethods") or []
-        api_key = acp_api_key(provider)
-        if auth_methods and api_key:
-            res = conn.request(
-                "authenticate",
-                {"methodId": str(auth_methods[0].get("id")), "meta": {"api_key": api_key}},
-            )
-            if "error" in res:
-                sys.stderr.write(f"acp authenticate failed: {res['error']}\n")
-                return 1
+        refused = _authenticate(conn, auth_methods, provider)
+        if refused:
+            sys.stderr.write(f"acp authenticate failed: {refused}\n")
+            return 1
         # No key: proceed anyway — the agent may already be authenticated
         # out-of-band (`devin auth login` creds, SSH, etc.). Keep the auth
         # guidance local and emit it only when session creation actually fails.
         auth_hint = ""
-        if auth_methods and not api_key:
+        if auth_methods and not acp_api_key(provider):
             auth_hint = (
                 f"acp agent requests auth ({', '.join(str(m.get('id')) for m in auth_methods)}) — "
                 "set AGENTS_ACP_API_KEY or the per-provider variant in env/host vault\n"
@@ -1862,6 +1911,10 @@ def run_acp_turn(
             stored.pop("costUsd", None)
             _save_state()
 
+        option_ids = {
+            _option_kind(option): str(option.get("id"))
+            for option in reversed((res.get("result") or {}).get("configOptions") or [])
+        }
         for config_id, value in (
             ("model", model),
             ("mode", acp_mode),
@@ -1872,7 +1925,7 @@ def run_acp_turn(
                 continue
             res = conn.request(
                 "session/set_config_option",
-                {"sessionId": acp_sid, "configId": config_id, "value": value},
+                {"sessionId": acp_sid, "configId": option_ids.get(config_id, config_id), "value": value},
             )
             if "error" in res:
                 sys.stderr.write(
@@ -1891,6 +1944,12 @@ def run_acp_turn(
             for field in ("title", "name", "kind", "status", "rawInput", "rawOutput", "content"):
                 if field in update and update[field] is not None:
                     state[field] = update[field]
+            # A command an agent ran itself: its output comes beside the content.
+            meta = update.get("_meta") if isinstance(update.get("_meta"), dict) else {}
+            for field in ("terminal_output", "terminal_output_delta"):
+                if isinstance(meta.get(field), dict):
+                    before = state.get("output", "") if field.endswith("delta") else ""
+                    state["output"] = (before + str(meta[field].get("data") or ""))[:400]
             return tool_id, state
 
         def _tool_labels(state: dict[str, Any]) -> tuple[str, str]:
@@ -2020,6 +2079,12 @@ def run_acp_turn(
         before = float(stored.get("costUsd") or 0)
         _emit_acp_usage(res.get("result"), model or provider, spent["now"] - before)
         stored["costUsd"] = max(before, spent["now"])
+        if (res.get("result") or {}).get("stopReason") == "cancelled" and conn.refused:
+            # The agent stops at a no without a word.
+            note = f"Not allowed, so I stopped here: `{conn.refused[:200]}`"
+            pieces.append(f"\n\n{note}" if pieces else note)
+            if deliver == "stream":
+                sys.stdout.write(pieces[-1])
         reply_text = "".join(pieces)
         if deliver != "stream" and reply_text:
             sys.stdout.write(reply_text)

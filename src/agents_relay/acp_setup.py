@@ -37,7 +37,7 @@ _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f]")
 _INSTALL_TIMEOUT_SEC = 180.0
 _AUTH_URL_WAIT_SEC = 6.0
 _AUTH_SUBMIT_WAIT_SEC = 15.0
-_AUTH_SESSION_TTL_SEC = 300.0
+_AUTH_SESSION_TTL_SEC = 900.0  # as long as a device code is valid
 _TAIL_MAX = 2048
 
 
@@ -113,7 +113,7 @@ CURATED_ACP_SPECS: dict[str, dict[str, Any]] = {
         "provider_name": "acp.codex",
         "label": "Codex CLI",
         "binary": "codex-acp",
-        "alt_binaries": ("codex",),
+        "alt_binaries": (),
         "command": "codex-acp",
         "description": "Codex through the ACP adapter",
         "api_key_env": "OPENAI_API_KEY",
@@ -373,6 +373,23 @@ def resolve_spec_exe(spec: dict[str, Any], *, refresh: bool = False) -> str | No
     return None
 
 
+def auth_exe(spec: dict[str, Any]) -> str | None:
+    """The program that signs in. npm links only the adapter, the CLI it
+    brought along stays in the ``node_modules`` of its package."""
+    name = str(spec.get("auth_binary") or spec["binary"])
+    hit = _resolve_exe(name)
+    adapter = None if hit else resolve_spec_exe(spec)
+    if not adapter:
+        return hit
+    package = str(spec["install"]()[0][-1])
+    windows_root = Path(adapter).parent / "node_modules" / package  # no symlink there
+    for root in (*Path(adapter).resolve().parents, windows_root):
+        found = shutil.which(name, path=str(root / "node_modules" / ".bin"))
+        if found:
+            return found
+    return None
+
+
 def _resolve_cli_exe(binary: str) -> str | None:
     """Resolve an install-tool CLI through PATH plus CLI fallback dirs."""
     hit = shutil.which(binary)
@@ -456,8 +473,7 @@ def auth_kind_for(spec: dict[str, Any], *, resolved: str | None = None) -> str:
     if resolved is None:
         resolved = resolve_spec_exe(spec) or ""
     if resolved:
-        auth_exe = _resolve_exe(str(spec.get("auth_binary") or spec["binary"]))
-        if auth_exe:
+        if auth_exe(spec):
             return str(spec["auth_kind_windows"] if _windows() else spec["auth_kind_posix"])
     if spec.get("auth_fallback_kind"):
         return str(spec["auth_fallback_kind"])
@@ -499,7 +515,15 @@ def check_auth_status(agent_id: str, *, resolved: str | None = None) -> bool | N
             except OSError:
                 pass
         return False
-    # claude/codex: a configured host key is the only non-network signal.
+    if spec["id"] == "codex":
+        exe = auth_exe(spec)
+        if not exe:
+            return None
+        try:
+            return _run_cmd([exe, "login", "status"], 5, env=_cli_child_env()).returncode == 0
+        except Exception:
+            return None
+    # claude: a configured host key is the only non-network signal.
     env_key = str(spec.get("api_key_env") or "")
     if env_key:
         if os.environ.get(env_key, "").strip():
@@ -815,11 +839,11 @@ def start_auth(agent_id: str, config: Any = None, on_done: Any = None) -> dict[s
     kind = auth_kind_for(spec)
     if kind == "api_key":
         raise ProviderError(400, f"{spec['label']} supports API key auth only on this host")
-    auth_exe = _resolve_exe(str(spec.get("auth_binary") or spec["binary"]))
-    if not auth_exe:
+    exe = auth_exe(spec)
+    if not exe:
         raise ProviderError(400, f"{spec.get('auth_binary') or spec['binary']} CLI is not installed on this host")
     sub_args = spec["auth_argv_windows"] if _windows() else spec["auth_argv_posix"]
-    argv = [auth_exe] + [str(a) for a in sub_args]
+    argv = [exe] + [str(a) for a in sub_args]
     use_pty = kind == "manual_code" and not _windows()
     cancel_auth(agent_id, "")  # one open auth flow per agent
     session_id = uuid.uuid4().hex[:12]
