@@ -218,7 +218,7 @@ class TestSetup(unittest.TestCase):
         spec = acp_setup.agent_spec("codex")
         with self.found(codex_acp=str(self.adapter)):
             self.assertEqual(acp_setup.auth_kind_for(spec), "browser")
-            self.assertEqual(os.path.realpath(acp_setup.auth_exe(spec)), os.path.realpath(self.codex))
+            self.assertEqual(os.path.realpath(acp_setup.auth_command(spec)[0]), os.path.realpath(self.codex))
 
     def test_plain_codex_is_not_the_adapter(self):
         with self.found(codex="/usr/bin/codex"):

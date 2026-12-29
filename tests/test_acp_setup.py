@@ -329,11 +329,11 @@ class TestAcpAuthFlow(unittest.TestCase):
             self.assertEqual(status["status"], "cancelled")
 
     def test_api_key_only_agent_refuses_interactive_auth(self):
-        # claude CLI absent -> auth falls back to api_key -> no browser flow
-        with _patch_exe({"claude-agent-acp"}):
-            self.assertEqual(acp_setup.auth_kind_for(acp_setup.agent_spec("claude")), "api_key")
+        # codex CLI absent -> auth falls back to api_key -> no browser flow
+        with _patch_exe({"codex-acp"}):
+            self.assertEqual(acp_setup.auth_kind_for(acp_setup.agent_spec("codex")), "api_key")
             with self.assertRaises(ProviderError) as ctx:
-                acp_setup.start_auth("claude", config=None)
+                acp_setup.start_auth("codex", config=None)
             self.assertEqual(ctx.exception.status, 400)
             self.assertIn("API key auth only", ctx.exception.message)
 

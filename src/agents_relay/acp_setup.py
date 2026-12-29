@@ -23,6 +23,7 @@ import threading
 import time
 import urllib.request
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,7 @@ _URL_RE = re.compile(r"https://[^\s\"'<>\x1b\x00-\x1f]+")
 _DEVICE_CODE_RE = re.compile(r"\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f]")
 
-_INSTALL_TIMEOUT_SEC = 180.0
+_INSTALL_TIMEOUT_SEC = 600.0  # each agent brings a program of 200 MB
 _AUTH_URL_WAIT_SEC = 6.0
 _AUTH_SUBMIT_WAIT_SEC = 15.0
 _AUTH_SESSION_TTL_SEC = 900.0  # as long as a device code is valid
@@ -99,9 +100,10 @@ CURATED_ACP_SPECS: dict[str, dict[str, Any]] = {
         "description": "Claude Code through the ACP adapter",
         "api_key_env": "ANTHROPIC_API_KEY",
         "install": lambda: _install_argv_npm("@agentclientprotocol/claude-agent-acp"),
-        # auth rides the claude CLI when present; otherwise the host vault
-        # ANTHROPIC_API_KEY is the only path.
+        # The adapter brings Claude Code along and hands it what follows --cli.
         "auth_binary": "claude",
+        "auth_through_adapter": ("--cli",),
+        "auth_status_argv": ["auth", "status"],
         "auth_argv_posix": ["auth", "login"],
         "auth_argv_windows": ["auth", "login"],
         "auth_kind_posix": "browser",
@@ -119,6 +121,7 @@ CURATED_ACP_SPECS: dict[str, dict[str, Any]] = {
         "api_key_env": "OPENAI_API_KEY",
         "install": lambda: _install_argv_npm("@agentclientprotocol/codex-acp"),
         "auth_binary": "codex",
+        "auth_status_argv": ["login", "status"],
         "auth_argv_posix": ["login", "--device-auth"],
         "auth_argv_windows": ["login", "--device-auth"],
         "auth_kind_posix": "browser",
@@ -133,7 +136,7 @@ _NPM_BLOCKED = "Node.js / npm is required on this host to install {binary}"
 # --- pinned Node.js bootstrap (stdlib only) ---------------------------------
 #
 # claude/codex install through npm, but the stock Klanker container ships no
-# node. Instead of baking node into the image we download a pinned, checksum-
+# node, and neither does Windows. Instead of baking node into the image we download a pinned, checksum-
 # verified official tarball into the persistent ~/.local prefix (/data/.local
 # inside Docker) — surviving container recreations because /data is a volume.
 # URLs, versions and checksums are hardcoded here only; HTTP callers can never
@@ -157,6 +160,14 @@ NODE_BOOTSTRAP_TARBALLS: dict[str, tuple[str, str]] = {
         "https://nodejs.org/dist/v22.23.5/node-v22.23.5-darwin-x64.tar.xz",
         "d68bf234a07781141dfca61ae4461c24560f70bd53223d76a41529eb02e8554e",
     ),
+    "win-x64": (
+        "https://nodejs.org/dist/v22.23.5/node-v22.23.5-win-x64.zip",
+        "4a191082e9706866830379d577d2cc8a50c776fcd9436a8d061b063ed0d9a0e3",
+    ),
+    "win-arm64": (
+        "https://nodejs.org/dist/v22.23.5/node-v22.23.5-win-arm64.zip",
+        "c1856817f611738c77534efbff8a5a17990593eab24046bc8d2c23a77a160d13",
+    ),
 }
 
 
@@ -166,6 +177,8 @@ def _node_bootstrap_arch() -> str | None:
         system = "linux"
     elif sys.platform == "darwin":
         system = "darwin"
+    elif sys.platform == "win32":
+        system = "win"
     else:
         return None
     machine = platform.machine().lower()
@@ -189,6 +202,13 @@ def _private_node_dir(arch: str) -> Path:
     )
 
 
+def _node_programs(root: Path) -> tuple[Path, Path]:
+    """(node, npm) of an unpacked Node.js; Windows has them at the top."""
+    if root.name.split("-")[-2] == "win":
+        return root / "node.exe", root / "npm.cmd"
+    return root / "bin" / "node", root / "bin" / "npm"
+
+
 def _exec_file(path: Path) -> bool:
     try:
         return path.exists() and os.access(path, os.X_OK)
@@ -201,11 +221,9 @@ def _find_private_npm() -> tuple[str, str] | None:
     arch = _node_bootstrap_arch()
     if arch is None:
         return None
-    node_bin = _private_node_dir(arch) / "bin"
-    npm = node_bin / "npm"
-    node = node_bin / "node"
+    node, npm = _node_programs(_private_node_dir(arch))
     if _exec_file(node) and _exec_file(npm):
-        return (str(npm), str(node_bin))
+        return (str(npm), str(npm.parent))
     return None
 
 
@@ -295,6 +313,14 @@ def _ensure_node_runtime() -> tuple[str, str]:
         return _ensure_node_runtime_locked()
 
 
+def _offer_node(root: Path) -> None:
+    """On Windows ``_fallback_cli_dirs`` names the folder itself."""
+    if _windows():
+        return
+    for program in _node_programs(root):
+        _link_local_bin(program, program.name)
+
+
 def _ensure_node_runtime_locked() -> tuple[str, str]:
     arch = _node_bootstrap_arch()
     if arch is None:
@@ -303,9 +329,7 @@ def _ensure_node_runtime_locked() -> tuple[str, str]:
         )
     existing = _find_private_npm()
     if existing is not None:
-        node_bin = Path(existing[1])
-        _link_local_bin(node_bin / "node", "node")
-        _link_local_bin(node_bin / "npm", "npm")
+        _offer_node(_private_node_dir(arch))
         return existing
     pinned = NODE_BOOTSTRAP_TARBALLS.get(arch)
     if pinned is None:
@@ -314,7 +338,7 @@ def _ensure_node_runtime_locked() -> tuple[str, str]:
     root = _local_prefix() / "share" / "klanker-node"
     downloads = root / ".downloads"
     downloads.mkdir(parents=True, exist_ok=True)
-    part = downloads / f"node-{NODE_BOOTSTRAP_VERSION}-{arch}.tar.xz.part"
+    part = downloads / f"{url.rsplit('/', 1)[-1]}.part"
     try:
         _download_file(url, part)
         if _sha256_file(part) != expected_sha256:
@@ -328,11 +352,14 @@ def _ensure_node_runtime_locked() -> tuple[str, str]:
     staging = root / f".staging-{uuid.uuid4().hex[:12]}"
     staging.mkdir(parents=True, exist_ok=True)
     try:
-        _safe_extract_tar_xz(part, staging)
+        if url.endswith(".zip"):
+            with zipfile.ZipFile(part) as archive:
+                archive.extractall(staging)  # drops "..", drives and leading slashes
+        else:
+            _safe_extract_tar_xz(part, staging)
         extracted = staging / f"node-{NODE_BOOTSTRAP_VERSION}-{arch}"
-        node_bin = extracted / "bin"
-        if not (node_bin / "node").exists() or not (node_bin / "npm").exists():
-            raise RuntimeError("pinned Node.js tarball is missing bin/node or bin/npm")
+        if not all(program.exists() for program in _node_programs(extracted)):
+            raise RuntimeError("pinned Node.js archive is missing node or npm")
         final = _private_node_dir(arch)
         if final.exists():
             shutil.rmtree(final, ignore_errors=True)
@@ -343,10 +370,9 @@ def _ensure_node_runtime_locked() -> tuple[str, str]:
             part.unlink()
         except OSError:
             pass
-    node_bin = _private_node_dir(arch) / "bin"
-    _link_local_bin(node_bin / "node", "node")
-    _link_local_bin(node_bin / "npm", "npm")
-    return (str(node_bin / "npm"), str(node_bin))
+    _offer_node(final)
+    npm = _node_programs(final)[1]
+    return (str(npm), str(npm.parent))
 
 
 def agent_spec(agent_id: str) -> dict[str, Any]:
@@ -373,21 +399,23 @@ def resolve_spec_exe(spec: dict[str, Any], *, refresh: bool = False) -> str | No
     return None
 
 
-def auth_exe(spec: dict[str, Any]) -> str | None:
-    """The program that signs in. npm links only the adapter, the CLI it
-    brought along stays in the ``node_modules`` of its package."""
+def auth_command(spec: dict[str, Any]) -> list[str]:
+    """The program that signs in, ``[]`` when there is none. npm links only the
+    adapter, the CLI it brought along stays inside its package."""
     name = str(spec.get("auth_binary") or spec["binary"])
     hit = _resolve_exe(name)
     adapter = None if hit else resolve_spec_exe(spec)
     if not adapter:
-        return hit
+        return [hit] if hit else []
+    if spec.get("auth_through_adapter"):
+        return [adapter, *spec["auth_through_adapter"]]
     package = str(spec["install"]()[0][-1])
     windows_root = Path(adapter).parent / "node_modules" / package  # no symlink there
     for root in (*Path(adapter).resolve().parents, windows_root):
         found = shutil.which(name, path=str(root / "node_modules" / ".bin"))
         if found:
-            return found
-    return None
+            return [found]
+    return []
 
 
 def _resolve_cli_exe(binary: str) -> str | None:
@@ -450,7 +478,7 @@ def install_blocked_reason(spec: dict[str, Any]) -> str:
     """Empty when install can run; concise human reason otherwise."""
     if spec["id"] in ("claude", "codex"):
         # A fallback-visible or private npm is enough; without one, the pinned
-        # bootstrap still unblocks supported Linux/macOS hosts.
+        # bootstrap still unblocks supported hosts.
         if _resolve_npm_runtime() is None and _node_bootstrap_arch() is None:
             return _NPM_BLOCKED.format(binary=spec["binary"])
     if spec["id"] == "devin":
@@ -473,7 +501,7 @@ def auth_kind_for(spec: dict[str, Any], *, resolved: str | None = None) -> str:
     if resolved is None:
         resolved = resolve_spec_exe(spec) or ""
     if resolved:
-        if auth_exe(spec):
+        if auth_command(spec):
             return str(spec["auth_kind_windows"] if _windows() else spec["auth_kind_posix"])
     if spec.get("auth_fallback_kind"):
         return str(spec["auth_fallback_kind"])
@@ -515,15 +543,6 @@ def check_auth_status(agent_id: str, *, resolved: str | None = None) -> bool | N
             except OSError:
                 pass
         return False
-    if spec["id"] == "codex":
-        exe = auth_exe(spec)
-        if not exe:
-            return None
-        try:
-            return _run_cmd([exe, "login", "status"], 5, env=_cli_child_env()).returncode == 0
-        except Exception:
-            return None
-    # claude: a configured host key is the only non-network signal.
     env_key = str(spec.get("api_key_env") or "")
     if env_key:
         if os.environ.get(env_key, "").strip():
@@ -535,7 +554,13 @@ def check_auth_status(agent_id: str, *, resolved: str | None = None) -> bool | N
                 return True
         except Exception:
             pass
-    return None
+    command = auth_command(spec)
+    if not command:
+        return None
+    try:
+        return _run_cmd([*command, *spec["auth_status_argv"]], 5, env=_cli_child_env()).returncode == 0
+    except Exception:
+        return None
 
 
 # --- install jobs -----------------------------------------------------------
@@ -583,7 +608,7 @@ def _run_install(agent_id: str, job: dict[str, Any], config: Any, on_done: Any) 
     spec = agent_spec(agent_id)
     argv, _tools = spec["install"]()
     env: dict[str, str] | None = None
-    if spec["id"] in ("claude", "codex") and not _windows():
+    if spec["id"] in ("claude", "codex"):
         runtime = _resolve_npm_runtime()
         if runtime is None:
             # No host-visible npm: bootstrap the pinned private runtime into
@@ -597,7 +622,12 @@ def _run_install(agent_id: str, job: dict[str, Any], config: Any, on_done: Any) 
                 return
         npm_path, npm_bin_dir = runtime
         package = str(argv[-1])
-        argv = [npm_path, "install", "-g", "--prefix", str(_local_prefix()), package]
+        argv = [npm_path, "install", "-g", package]
+        if not _windows():
+            argv[3:3] = ["--prefix", str(_local_prefix())]
+        elif _find_private_npm() == runtime:
+            # Next to node.exe, where the .cmd files of npm look for it first.
+            argv[3:3] = ["--prefix", npm_bin_dir]
         env = _npm_install_env(npm_bin_dir)
     try:
         if env is None:
@@ -739,7 +769,7 @@ def _spawn_auth(argv: list[str], use_pty: bool) -> tuple[subprocess.Popen, Any]:
 
     proc = subprocess.Popen(
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, env=child_env,
+        stderr=subprocess.STDOUT, env=child_env, start_new_session=True,
     )
 
     def write_pipe(data: bytes) -> None:
@@ -839,11 +869,11 @@ def start_auth(agent_id: str, config: Any = None, on_done: Any = None) -> dict[s
     kind = auth_kind_for(spec)
     if kind == "api_key":
         raise ProviderError(400, f"{spec['label']} supports API key auth only on this host")
-    exe = auth_exe(spec)
-    if not exe:
+    command = auth_command(spec)
+    if not command:
         raise ProviderError(400, f"{spec.get('auth_binary') or spec['binary']} CLI is not installed on this host")
     sub_args = spec["auth_argv_windows"] if _windows() else spec["auth_argv_posix"]
-    argv = [exe] + [str(a) for a in sub_args]
+    argv = [*command, *map(str, sub_args)]
     use_pty = kind == "manual_code" and not _windows()
     cancel_auth(agent_id, "")  # one open auth flow per agent
     session_id = uuid.uuid4().hex[:12]
@@ -947,6 +977,18 @@ def get_auth_status(agent_id: str, session_id: str) -> dict[str, Any]:
     return _auth_session_public(session)
 
 
+def _end_sign_in(proc: Any) -> None:
+    """Also the program behind npm's starter: while it lives, its open pipe
+    makes ``close`` wait forever."""
+    from .jobs import kill_process_tree
+
+    try:
+        kill_process_tree(getattr(proc, "pid", 0))
+        proc.terminate()
+    except Exception:
+        pass
+
+
 def cancel_auth(agent_id: str, session_id: str) -> dict[str, Any]:
     cancelled = 0
     with _AUTH_LOCK:
@@ -962,10 +1004,7 @@ def cancel_auth(agent_id: str, session_id: str) -> dict[str, Any]:
         proc = session.get("proc")
         io = session.get("io")
         if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+            _end_sign_in(proc)
         if io is not None:
             try:
                 io["close"]()
@@ -1010,10 +1049,7 @@ def shutdown_acp_setup() -> None:
         proc = session.get("proc")
         io = session.get("io")
         if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+            _end_sign_in(proc)
         if io is not None:
             try:
                 io["close"]()
