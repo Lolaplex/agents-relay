@@ -33,6 +33,8 @@ from .read_cache import relay_read_cache
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]")
 _URL_RE = re.compile(r"https://[^\s\"'<>\x1b\x00-\x1f]+")
 _DEVICE_CODE_RE = re.compile(r"\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b")
+_CODE_PROMPT_RE = re.compile(r"paste\s+(?:the\s+)?code\s+here", re.IGNORECASE)
+_CODE_PROMPT_PREFIX_RE = re.compile(r"^.*?paste\s+(?:the\s+)?code\s+here[^>]*>\s*", re.IGNORECASE)
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f]")
 
 _INSTALL_TIMEOUT_SEC = 600.0  # each agent brings a program of 200 MB
@@ -101,13 +103,17 @@ CURATED_ACP_SPECS: dict[str, dict[str, Any]] = {
         "api_key_env": "ANTHROPIC_API_KEY",
         "install": lambda: _install_argv_npm("@agentclientprotocol/claude-agent-acp"),
         # The adapter brings Claude Code along and hands it what follows --cli.
+        # `claude auth login` opens the browser and simultaneously prompts
+        # `Paste code here if prompted > ` on stdin over a plain pipe — both
+        # the localhost callback and a pasted code complete sign-in.
         "auth_binary": "claude",
         "auth_through_adapter": ("--cli",),
         "auth_status_argv": ["auth", "status"],
         "auth_argv_posix": ["auth", "login"],
         "auth_argv_windows": ["auth", "login"],
-        "auth_kind_posix": "browser",
-        "auth_kind_windows": "browser",
+        "auth_kind_posix": "manual_code",
+        "auth_kind_windows": "manual_code",
+        "auth_pty_posix": False,
         "auth_fallback_kind": "api_key",
     },
     "codex": {
@@ -813,6 +819,21 @@ def _auth_session_public(session: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _auth_error_from_buffer(session: dict[str, Any]) -> str:
+    if session.get("use_pty"):
+        # never risk leaking a PTY-echoed code into the error surface
+        return ""
+    for line in reversed((session.get("buffer") or "").splitlines()):
+        line = line.strip()
+        line = _CODE_PROMPT_PREFIX_RE.sub("", line).strip()
+        if not line or line.startswith("https://"):
+            continue
+        if line.startswith("Opening browser to sign in") or line.startswith("If the browser didn't open"):
+            continue
+        return line[:240]
+    return ""
+
+
 def _finish_auth(session: dict[str, Any], rc: int | None, on_done: Any) -> None:
     if session["status"] in ("done", "error"):
         return
@@ -827,7 +848,11 @@ def _finish_auth(session: dict[str, Any], rc: int | None, on_done: Any) -> None:
                 pass
     elif session["status"] != "cancelled":
         session["status"] = "error"
-        session["error"] = session.get("error") or f"auth process exited with code {rc}"
+        session["error"] = (
+            session.get("error")
+            or _auth_error_from_buffer(session)
+            or f"auth process exited with code {rc}"
+        )
     session["finished_at"] = time.time()
 
 
@@ -847,6 +872,10 @@ def _auth_reader(session: dict[str, Any], proc: subprocess.Popen, io: Any, on_do
                     match = _DEVICE_CODE_RE.search(session["buffer"])
                     if match:
                         session["user_code"] = match.group(1)
+                if not session.get("needs_code") and _CODE_PROMPT_RE.search(session["buffer"]):
+                    session["needs_code"] = True
+                    if session["status"] == "awaiting_browser":
+                        session["status"] = "awaiting_code"
             rc = proc.poll()
             if rc is not None and not chunk:
                 _finish_auth(session, rc, on_done)
@@ -874,7 +903,7 @@ def start_auth(agent_id: str, config: Any = None, on_done: Any = None) -> dict[s
         raise ProviderError(400, f"{spec.get('auth_binary') or spec['binary']} CLI is not installed on this host")
     sub_args = spec["auth_argv_windows"] if _windows() else spec["auth_argv_posix"]
     argv = [*command, *map(str, sub_args)]
-    use_pty = kind == "manual_code" and not _windows()
+    use_pty = bool(spec.get("auth_pty_posix", kind == "manual_code")) and not _windows()
     cancel_auth(agent_id, "")  # one open auth flow per agent
     session_id = uuid.uuid4().hex[:12]
     session: dict[str, Any] = {
@@ -889,6 +918,7 @@ def start_auth(agent_id: str, config: Any = None, on_done: Any = None) -> dict[s
         "created_at": time.time(),
         "finished_at": None,
         "buffer": "",
+        "use_pty": use_pty,
     }
     try:
         proc, io = _spawn_auth(argv, use_pty)
@@ -903,6 +933,7 @@ def start_auth(agent_id: str, config: Any = None, on_done: Any = None) -> dict[s
         name=f"acp-auth-{agent_id}", daemon=True,
     )
     reader.start()
+    session["reader"] = reader
     session["on_done"] = on_done
     # Give the child a moment to print its sign-in URL or fail fast.
     deadline = time.time() + _AUTH_URL_WAIT_SEC
@@ -913,7 +944,7 @@ def start_auth(agent_id: str, config: Any = None, on_done: Any = None) -> dict[s
             break
         time.sleep(0.05)
     if session["status"] == "starting":
-        session["status"] = "awaiting_code" if kind == "manual_code" else "awaiting_browser"
+        session["status"] = "awaiting_code" if session.get("needs_code") else "awaiting_browser"
     return _auth_session_public(session)
 
 
@@ -940,26 +971,35 @@ def submit_auth_code(agent_id: str, session_id: str, code: str) -> dict[str, Any
         raise ProviderError(404, "auth session not found")
     proc = session.get("proc")
     io = session.get("io")
-    if proc is None or io is None:
+    if (
+        proc is None
+        or io is None
+        or proc.poll() is not None
+        or session["status"] in ("done", "error", "cancelled")
+    ):
         raise ProviderError(400, "auth session is no longer live")
     clean = str(code or "").strip()
     if not clean:
         raise ProviderError(400, "code is required")
     # The code goes straight into the child terminal — never logged, never
     # stored on the session dict.
-    newline = b"\r" if session.get("needs_code") and os.name != "nt" else b"\n"
+    newline = b"\r" if session.get("use_pty") and os.name != "nt" else b"\n"
     try:
         io["write"](clean.encode("utf-8") + newline)
     except OSError as exc:
         raise ProviderError(400, f"auth process no longer accepts input: {exc}")
     session["status"] = "verifying"
     deadline = time.time() + _AUTH_SUBMIT_WAIT_SEC
+    reader = session.get("reader")
     while time.time() < deadline:
         if session["status"] in ("done", "error"):
             break
         rc = proc.poll()
-        if rc is not None and session["status"] == "verifying":
-            _finish_auth(session, rc, session.get("on_done"))
+        if rc is not None:
+            if reader is not None and reader.is_alive():
+                reader.join(timeout=1.0)
+            if session["status"] == "verifying":
+                _finish_auth(session, rc, session.get("on_done"))
             break
         time.sleep(0.05)
     return _auth_session_public(session)
@@ -973,6 +1013,9 @@ def get_auth_status(agent_id: str, session_id: str) -> dict[str, Any]:
     if session["status"] in ("awaiting_code", "awaiting_browser", "starting", "verifying"):
         proc = session.get("proc")
         if proc is not None and proc.poll() is not None:
+            reader = session.get("reader")
+            if reader is not None and reader.is_alive():
+                reader.join(timeout=0.5)
             _finish_auth(session, proc.returncode, session.get("on_done"))
     return _auth_session_public(session)
 
