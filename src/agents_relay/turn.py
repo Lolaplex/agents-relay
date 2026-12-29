@@ -23,7 +23,7 @@ log = logging.getLogger("agents_relay.turn")
 LOOP_TRAILER_MARKER = "---agents-loop-trailer---"
 SIDEBAND_PREFIX = "__KLANKER_EVT__ "
 STRUCTURED_EVENT_TYPES = frozenset({
-    "thought", "tool_start", "tool_progress", "tool_end", "usage", "tier",
+    "thought", "tool_start", "tool_progress", "tool_end", "usage", "tier", "usage_limit",
     "artifact", "artifacts",
 })
 TURN_MODES = frozenset({"auto", "fast", "agent", "deep"})

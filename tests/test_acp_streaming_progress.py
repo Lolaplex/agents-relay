@@ -411,3 +411,29 @@ def test_todo_list_and_tokens_of_an_agent_are_shown(tmp_path: Path, monkeypatch:
     assert [e["result_preview"] for e in rows] == ["→ step 1\n○ step 2", "✓ step 1\n→ step 2"]
     usage = next(e for e in events if e["type"] == "usage")
     assert (usage["tokens_in"], usage["tokens_out"], usage["model"]) == (10, 2, "acp.fake")
+
+
+def test_a_used_up_plan_is_reported_with_its_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    prompt = "\n".join([
+        _update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "half"}}),
+        'send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32003, "message": "You have hit your limit",'
+        ' "data": {"resetsAt": "2030-01-01T00:00:00Z"}}})',
+    ])
+    calls: list[dict] = []
+    monkeypatch.setattr(acp, "_record_acp_chat", lambda store, **kwargs: calls.append(kwargs) or True)
+    rc, out, err = _run_turn(tmp_path, monkeypatch, _write_agent(tmp_path / "limit_agent.py", prompt))
+    assert rc == 1
+    event = next(json.loads(line.partition(" ")[2]) for line in err.splitlines() if '"usage_limit"' in line)
+    assert (event["text"], event["resets_at"]) == ("You have hit your limit", 1893456000.0)
+    assert _event_payload({"meta": {}}, StreamEvent(type="usage_limit", text=event["text"], data=event)) == event
+    assert (calls[-1]["interrupted"], calls[-1]["error"]) == ("limit", "You have hit your limit")
+    trailer = json.loads(out.partition(LOOP_TRAILER_MARKER)[2].strip().splitlines()[0])
+    assert trailer["error"] == "You have hit your limit"
+
+
+def test_every_way_an_agent_names_its_limit() -> None:
+    old = {"code": -32603, "message": "x", "data": {"errorKind": "rate_limit", "rateLimit": {"resetsAt": 1893456000}}}
+    assert acp.usage_limit(old) == ("x", 1893456000.0)
+    assert acp.usage_limit({"code": -32003}) == ("Usage limit reached", 0.0)
+    assert acp.usage_limit({"code": -32603, "message": "crash"}) is None
+    assert acp.usage_limit("timeout") is None

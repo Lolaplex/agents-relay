@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Scanned PDFs are shown to every model that sees images. With the default `auto` they never were. Up to 10 pages, and a notice when there are more.
 
 ### Added
+- `usage_limit`: an external agent whose plan is used up (ACP `-32003`) is reported with its reset time, and the chat shows the agent's own message instead of a JSON object.
 - Enforced strict device key-auth (`RELAY_REQUIRE_DEVICE_KEYAUTH=1`) refusing bearer-only auth for keyed devices with HTTP 401 `keyauth_required`.
 - Wired portable actor identity (`upsert_known_as`) into web, Telegram DM, and Discord DM owner ingress paths.
 - Added scanned-PDF vision fallback (`expand_scanned_pdfs`) in `attachments.py` with local/remote endpoint privacy disclosure and loud fallback notice when rasterization is unavailable.

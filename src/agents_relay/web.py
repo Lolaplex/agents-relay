@@ -1268,6 +1268,9 @@ def _event_payload(entry: dict[str, Any], event: Any) -> dict[str, Any] | None:
             "est_cost_usd": d.get("est_cost_usd"),
             "model": str(d.get("model") or ""),
         }
+    if event.type == "usage_limit":
+        d = getattr(event, "data", None) or {}
+        return {"type": "usage_limit", "text": event.text, "resets_at": float(d.get("resets_at") or 0)}
     if event.type in ("approval_wait", "approval_resolved"):
         d = getattr(event, "data", None) or {}
         payload = dict(d) if isinstance(d, dict) else {}
