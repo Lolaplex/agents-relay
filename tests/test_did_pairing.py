@@ -384,6 +384,52 @@ class TestDidPairing(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_stolen_bearer_without_key_refused_in_strict_mode(self):
+        """Stolen-bearer falsifier: attacker copies a keyed device's bearer
+        token but does not possess the private key. With
+        RELAY_REQUIRE_DEVICE_KEYAUTH=1 the bearer-only request is refused
+        loudly (401 keyauth_required); a valid key-auth proof still
+        succeeds."""
+        srv = _Srv(_cfg())
+        try:
+            created = self._create_remote_pair(srv)
+            key, did = _keypair()
+            st, res = srv.req(
+                "POST", "/v1/pair/redeem",
+                _redeem_body(created["code"], key, did))
+            self.assertEqual(st, 200, res)
+            device_id, token = res["device_id"], res["token"]
+
+            with patch.dict(os.environ,
+                            {"RELAY_REQUIRE_DEVICE_KEYAUTH": "1"}):
+                # attacker replays the copied bearer token — no key proof
+                st, out = srv.req(
+                    "POST", "/v1/hub/send",
+                    {"ch": device_id, "msgs": []},
+                    headers={"Authorization": f"Bearer {token}",
+                             "X-Device-Id": device_id})
+                self.assertEqual(st, 401, out)
+                self.assertIsInstance(out, dict)
+                self.assertEqual(out.get("error"), "keyauth_required", out)
+
+                # the legitimate owner with key proof still authenticates
+                hdrs = self._keyauth_headers(srv, device_id, key, did)
+                st, out = srv.req(
+                    "POST", "/v1/hub/send",
+                    {"ch": device_id, "msgs": []}, headers=hdrs)
+                self.assertNotEqual(st, 401, out)
+
+            # outside strict mode the grace behavior is unchanged:
+            # bearer-only still connects (deprecated but working)
+            st, out = srv.req(
+                "POST", "/v1/hub/send",
+                {"ch": device_id, "msgs": []},
+                headers={"Authorization": f"Bearer {token}",
+                         "X-Device-Id": device_id})
+            self.assertNotEqual(st, 401, out)
+        finally:
+            srv.close()
+
     def test_keyauth_unknown_device_refused(self):
         srv = _Srv(_cfg())
         try:

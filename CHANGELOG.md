@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Enforced strict device key-auth (`RELAY_REQUIRE_DEVICE_KEYAUTH=1`) refusing bearer-only auth for keyed devices with HTTP 401 `keyauth_required`.
+- Wired portable actor identity (`upsert_known_as`) into web, Telegram DM, and Discord DM owner ingress paths.
 - Added scanned-PDF vision fallback (`expand_scanned_pdfs`) in `attachments.py` with local/remote endpoint privacy disclosure and loud fallback notice when rasterization is unavailable.
 
 ### Changed
