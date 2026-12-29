@@ -120,3 +120,28 @@ def test_non_pdf_untouched(monkeypatch, tmp_path):
         endpoint_url="http://localhost:1", notes=notes)
     assert out == [str(img)]
     assert notes == []
+
+
+def test_more_pages_than_shown_are_mentioned(monkeypatch, tmp_path, pdf):
+    monkeypatch.setattr(attachments, "_pdf_text", lambda p: "")
+    monkeypatch.setattr(attachments, "_rasterize_pdf", lambda p, d, m: ([f"p{i}.png" for i in range(m)], ""))
+    notes: list[str] = []
+    out = attachments.expand_scanned_pdfs([str(pdf)], tmp_path, vision_enabled=True, max_pages=3, notes=notes)
+    assert len(out) == 1 + 3
+    assert "only the first 3" in notes[-1]
+
+
+@pytest.mark.parametrize("sees_images", [True, False])
+def test_the_model_of_the_turn_decides_about_scans(monkeypatch, tmp_path, sees_images):
+    work = tmp_path / "work"
+    work.mkdir()
+    scan = work / "scan.pdf"
+    scan.write_bytes(b"%PDF-1.4 fake")
+    asked = []
+    monkeypatch.setattr(attachments, "_trust_roots", lambda *_a: [tmp_path])
+    monkeypatch.setattr(attachments, "_pdf_text", lambda p: "")
+    monkeypatch.setattr(attachments, "_rasterize_pdf", lambda p, d, m: (["p1.png"], ""))
+    monkeypatch.setattr(attachments, "vision_active", lambda _c, provider, **_k: asked.append(provider) or sees_images)
+    done = attachments.prepare_turn_files([str(scan)], config=None, workdir=str(work), provider="some.model")
+    assert asked == ["some.model"]
+    assert ("p1.png" in done.paths) is sees_images

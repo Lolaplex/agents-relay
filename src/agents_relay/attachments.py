@@ -374,6 +374,7 @@ def prepare_turn_files(
     config: RelayConfig | None,
     workspace: str = "",
     workdir: str = "",
+    provider: str = "",
 ) -> PreparedAttachments:
     """Copy trusted attachments into `<workdir>/.relay-inbox`.
 
@@ -423,8 +424,8 @@ def prepare_turn_files(
             continue
         out.append(str(copied))
     if session is not None:
-        vision_on, endpoint = _scanned_pdf_defaults(config)
-        if vision_on:
+        endpoint = os.environ.get("AGENTS_VISION_ENDPOINT", "").strip()
+        if vision_active(config, provider):
             mirror = _mirror_root(session)
             scan_notes: list[str] = []
             if mirror is not None:
@@ -997,7 +998,7 @@ def expand_scanned_pdfs(
     *,
     vision_enabled: bool,
     endpoint_url: str = "",
-    max_pages: int = 5,
+    max_pages: int = 10,
     notes: list[str] | None = None,
 ) -> list[str]:
     """Rasterize scanned PDFs in `paths` into PNGs under `out_dir`.
@@ -1024,7 +1025,8 @@ def expand_scanned_pdfs(
             continue  # no extractor: cannot tell scanned from text PDF
         if text.strip():
             continue  # text PDF: the loop reads it as text
-        pngs, error = _rasterize_pdf(path, dest, max_pages)
+        # One more than shown tells whether there are more.
+        pngs, error = _rasterize_pdf(path, dest, max_pages + 1)
         if error:
             _note(
                 notes,
@@ -1033,24 +1035,9 @@ def expand_scanned_pdfs(
                 "nothing of this file.",
             )
             continue
-        out.extend(pngs)
-        _note(notes, scanned_pdf_privacy_notice(path.name, endpoint_url, len(pngs)))
+        shown = pngs[:max_pages]
+        out.extend(shown)
+        _note(notes, scanned_pdf_privacy_notice(path.name, endpoint_url, len(shown)))
+        if len(pngs) > len(shown):
+            _note(notes, f"{path.name} has more pages. The model sees only the first {len(shown)}.")
     return out
-
-
-def _scanned_pdf_defaults(config: RelayConfig | None) -> tuple[bool, str]:
-    """Vision decision and endpoint the preparation path uses by default.
-
-    Vision counts as enabled when the relay mode is `on` or `AGENTS_VISION`
-    forces it; `auto` cannot resolve a provider here, so it stays off.
-    The endpoint comes from `AGENTS_VISION_ENDPOINT` when set.
-    """
-    mode = vision_mode(config)
-    if mode == "on":
-        enabled = True
-    elif mode == "off":
-        enabled = False
-    else:
-        enabled = os.environ.get("AGENTS_VISION", "").strip().lower() in _ON
-    endpoint = os.environ.get("AGENTS_VISION_ENDPOINT", "").strip()
-    return enabled, endpoint
