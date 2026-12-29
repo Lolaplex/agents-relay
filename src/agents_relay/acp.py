@@ -648,6 +648,9 @@ def _fallback_cli_dirs() -> list[str]:
             candidates.append(os.path.join(local, "devin", "cli", "bin"))
         if profile:
             candidates.append(os.path.join(profile, ".local", "bin"))
+            candidates.extend(_versioned_bin_dirs(os.path.join(
+                profile, ".local", "share", "klanker-node", "node-*"
+            )))
         if appdata:
             candidates.append(os.path.join(appdata, "npm"))
         if local:
