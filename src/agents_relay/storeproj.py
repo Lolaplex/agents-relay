@@ -319,10 +319,6 @@ def _meta_from(session_id: str, attrs: dict[str, str],
     }
 
 
-def _meta_for(conn, session_id: str, live: list[dict]) -> dict[str, Any]:
-    return _meta_from(
-        session_id, _session_attrs(conn, session_id), live)
-
 
 _SESSIONS_SEEN: dict[str, tuple[tuple, bytes]] = {}
 
@@ -648,17 +644,6 @@ def _node() -> str:
         return f"host_{socket.gethostname()}"
 
 
-def _node_part(node: str) -> str:
-    try:
-        from agents_store.hlc import normalize_node_id
-
-        return normalize_node_id(node)
-    except Exception:  # noqa: BLE001 - older agents-store without hlc
-        import re
-
-        return re.sub(r"[^A-Za-z0-9_-]", "_", node or "relay")[:32] \
-            or "relay"
-
 
 def _next_seq(conn, origin_actor: str) -> int:
     """Next origin_seq — continues past anything the store already
@@ -831,18 +816,6 @@ def clear_persona_tombstone(ws, persona_id: str, *, node: str = "") -> bool:
     finally:
         conn.close()
 
-
-def synced_messages(ws, session_id: str) -> list[dict]:
-    """Live ``msg:*`` rows ``{role,text,ts,host,persona,user,user_name}``."""
-    conn = _connect(ws)
-    if conn is None:
-        return []
-    try:
-        return _shape_msgs(_live(conn, session_id))
-    except Exception:
-        return []
-    finally:
-        conn.close()
 
 
 def _shape_msgs(live: list[dict]) -> list[dict]:

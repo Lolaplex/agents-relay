@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from agents_relay.config import RelayConfig
-from agents_relay.jobs import reset_registry
+from agents_relay.jobs import JobRegistry
 from agents_relay.loop_client import LoopTurnResult
 
 
@@ -30,6 +30,10 @@ def _cfg(**overrides) -> RelayConfig:
     )
     base.update(overrides)
     return RelayConfig(**base)
+
+
+def _registry(cfg: RelayConfig) -> JobRegistry:
+    return JobRegistry(max_per_chat=cfg.max_jobs_per_chat, max_global=cfg.max_jobs)
 
 
 def _result(reply: str = "pong", **overrides) -> LoopTurnResult:
@@ -185,7 +189,7 @@ class TestDiscordConfig(unittest.TestCase):
 class TestDiscordInbound(unittest.TestCase):
     def setUp(self) -> None:
         self.cfg = _cfg()
-        self.registry = reset_registry(self.cfg)
+        self.registry = _registry(self.cfg)
         self.io = DiscordIoCapture()
         self.patcher = self.io.patch()
         self.patcher.start()
@@ -193,7 +197,6 @@ class TestDiscordInbound(unittest.TestCase):
     def tearDown(self) -> None:
         self.patcher.stop()
         self.registry.shutdown()
-        reset_registry(self.cfg)
 
     def test_inject_runs_turn_and_deletes_thinking(self):
         from agents_relay.discord_adapter import inject_text
@@ -314,7 +317,7 @@ class TestDiscordAuthorization(unittest.TestCase):
 class TestDiscordDispatch(unittest.TestCase):
     def setUp(self) -> None:
         self.cfg = _cfg()
-        self.registry = reset_registry(self.cfg)
+        self.registry = _registry(self.cfg)
         self.io = DiscordIoCapture()
         self.patcher = self.io.patch()
         self.patcher.start()
@@ -322,7 +325,6 @@ class TestDiscordDispatch(unittest.TestCase):
     def tearDown(self) -> None:
         self.patcher.stop()
         self.registry.shutdown()
-        reset_registry(self.cfg)
 
     def _wait_event(self, event: threading.Event) -> None:
         self.assertTrue(event.wait(2.0), "timed out waiting for discord job")
@@ -613,7 +615,7 @@ class TestDiscordDispatch(unittest.TestCase):
 class TestDiscordAmbient(unittest.TestCase):
     def setUp(self) -> None:
         self.cfg = _cfg(discord_ambient=True, discord_require_mention=False)
-        self.registry = reset_registry(self.cfg)
+        self.registry = _registry(self.cfg)
         self.io = DiscordIoCapture()
         self.patcher = self.io.patch()
         self.patcher.start()
@@ -621,7 +623,6 @@ class TestDiscordAmbient(unittest.TestCase):
     def tearDown(self) -> None:
         self.patcher.stop()
         self.registry.shutdown()
-        reset_registry(self.cfg)
 
     def _wait_event(self, event: threading.Event) -> None:
         self.assertTrue(event.wait(2.0), "timed out waiting for discord job")
@@ -823,7 +824,7 @@ class TestDiscordAmbient(unittest.TestCase):
         from agents_relay.discord_adapter import dispatch_message
 
         cfg = _cfg(discord_ambient=True, discord_require_mention=True)
-        registry = reset_registry(cfg)
+        registry = _registry(cfg)
         try:
             done = threading.Event()
             with patch("agents_relay.discord_adapter._record_ambient_message") as rec:
@@ -839,7 +840,6 @@ class TestDiscordAmbient(unittest.TestCase):
             self.assertEqual(registry.list_chat("discord:777:123"), [])
         finally:
             registry.shutdown()
-            reset_registry(cfg)
 
 
 class TestDiscordApprovals(unittest.TestCase):
@@ -964,7 +964,7 @@ class TestDiscordGateway(unittest.TestCase):
         from agents_relay.discord_adapter import DiscordEventRouter
 
         cfg = _cfg()
-        registry = reset_registry(cfg)
+        registry = _registry(cfg)
         done = threading.Event()
         io = DiscordIoCapture()
         try:
@@ -981,20 +981,18 @@ class TestDiscordGateway(unittest.TestCase):
                 self.assertTrue(done.wait(2.0))
         finally:
             registry.shutdown()
-            reset_registry(cfg)
 
     def test_router_swallows_malformed_event_after_logging(self):
         from agents_relay.discord_adapter import DiscordEventRouter
 
         cfg = _cfg()
-        registry = reset_registry(cfg)
+        registry = _registry(cfg)
         try:
             router = DiscordEventRouter(cfg, on_turn=lambda **kw: _result(), registry=registry)
             with self.assertLogs("agents_relay.discord", level="ERROR"):
                 router.dispatch("MESSAGE_CREATE", {"channel_id": "123", "author": {"id": "42"}, "type": "not-an-int"})
         finally:
             registry.shutdown()
-            reset_registry(cfg)
 
     def test_gateway_ws_url_and_identify_payload(self):
         from agents_relay.discord_adapter import GATEWAY_INTENTS, gateway_ws_url, identify_payload

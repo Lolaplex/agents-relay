@@ -10,7 +10,7 @@ from agents_store.ingest import ingest  # noqa: E402
 from agents_workspace import Host  # noqa: E402
 
 from agents_relay.storeproj import (  # noqa: E402
-    PersonaProjectionError, synced_dead, synced_messages, synced_personas,
+    PersonaProjectionError, synced_dead, synced_personas,
     synced_sessions, tombstone_session, union_events)
 from agents_relay.workspaces import (  # noqa: E402
     create_persona, delete_persona, delete_session, get_persona, get_session,
@@ -726,10 +726,10 @@ def test_synced_session_past_sqlite_variable_limit(ws, store_db):
         ts = f"2026-11-20T09:{i // 60:02d}:{i % 60:02d}Z"
         _msg(store_db, "s2", ts, "user" if i % 2 else "assistant",
              f"m{i}", seq=i + 1)
-    msgs = synced_messages(ws, "s2")
+    msgs = union_events(ws, "s2", [])
     assert len(msgs) == 1200
-    assert msgs[0]["text"] == "m0"
-    assert msgs[-1]["text"] == "m1199"
+    assert msgs[0]["metadata"]["content"] == "m0"
+    assert msgs[-1]["metadata"]["content"] == "m1199"
     rows = list_sessions(ws, persona="default")
     assert rows[0]["id"] == "s2"
 

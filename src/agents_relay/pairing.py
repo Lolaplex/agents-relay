@@ -83,16 +83,6 @@ def revoke_grant_jti(
         return dict(row, jti=clean)
 
 
-def clear_revoked_grant_jtis() -> None:
-    """Test hook: remove the host-local revocation ledger when it exists."""
-    with _REVOKED_LOCK:
-        try:
-            _revoked_grants_path().unlink()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass
-
 
 def _mint_code() -> str:
     raw = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(_CODE_LEN))

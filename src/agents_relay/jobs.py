@@ -395,18 +395,6 @@ def get_registry(config) -> JobRegistry:
         return _REGISTRY
 
 
-def reset_registry(config=None) -> JobRegistry:
-    """Test helper. Closes the previous registry so it cannot start more work."""
-    global _REGISTRY
-    with _REG_LOCK:
-        if _REGISTRY is not None:
-            _REGISTRY._closed = True
-        per = getattr(config, "max_jobs_per_chat", 3) if config is not None else 3
-        glob = getattr(config, "max_jobs", 8) if config is not None else 8
-        idir = str(Path(config.state_dir) / "interrupts") if config is not None else ""
-        _REGISTRY = JobRegistry(max_per_chat=per, max_global=glob, interrupt_dir=idir)
-        return _REGISTRY
-
 
 def shutdown_jobs() -> None:
     with _REG_LOCK:

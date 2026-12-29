@@ -927,13 +927,6 @@ def delete_provider(name: str, config: Any = None) -> None:
     relay_read_cache.invalidate("provider-agent-exe")
 
 
-def acp_models_cache_clear(name: str, config: Any = None) -> None:
-    from .acp import acp_models_cache_path
-
-    cache = acp_models_cache_path(name, config)
-    if cache.is_file():
-        cache.unlink()
-
 
 def probe_provider(config: Any, name: str) -> dict[str, Any]:
     """Health/auth status for the settings test button."""

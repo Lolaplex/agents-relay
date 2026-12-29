@@ -1,7 +1,6 @@
-"""Lightweight, non-blocking PyPI update check for CLI / MCP entrypoints."""
+"""Lightweight, non-blocking PyPI update check for the CLI entrypoint."""
 from __future__ import annotations
 
-import functools
 import json
 import os
 import sys
@@ -22,8 +21,6 @@ _CI_KEYS = (
     "CIRCLECI",
 )
 
-# Process-local: one MCP PyPI check (and at most one notice) per package.
-_mcp_checked: set[str] = set()
 
 
 def _env_truthy(name: str) -> bool:
@@ -126,45 +123,3 @@ def check_for_updates(
         sys.stderr.write(format_notice(package_name, current_version, latest) + "\n")
         sys.stderr.flush()
 
-
-def mcp_update_notice(
-    package_name: str,
-    current_version: str,
-    cache_ttl_sec: int = 86400,
-    timeout: float = 1.0,
-) -> str:
-    """One-line notice for the first MCP tool response this process; else empty."""
-    if package_name in _mcp_checked:
-        return ""
-    _mcp_checked.add(package_name)
-    latest = latest_available(
-        package_name,
-        current_version,
-        cache_ttl_sec=cache_ttl_sec,
-        timeout=timeout,
-    )
-    if not latest:
-        return ""
-    return format_notice(package_name, current_version, latest)
-
-
-def attach_mcp_update_notice(mcp: object, package_name: str, current_version: str) -> None:
-    """Wrap future ``add_tool`` registrations so the first str result may get a notice.
-
-    Call once right after ``FastMCP(...)`` and before ``@mcp.tool()`` decorators.
-    """
-    original = mcp.add_tool  # type: ignore[attr-defined]
-
-    def add_tool(fn, *args, **kwargs):  # type: ignore[no-untyped-def]
-        @functools.wraps(fn)
-        def wrapped(*a, **kw):
-            result = fn(*a, **kw)
-            if isinstance(result, str):
-                notice = mcp_update_notice(package_name, current_version)
-                if notice and not result.startswith(notice):
-                    return f"{notice}\n\n{result}"
-            return result
-
-        return original(wrapped, *args, **kwargs)
-
-    mcp.add_tool = add_tool  # type: ignore[method-assign]

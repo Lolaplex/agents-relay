@@ -33,7 +33,7 @@ from .approvals import (
 from .attachments import MAX_ATTACHMENT_BYTES, read_capped, safe_filename
 from .chat_auth import ChatAccess, access_for_actor, actor_with_member, sole_person
 from .chat_control import jobs_text as _jobs_text
-from .chat_control import parse_control_command, parse_telegram_control_command
+from .chat_control import parse_telegram_control_command
 from .chat_feedback import reaction_target
 from .chat_types import ChatActor, ConversationRef, actor_display
 from .config import RelayConfig
@@ -46,7 +46,6 @@ from .telegram_format import (
     format_telegram_html,
     humanize_status,
     split_telegram_html,
-    status_html,
     visible_reply,
 )
 
@@ -541,45 +540,6 @@ def chat_allowed(chat_id: int, config: RelayConfig) -> bool:
         return True
     return False
 
-
-def resolve_delivery(spec: str, config: RelayConfig) -> tuple[list[int], list[str]]:
-    """Parse a delivery spec into Telegram chat ids.
-
-    ``"telegram:<chat>"``, comma-separated targets, ``telegram:*``/``all`` for
-    every allowlisted chat, and ``none``/``off`` to suppress delivery. A bare
-    numeric value is treated as ``telegram:<id>``. Unknown channels and chats
-    outside the allowlist come back in ``skipped``.
-    """
-    chats: list[int] = []
-    skipped: list[str] = []
-    for part in (spec or "").split(","):
-        part = part.strip()
-        if not part:
-            continue
-        channel, sep, user = part.partition(":")
-        channel = channel.strip().lower()
-        user = user.strip()
-        if channel in ("none", "off") and not sep:
-            return [], skipped
-        if not sep:
-            user = "all" if channel == "telegram" else channel
-            channel = "telegram"
-        if channel != "telegram":
-            skipped.append(part)
-            continue
-        if user in ("*", "all"):
-            chats.extend(int(c) for c in config.telegram_allowed_chat_ids)
-            continue
-        try:
-            chat = int(user)
-        except ValueError:
-            skipped.append(part)
-            continue
-        if chat_allowed(chat, config):
-            chats.append(chat)
-        else:
-            skipped.append(part)
-    return list(dict.fromkeys(chats)), skipped
 
 
 def send_to_user(
