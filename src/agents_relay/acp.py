@@ -34,6 +34,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, TextIO
 
@@ -1533,6 +1534,30 @@ def _emit_acp_usage(result: Any, model: str, cost_usd: float = 0.0) -> None:
     )
 
 
+def usage_limit(error: Any) -> tuple[str, float] | None:
+    """``(message, reset time or 0)`` when the plan or budget of the agent is used up.
+
+    ACP's code is -32003 with ``data.resetsAt`` (RFC 3339). Older Claude
+    adapters name the reset in ``data.rateLimit`` as epoch seconds.
+    """
+    if not isinstance(error, dict):
+        return None
+    data = error.get("data") if isinstance(error.get("data"), dict) else {}
+    if error.get("code") != -32003 and data.get("errorKind") != "rate_limit":
+        return None
+    old = data.get("rateLimit") if isinstance(data.get("rateLimit"), dict) else {}
+    raw = data.get("resetsAt") or old.get("resetsAt") or 0
+    try:
+        resets_at = float(raw)
+    except (TypeError, ValueError):
+        try:
+            when = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            resets_at = (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).timestamp()
+        except ValueError:
+            resets_at = 0.0
+    return str(error.get("message") or "Usage limit reached")[:500], resets_at
+
+
 def _emit_acp_refusal(config_id: str, value: str, error: Any) -> None:
     """A choice the agent did not accept, as a failed step in the chat."""
     detail = error.get("data") or error.get("message") if isinstance(error, dict) else error
@@ -1633,7 +1658,7 @@ def _record_acp_chat(
     provider: str = "",
     model: str = "",
     sync_scope: str = "",
-    interrupted: bool = False,
+    interrupted: bool | str = False,
     error: str = "",
 ) -> bool:
     """Append one schema-compatible chat event for a foreign ACP turn."""
@@ -1668,7 +1693,7 @@ def _record_acp_chat(
     if model:
         extra["model"] = model
     if interrupted:
-        extra["interrupted"] = True
+        extra["interrupted"] = interrupted
     if error:
         extra["error"] = error
     try:
@@ -2101,6 +2126,10 @@ def run_acp_turn(
             trailer["alias"] = alias
         if "error" in res:
             error_text = "timeout" if timed_out else str(res.get("error") or prompt_error or "session/prompt failed")
+            limit = None if timed_out else usage_limit(res.get("error"))
+            if limit is not None:
+                error_text = limit[0]
+                _emit_acp_sideband("usage_limit", text=limit[0], resets_at=limit[1])
             if reply_text.strip():
                 _record_acp_chat(
                     trace_store,
@@ -2108,7 +2137,7 @@ def run_acp_turn(
                     content=reply_text,
                     provider=provider,
                     model=model,
-                    interrupted=True,
+                    interrupted="limit" if limit is not None else True,
                     error=error_text,
                     **trace_kwargs,
                 )
