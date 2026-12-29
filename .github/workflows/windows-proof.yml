@@ -3,6 +3,7 @@ on: {push: {branches: [fix/windows-agent-install]}}
 jobs:
   proof:
     runs-on: windows-latest
+    timeout-minutes: 7
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -13,7 +14,7 @@ jobs:
         run: |
           python scripts/dev-suite.py
           pip install -e .
-      - shell: python
+      - shell: python -u {0}
         run: |
           import os, time, json, subprocess, shutil
           from urllib.parse import urlsplit
@@ -32,11 +33,11 @@ jobs:
               argv = acp._resolve_spawn_argv([acp_setup.agent_spec(agent)["command"]])
               p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=acp_setup._cli_child_env(), text=True, encoding="utf-8")
               p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}) + "\n"); p.stdin.flush()
-              print("speaks ACP:", p.stdout.readline()[:160]); p.kill()
+              print("speaks ACP:", p.stdout.readline()[:160]); subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
               print("command", acp_setup.auth_command(acp_setup.agent_spec(agent)), "signed in:", acp_setup.check_auth_status(agent))
               s = acp_setup.start_auth(agent)
               for _ in range(20):
                   if s.get("url"): break
                   time.sleep(1); s = acp_setup.get_auth_status(agent, s["session_id"]) if hasattr(acp_setup, "get_auth_status") else acp_setup._auth_session_public(acp_setup._find_session(agent, s["session_id"]))
               print("sign-in page:", urlsplit(s.get("url") or "").netloc, "code shown:", bool(s.get("user_code")), s["status"], s.get("error"))
-              acp_setup.cancel_auth(agent, "")
+              t = time.time(); acp_setup.cancel_auth(agent, ""); print("cancelled in", round(time.time() - t, 1), "s")

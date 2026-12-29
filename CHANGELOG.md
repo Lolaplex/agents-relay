@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Codex and Claude Code install with one click on Windows, also without Node.js. Klanker brings its own there, as on Linux and macOS. With Node.js installed the click failed too, because `npm` is `npm.cmd`.
+- Cancelling a sign-in no longer hangs when the agent was started by npm.
 - Claude Code signs in through the browser right after the install. Before, only an API key was offered.
 - Codex works as an external agent after the one-click install. ChatGPT sign-in uses the Codex that came with the adapter (before, only an API key was offered), the sign-in state is shown, a stored OpenAI key reaches it and never replaces a ChatGPT login, effort and speed reach it under its own names, and the output of its commands and all tokens are shown. A plain `codex` no longer counts as the installed adapter.
 - What an external agent asks reaches the person. In a chat with a permission level every question of Devin, Claude Code or Codex was answered with yes without anybody seeing it. Helpers without a level still work on their own. "Allow always" is kept by the agent, the question names the step, and the chat says what was refused.

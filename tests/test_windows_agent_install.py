@@ -66,3 +66,25 @@ def test_a_changed_download_is_refused(windows, monkeypatch):
 def test_claude_signs_in_with_the_program_its_adapter_brings(monkeypatch):
     monkeypatch.setattr(acp_setup, "_resolve_exe", lambda name, **_k: "/x/claude-agent-acp" if name == "claude-agent-acp" else None)
     assert acp_setup.auth_command(acp_setup.agent_spec("claude")) == ["/x/claude-agent-acp", "--cli"]
+
+
+def test_cancelling_a_sign_in_ends_the_program_behind_the_starter(tmp_path, monkeypatch):
+    """npm starts a program that starts the real one, which keeps the pipe open."""
+    import subprocess
+    import sys
+    import threading
+
+    inner = "import time; print('https://example.com/login', flush=True); time.sleep(60)"
+    outer = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {inner!r}])"
+    monkeypatch.setattr(acp_setup, "resolve_spec_exe", lambda *_a, **_k: "codex-acp")
+    monkeypatch.setattr(acp_setup, "auth_command", lambda _spec: [sys.executable, "-c", outer])
+    monkeypatch.setitem(acp_setup.CURATED_ACP_SPECS["codex"], "auth_argv_posix", [])
+    monkeypatch.setitem(acp_setup.CURATED_ACP_SPECS["codex"], "auth_argv_windows", [])
+    session = acp_setup.start_auth("codex")
+    assert session["url"] == "https://example.com/login"
+    cancel = threading.Thread(target=acp_setup.cancel_auth, args=("codex", session["session_id"]), daemon=True)
+    cancel.start()
+    cancel.join(5)
+    if cancel.is_alive():
+        subprocess.run(["pkill", "-f", "example.com/login"], check=False)
+    assert not cancel.is_alive()

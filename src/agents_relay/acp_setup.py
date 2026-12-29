@@ -769,7 +769,7 @@ def _spawn_auth(argv: list[str], use_pty: bool) -> tuple[subprocess.Popen, Any]:
 
     proc = subprocess.Popen(
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, env=child_env,
+        stderr=subprocess.STDOUT, env=child_env, start_new_session=True,
     )
 
     def write_pipe(data: bytes) -> None:
@@ -977,6 +977,18 @@ def get_auth_status(agent_id: str, session_id: str) -> dict[str, Any]:
     return _auth_session_public(session)
 
 
+def _end_sign_in(proc: Any) -> None:
+    """Also the program behind npm's starter: while it lives, its open pipe
+    makes ``close`` wait forever."""
+    from .jobs import kill_process_tree
+
+    try:
+        kill_process_tree(getattr(proc, "pid", 0))
+        proc.terminate()
+    except Exception:
+        pass
+
+
 def cancel_auth(agent_id: str, session_id: str) -> dict[str, Any]:
     cancelled = 0
     with _AUTH_LOCK:
@@ -992,10 +1004,7 @@ def cancel_auth(agent_id: str, session_id: str) -> dict[str, Any]:
         proc = session.get("proc")
         io = session.get("io")
         if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+            _end_sign_in(proc)
         if io is not None:
             try:
                 io["close"]()
@@ -1040,10 +1049,7 @@ def shutdown_acp_setup() -> None:
         proc = session.get("proc")
         io = session.get("io")
         if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+            _end_sign_in(proc)
         if io is not None:
             try:
                 io["close"]()
