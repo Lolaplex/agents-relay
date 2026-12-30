@@ -30,6 +30,7 @@ WS_PERSONA_FIELDS = frozenset(
         "notes",
         "role",
         "accepts_messages",
+        "team",
         "allow_peers",
         "memory",
         "model",
