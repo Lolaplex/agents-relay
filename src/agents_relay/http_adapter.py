@@ -6346,8 +6346,6 @@ class TurnHandler(BaseHTTPRequestHandler):
         self._write_json({"ok": True, "id": ident, "status": "pending", "note": "pending"}, 200)
 
     def _handle_approvals_get(self, query_params: dict) -> None:
-        from .state import read_json
-
         ctx = self._approval_actor_allowed()
         if not ctx:
             return
@@ -6362,40 +6360,10 @@ class TurnHandler(BaseHTTPRequestHandler):
         ws_ref = str(query_params.get("workspace") or "").strip()
         allow_ws = (ctx.get("allowlist") or frozenset()
                     ) if ctx.get("kind") == "device" else frozenset()
-        pending: list[tuple[float, dict]] = []
-        if adir.is_dir():
-            for path in adir.glob("*.json"):
-                rec = read_json(path)
-                if not rec or rec.get("status") != "pending":
-                    continue
-                req = rec.get("request")
-                if not isinstance(req, dict):
-                    req = {}
-                rec_ws = str(rec.get("workspace") or req.get("workspace") or "").strip()
-                # Fail closed: a ws-scoped filter hides unscoped records
-                # too — a missing rec_ws must never widen visibility
-                # (agents-relay#44).
-                if ws_ref and rec_ws != ws_ref:
-                    continue
-                if allow_ws and rec_ws not in allow_ws:
-                    continue
-                try:
-                    created = float(rec.get("created_at") or 0)
-                except (TypeError, ValueError):
-                    created = 0.0
-                row = {
-                    "id": str(rec.get("id") or path.stem),
-                    "tool": str(req.get("tool") or ""),
-                    "summary": str(req.get("summary") or ""),
-                    "session": str(rec.get("session") or req.get("session") or ""),
-                    "device": str(rec.get("device") or req.get("device") or ""),
-                }
-                if rec_ws:
-                    row["workspace"] = rec_ws
-                if isinstance(req.get("preview"), dict):
-                    row["preview"] = req["preview"]
-                pending.append((created, row))
-        rows = [row for _, row in sorted(pending, key=lambda item: item[0])]
+        from .approvals import pending_rows
+
+        rows = pending_rows(
+            adir, workspace=ws_ref, allow_workspaces=allow_ws)
         self._write_json({"ok": True, "approvals": rows}, 200)
 
     def _approval_actor_allowed(self) -> dict:

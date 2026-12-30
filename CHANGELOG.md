@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Scanned PDFs are shown to every model that sees images. With the default `auto` they never were. Up to 10 pages, and a notice when there are more.
 
 ### Added
+- Turn-ending metadata projection (`turn_end`) for clarification questions and failed or limited turns.
+- Synced session rows expose `ended` and `ended_at` from the last projected user or assistant message.
+- Pending approval projection shared as `pending_rows`, including `created_at`; active runs expose workspace/session pairs.
+- Notifications accept the `question` type with high severity and operator delivery defaults.
 - `usage_limit`: an external agent whose plan is used up (ACP `-32003`) is reported with its reset time, and the chat shows the agent's own message instead of a JSON object.
 - Enforced strict device key-auth (`RELAY_REQUIRE_DEVICE_KEYAUTH=1`) refusing bearer-only auth for keyed devices with HTTP 401 `keyauth_required`.
 - Wired portable actor identity (`upsert_known_as`) into web, Telegram DM, and Discord DM owner ingress paths.

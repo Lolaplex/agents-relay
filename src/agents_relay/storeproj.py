@@ -278,6 +278,8 @@ def _meta_from(session_id: str, attrs: dict[str, str],
         last_active = str(live[-1].get("ts") or "")
     last_message = ""
     last_role = ""
+    ended: dict[str, Any] = {}
+    ended_at = ""
     for row in reversed(live):
         role = str(row.get("role") or "")
         if role not in ("user", "assistant"):
@@ -286,6 +288,14 @@ def _meta_from(session_id: str, attrs: dict[str, str],
         if text:
             last_message = text
             last_role = role
+            ended_at = str(row.get("ts") or "")
+            if role == "assistant" and row.get("end"):
+                try:
+                    parsed = json.loads(str(row.get("end") or ""))
+                except (TypeError, ValueError):
+                    parsed = {}
+                if isinstance(parsed, dict):
+                    ended = parsed
             break
     persona = user = user_name = uid_from_msgs = ""
     for r in live:
@@ -302,6 +312,8 @@ def _meta_from(session_id: str, attrs: dict[str, str],
         "last_active": last_active,
         "last_message": last_message,
         "last_role": last_role,
+        "ended": ended,
+        "ended_at": ended_at,
         # session:host binding when present; else the last projecting host
         "host": str(
             attrs.get("host") or (live[-1].get("host") if live else "") or ""

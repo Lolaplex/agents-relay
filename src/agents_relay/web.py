@@ -1843,6 +1843,19 @@ def cancel_run(run_id: str, *, workspace: str = "") -> dict[str, Any] | None:
     }
 
 
+def active_sessions() -> list[tuple[str, str]]:
+    """``(workspace, session)`` for every run still executing."""
+    with _ACTIVE_LOCK:
+        return [
+            (
+                str((entry.get("meta") or {}).get("workspace") or ""),
+                str((entry.get("meta") or {}).get("session") or ""),
+            )
+            for entry in _ACTIVE.values()
+            if not entry.get("done")
+        ]
+
+
 def active_run_info(workspace: str, session: str) -> dict[str, Any] | None:
     """Live or grace-window run matching one (workspace, session)."""
     ws_ref = str(workspace or "").strip()
