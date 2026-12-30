@@ -21,8 +21,10 @@ mark survives workspace sync replication on both directions.
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import pickle
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -34,7 +36,22 @@ _CHUNK = 500
 
 
 def _clip_preview(text: str, limit: int = 160) -> str:
-    return " ".join(str(text or "").split())[: max(0, int(limit))]
+    return " ".join(_spoken(text).split())[: max(0, int(limit))]
+
+
+_AGENT_MESSAGE_RE = re.compile(r'<untrusted_data source="a2a"[^>]*>(.*)</untrusted_data>\s*', re.S)
+
+
+def _spoken(text: str) -> str:
+    """What was said; a message between agents comes wrapped in transport data."""
+    wrapped = _AGENT_MESSAGE_RE.fullmatch(str(text or ""))
+    if not wrapped:
+        return str(text or "")
+    try:
+        said = json.loads(html.unescape(wrapped.group(1))).get("text")
+    except (ValueError, AttributeError):
+        said = None
+    return said if isinstance(said, str) and said.strip() else str(text)
 
 
 def _timestamp_ms(value: object) -> int:
@@ -267,10 +284,11 @@ def _meta_from(session_id: str, attrs: dict[str, str],
     live = [r for r in live if not (
         r.get("role") == "user" and str(r.get("text") or "").startswith("[team] "))]
     title = str(attrs.get("title") or "")
-    if not title:
+    # Older chats between agents keep the cut-off transport data as their title.
+    if not title or title.startswith('<untrusted_data source="a2a"'):
         title = next(
             (
-                " ".join(str(r.get("text") or "").split())[:160]
+                _clip_preview(str(r.get("text") or ""))
                 for r in live
                 if r.get("role") == "user" and str(r.get("text") or "").strip()
             ),
