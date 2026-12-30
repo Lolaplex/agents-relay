@@ -1,4 +1,4 @@
-"""DID wave D5-D8: signed grants, DID login, passkeys, strict bearer cutover."""
+"""DID wave D5-D8: DID login, passkeys, strict bearer cutover."""
 from __future__ import annotations
 
 import hashlib
@@ -18,13 +18,9 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from nacl.signing import SigningKey
 
 from agents_keys.store import did_key_from_signing_key, sign_b64url
-from agents_wire._keys import did_from_secret
-from agents_wire.grants import GRANT_SCHEMA, sign_ws_grant
 
 from agents_relay import pairing
 from agents_relay.config import RelayConfig
-from agents_relay.devicekeys import pair_proof_message
-from agents_relay.grants import grant_claim_message
 from agents_relay.http_adapter import serve_http
 from agents_relay.webauthn import b64url_encode, normalize_origin
 
@@ -82,16 +78,6 @@ class _Srv:
 def _nacl_key():
     key = SigningKey.generate()
     return key, did_key_from_signing_key(key)
-
-
-def _wire_ed_key():
-    private = ed25519.Ed25519PrivateKey.generate()
-    seed = private.private_bytes(
-        serialization.Encoding.Raw,
-        serialization.PrivateFormat.Raw,
-        serialization.NoEncryption(),
-    )
-    return private, seed, did_from_secret(seed)
 
 
 def _cbor_int(value: int) -> bytes:
@@ -188,205 +174,19 @@ class _Base(unittest.TestCase):
         self.host_dir = host_dir
         self.env = patch.dict(os.environ, {"AGENTS_HOST_DIR": str(host_dir)})
         self.env.start()
-        pairing.clear_revoked_grant_jtis()
-        import agents_relay.http_adapter as ha
         from agents_relay import did_auth
         from agents_relay import webauthn
 
-        self.ha = ha
-        ha.ws_invite_auth = None
-        ha.ws_grant_hook = None
         did_auth.clear_challenges()
         webauthn.clear_challenges()
 
     def tearDown(self) -> None:
-        self.ha.ws_invite_auth = None
-        self.ha.ws_grant_hook = None
         self.env.stop()
         self.td.cleanup()
         pairing.clear_pairs()
 
     def _server(self, **overrides) -> _Srv:
         return _Srv(_cfg(**overrides))
-
-
-class TestSignedWorkspaceGrants(_Base):
-    def _hooks(self):
-        grants = []
-        self.ha.ws_invite_auth = lambda did, ws: True
-        self.ha.ws_grant_hook = lambda did, ws, by: grants.append((did, ws, by))
-        return grants
-
-    def _invite(self, srv: _Srv, ws: str = "w1", **extra) -> dict:
-        body = {"ws": ws, **extra}
-        st, _h, res = srv.req(
-            "POST", "/v1/ws/invite", body,
-            headers={"Authorization": "Bearer expected"})
-        self.assertEqual(st, 200, res)
-        return res
-
-    def _redeem_with_key(self, srv: _Srv, code: str):
-        key, did = _nacl_key()
-        body = {
-            "code": code,
-            "pubkey": did,
-            "pair_sig": sign_b64url(key, pair_proof_message(code, did)),
-        }
-        return srv.req("POST", "/v1/pair/redeem", body)
-
-    def test_signed_invite_create_verify_and_redeem(self):
-        grants = self._hooks()
-        srv = self._server()
-        try:
-            inv = self._invite(srv)
-            grant = inv.get("grant")
-            self.assertEqual(grant["schema"], GRANT_SCHEMA)
-            self.assertEqual(grant["ws_id"], "w1")
-            self.assertEqual(grant["subject_did"], "*")
-
-            st, _h, verified = srv.req(
-                "POST", "/v1/workspaces/w1/grants/verify", {"grant": grant})
-            self.assertEqual(st, 200, verified)
-            self.assertEqual(verified["grant"]["jti"], grant["jti"])
-
-            # Owner/operator device keys are valid grant issuers in addition
-            # to the workspace signing key used for minted invites.
-            from agents_relay.devices import mint_device
-
-            _owner_private, owner_seed, owner_did = _wire_ed_key()
-            mint_device("ownerdev", role="client", pubkey_did=owner_did)
-            owner_grant = sign_ws_grant(
-                owner_seed, ws_id="w1", issuer_device_id="ownerdev",
-                subject_did="*", role="member", ttl_seconds=300)
-            st, _h, owner_verified = srv.req(
-                "POST", "/v1/workspaces/w1/grants/verify", {"grant": owner_grant})
-            self.assertEqual(st, 200, owner_verified)
-
-            st, _h, res = self._redeem_with_key(srv, inv["code"])
-            self.assertEqual(st, 200, res)
-            self.assertEqual(res["mode"], "ws")
-            self.assertEqual(len(grants), 1)
-        finally:
-            srv.close()
-
-    def test_pair_claim_wildcard_and_subject_bound_proof(self):
-        self._hooks()
-        srv = self._server()
-        try:
-            inv = self._invite(srv)
-            st, _h, claimed = srv.req(
-                "POST", "/v1/pair/claim", {"grant": inv["grant"]})
-            self.assertEqual(st, 200, claimed)
-            self.assertEqual(claimed["mode"], "ws")
-            self.assertTrue(claimed["token"])
-
-            key, did = _nacl_key()
-            inv2 = self._invite(srv, subject_did=did)
-            st, _h, refused = srv.req(
-                "POST", "/v1/pair/claim", {"grant": inv2["grant"]})
-            self.assertEqual(st, 403)
-            self.assertEqual(refused["error"], "claim_proof_required")
-            body = {
-                "grant": inv2["grant"],
-                "pubkey": did,
-                "claim_sig": sign_b64url(
-                    key, grant_claim_message(inv2["grant"]["jti"], did)),
-            }
-            st, _h, claimed2 = srv.req("POST", "/v1/pair/claim", body)
-            self.assertEqual(st, 200, claimed2)
-        finally:
-            srv.close()
-
-    def test_revoked_jti_refused_fail_closed(self):
-        self._hooks()
-        srv = self._server()
-        try:
-            inv = self._invite(srv)
-            grant = inv["grant"]
-            st, _h, revoked = srv.req(
-                "POST", "/v1/workspaces/w1/grants/revoke",
-                {"grant": grant},
-                headers={"Authorization": "Bearer expected"})
-            self.assertEqual(st, 200, revoked)
-            st, _h, res = self._redeem_with_key(srv, inv["code"])
-            self.assertEqual(st, 403)
-            self.assertEqual(res["error"], "grant_revoked")
-            st, _h, verify = srv.req(
-                "POST", "/v1/workspaces/w1/grants/verify", {"grant": grant})
-            self.assertEqual(st, 403)
-            self.assertEqual(verify["error"], "grant_revoked")
-        finally:
-            srv.close()
-
-    def test_expired_tampered_wrong_ws_and_untrusted_issuer_refused(self):
-        self._hooks()
-        srv = self._server()
-        try:
-            inv = self._invite(srv)
-            good = inv["grant"]
-
-            tampered = dict(good, role="guest")
-            st, _h, res = srv.req(
-                "POST", "/v1/workspaces/w1/grants/verify", {"grant": tampered})
-            self.assertEqual(st, 403)
-            self.assertEqual(res["error"], "grant_bad_signature")
-
-            st, _h, res = srv.req(
-                "POST", "/v1/workspaces/w2/grants/verify", {"grant": good})
-            self.assertEqual(st, 403)
-            self.assertEqual(res["error"], "grant_workspace_mismatch")
-
-            from agents_keys.store import load, ws_key_slug
-
-            key, _did, _path = load(ws_key_slug("w1"))
-            expired = sign_ws_grant(
-                key.encode(), ws_id="w1", issuer_device_id="issuer",
-                subject_did="*", role="member", ttl_seconds=1,
-                issued_at=int(time.time()) - 120)
-            st, _h, res = srv.req(
-                "POST", "/v1/workspaces/w1/grants/verify", {"grant": expired})
-            self.assertEqual(st, 403)
-            self.assertEqual(res["error"], "grant_expired")
-
-            _private, seed, _bad_did = _wire_ed_key()
-            untrusted = sign_ws_grant(
-                seed, ws_id="w1", issuer_device_id="attacker",
-                subject_did="*", role="member", ttl_seconds=300)
-            st, _h, res = srv.req(
-                "POST", "/v1/workspaces/w1/grants/verify", {"grant": untrusted})
-            self.assertEqual(st, 403)
-            self.assertEqual(res["error"], "grant_untrusted_issuer")
-
-            # Even a registered workspace guest cannot mint member grants —
-            # trust is limited to owner/host/operator identities.
-            from agents_relay.devices import mint_device
-
-            _guest_private, guest_seed, guest_did = _wire_ed_key()
-            mint_device(
-                "guestdev", role="ws_member", allowlist=["w1"],
-                pubkey_did=guest_did)
-            guest_grant = sign_ws_grant(
-                guest_seed, ws_id="w1", issuer_device_id="guestdev",
-                subject_did="*", role="member", ttl_seconds=300)
-            st, _h, res = srv.req(
-                "POST", "/v1/workspaces/w1/grants/verify", {"grant": guest_grant})
-            self.assertEqual(st, 403)
-            self.assertEqual(res["error"], "grant_untrusted_issuer")
-        finally:
-            srv.close()
-
-    def test_require_signed_grants_refuses_legacy_unsigned_pair(self):
-        self._hooks()
-        srv = self._server()
-        try:
-            legacy = pairing.create_pair(mode="ws", ws="w1", granted_by="__admin__")
-            with patch.dict(os.environ, {"RELAY_REQUIRE_SIGNED_GRANTS": "1"}):
-                st, _h, res = srv.req(
-                    "POST", "/v1/pair/redeem", {"code": legacy["code"]})
-            self.assertEqual(st, 403)
-            self.assertEqual(res["error"], "signed_grant_required")
-        finally:
-            srv.close()
 
 
 class TestDidLogin(_Base):
@@ -479,19 +279,6 @@ class TestDidLogin(_Base):
             st, _h, unknown = self._challenge(srv, stranger_did)
             self.assertEqual(st, 403)
             self.assertEqual(unknown["error"], "unknown_did")
-
-            # Even a registered workspace guest must not exchange its scoped
-            # device key for an operator login session.
-            from agents_relay.devices import mint_device
-
-            guest_key, guest_did = _nacl_key()
-            del guest_key
-            mint_device(
-                "guestlogin", role="ws_member", allowlist=["w1"],
-                pubkey_did=guest_did)
-            st, _h, guest_refused = self._challenge(srv, guest_did)
-            self.assertEqual(st, 403)
-            self.assertEqual(guest_refused["error"], "unknown_did")
 
             st, _h, ch3 = self._challenge(srv, did)
             bad_sig = sign_b64url(key, b"wrong message")
@@ -813,7 +600,7 @@ class TestStrictBearerCutover(_Base):
                 self.assertEqual(st, 401)
                 self.assertEqual(body["error"], "legacy_bearer_disabled")
                 st, _h, body = srv.req(
-                    "POST", "/v1/ws/invite", {"ws": "w1"},
+                    "POST", "/v1/pair/create", {"mode": "web"},
                     headers={"Authorization": "Bearer expected"})
                 self.assertEqual(st, 401)
                 self.assertEqual(body["error"], "legacy_bearer_disabled")

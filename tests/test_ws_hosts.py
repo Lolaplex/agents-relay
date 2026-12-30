@@ -145,6 +145,16 @@ class TestPolicyPatch(_Env):
                 "PATCH", "/v1/workspaces/w1",
                 {"sync_policy": "bogus"}, headers=auth)
             self.assertEqual(st, 400)
+            # Removed sharing modes stay refused at the write boundary.
+            st, _ = srv.req(
+                "PATCH", "/v1/workspaces/w1",
+                {"sync_policy": "shared"}, headers=auth)
+            self.assertEqual(st, 400)
+            st, _ = srv.req(
+                "PATCH", "/v1/workspaces/w1",
+                {"execution": {"owner": "x", "guest_mode": "open"}},
+                headers=auth)
+            self.assertEqual(st, 400)
             st, _ = srv.req(
                 "PATCH", "/v1/workspaces/w1",
                 {"execution": {"owner": "x", "bogus": 1}},
@@ -155,7 +165,7 @@ class TestPolicyPatch(_Env):
             st, _ = srv.req(
                 "PATCH", "/v1/workspaces/w1",
                 {"repos": [{"slug": "app", "url": "git@h:me/app.git",
-                            "checkout_mode": "shared",
+                            "checkout_mode": "worktree",
                             "path": "C:/host-local/checkout"}]},
                 headers=auth)
             self.assertEqual(st, 400)
@@ -187,7 +197,7 @@ class TestPolicyPatch(_Env):
 
 
 class TestWsHosts(_Env):
-    def test_hosts_aggregates_members_leases_presence(self):
+    def test_hosts_aggregates_sync_hosts_leases_presence(self):
         self._ws("w1", sync_policy="synced",
                  sync_hosts=["dev-a", "dev-b"],
                  execution={"owner": "dev-a", "lease_sec": 45})
@@ -215,7 +225,7 @@ class TestWsHosts(_Env):
                      if h["device_id"] == "dev-b")
             self.assertEqual(b["leases"][0]["session"], "s1")
             self.assertFalse(b["online"])  # no live stream attached
-            # disconnected member: stale "busy" forced offline (#45)
+            # disconnected sync host: stale "busy" forced offline (#45)
             self.assertEqual(b["status"], "offline")
         finally:
             srv.close()
@@ -397,8 +407,8 @@ class TestHubLinksAndSwitch(_Env):
 
 
 class TestWsHostsR08(_Env):
-    """agents-relay#45 contract: self-row, offline forcing, allowlist,
-    device admission, spoke relay, validation, SSE isolation."""
+    """agents-relay#45 contract: self-row, offline forcing, sync-host
+    admission, spoke relay, validation, SSE isolation."""
 
     def test_admin_self_row_on_local_workspace(self):
         # a local-policy ws admits zero devices — the admin Bearer
@@ -419,7 +429,7 @@ class TestWsHostsR08(_Env):
         finally:
             srv.close()
 
-    def test_default_host_joins_members(self):
+    def test_default_host_joins_sync_hosts(self):
         self._ws("w1", sync_policy="synced", sync_hosts=["dev-a"],
                  default_host="dev-dh")
         srv = _Srv(_cfg())
@@ -437,25 +447,34 @@ class TestWsHostsR08(_Env):
             srv.close()
 
     def test_device_caller_requires_ws_admission(self):
-        self._ws("w1", sync_policy="synced", sync_hosts=["dev-a"])
-        devices.mint_device(device_id="dev-a", label="a")
-        outsider = devices.mint_device(device_id="dev-z", label="z")
+        self._ws("w1", sync_policy="synced", sync_hosts=["dev-a", "dev-c"])
+        host_dev = devices.mint_device(device_id="dev-a", label="a", role="host")
+        client_dev = devices.mint_device(device_id="dev-c", label="c", role="client")
+        outsider_host = devices.mint_device(device_id="dev-z", label="z", role="host")
+        outsider_client = devices.mint_device(device_id="dev-y", label="y", role="client")
         srv = _Srv(_cfg())
         try:
+            for outsider in (outsider_host, outsider_client):
+                st, res = srv.req(
+                    "GET", "/v1/workspaces/w1/hosts",
+                    headers={"Authorization":
+                             f"Bearer {outsider['device_token']}"})
+                self.assertEqual(st, 403)
+            # admitted host and client devices read the map and see themselves
+            for admitted in (host_dev, client_dev):
+                st, res = srv.req(
+                    "GET", "/v1/workspaces/w1/hosts",
+                    headers={"Authorization":
+                             f"Bearer {admitted['device_token']}"})
+                self.assertEqual(st, 200, res)
+                self_row = next(h for h in res["hosts"] if h["self"])
+                self.assertEqual(self_row["device_id"], admitted["device_id"])
+                self.assertTrue(self_row["online"])
+            # admin/operator callers keep unscoped host-map access.
             st, res = srv.req(
                 "GET", "/v1/workspaces/w1/hosts",
-                headers={"Authorization":
-                         f"Bearer {outsider['device_token']}"})
-            self.assertEqual(st, 403)
-            # admitted device reads the map and sees itself
-            tok = devices._read_secret("dev-a")
-            st, res = srv.req(
-                "GET", "/v1/workspaces/w1/hosts",
-                headers={"Authorization": f"Bearer {tok}"})
+                headers={"Authorization": "Bearer expected"})
             self.assertEqual(st, 200, res)
-            self_row = next(h for h in res["hosts"] if h["self"])
-            self.assertEqual(self_row["device_id"], "dev-a")
-            self.assertTrue(self_row["online"])
         finally:
             srv.close()
 
@@ -465,7 +484,7 @@ class TestWsHostsR08(_Env):
         self._ws("w1", sync_policy="synced", sync_hosts=["dev-a"])
         spoke_map = {
             "hosts": [{"device_id": "dev-a", "label": "a",
-                       "role": "member", "self": False,
+                       "role": "host", "self": False,
                        "online": True, "via": "channel",
                        "last_seen": 1, "status": "online",
                        "leases": []}],
@@ -505,18 +524,20 @@ class TestWsHostsR08(_Env):
         finally:
             srv.close()
 
-    def test_hub_devices_rows_carry_allowlist(self):
-        devices.mint_device(device_id="dev-ws", label="w",
-                            role="ws_member", allowlist=["w1"])
+    def test_hub_devices_rows_expose_host_client_metadata_only(self):
+        devices.mint_device(device_id="dev-host", label="h", role="host")
+        devices.mint_device(device_id="dev-client", label="c", role="client")
         srv = _Srv(_cfg())
         try:
             st, res = srv.req(
                 "GET", "/v1/hub/devices",
                 headers={"Authorization": "Bearer expected"})
             self.assertEqual(st, 200)
-            row = next(r for r in res["devices"]
-                       if r["id"] == "dev-ws")
-            self.assertEqual(row["allowlist"], ["w1"])
+            rows = {r["id"]: r for r in res["devices"]}
+            self.assertEqual(rows["dev-host"]["role"], "host")
+            self.assertEqual(rows["dev-client"]["role"], "client")
+            for row in rows.values():
+                self.assertNotIn("allowlist", row)
         finally:
             srv.close()
 
@@ -552,44 +573,14 @@ class TestWsHostsR08(_Env):
         return {"Authorization": f"Bearer {dev['device_token']}",
                 "X-Device-Id": dev["device_id"]}
 
-    def test_host_switch_member_deny_keys_fail_closed(self):
-        import agents_relay.http_adapter as ha
-
-        member = devices.mint_device(
-            device_id="dev-m", label="m", role="ws_member",
-            allowlist=["w1"])
-        self._ws("w1", sync_policy="synced", sync_hosts=["dev-m"])
-        calls = []
-        ha.session_host_switch_fn = (
-            lambda ws, sid, host, force=False:
-            calls.append((ws, sid, host, force)) or {"session": sid})
-        srv = _Srv(_cfg())
-        try:
-            for body in (
-                {"host": "dev-b", "force": True},
-                {"host": "dev-b", "workdir": "/tmp/x"},
-                {"host": "dev-b", "sync_hosts": ["dev-b"]},
-            ):
-                st, _ = srv.req(
-                    "POST", "/v1/workspaces/w1/sessions/s1/host", body,
-                    headers=self._device_auth(member))
-                self.assertEqual(st, 403, body)
-            st, _ = srv.req(
-                "POST", "/v1/workspaces/w1/sessions/s1/host",
-                "not-an-object", headers=self._device_auth(member))
-            self.assertEqual(st, 403)
-            self.assertEqual(calls, [])
-        finally:
-            ha.session_host_switch_fn = None
-            srv.close()
-
     def test_host_switch_force_requires_admin_or_owner(self):
         import agents_relay.http_adapter as ha
 
-        owner = devices.mint_device(device_id="dev-a", label="owner")
-        other = devices.mint_device(device_id="dev-c", label="other")
+        owner = devices.mint_device(device_id="dev-a", label="owner", role="host")
+        other_host = devices.mint_device(device_id="dev-c", label="other-host", role="host")
+        other_client = devices.mint_device(device_id="dev-d", label="other-client", role="client")
         self._ws(
-            "w1", sync_policy="synced", sync_hosts=["dev-a", "dev-c"],
+            "w1", sync_policy="synced", sync_hosts=["dev-a", "dev-c", "dev-d"],
             execution={"owner": "dev-a", "failover": "none",
                        "lease_sec": 45})
         calls = []
@@ -598,11 +589,12 @@ class TestWsHostsR08(_Env):
             calls.append((ws, sid, host, force)) or {"session": sid})
         srv = _Srv(_cfg())
         try:
-            st, _ = srv.req(
-                "POST", "/v1/workspaces/w1/sessions/s1/host",
-                {"host": "dev-b", "force": True},
-                headers=self._device_auth(other))
-            self.assertEqual(st, 403)
+            for other in (other_host, other_client):
+                st, _ = srv.req(
+                    "POST", "/v1/workspaces/w1/sessions/s1/host",
+                    {"host": "dev-b", "force": True},
+                    headers=self._device_auth(other))
+                self.assertEqual(st, 403)
             self.assertEqual(calls, [])
 
             st, res = srv.req(

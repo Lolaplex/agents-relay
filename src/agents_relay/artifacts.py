@@ -227,7 +227,7 @@ def workspace_file(ws, artifact_id: str, sha256: str = "") -> Path | None:
 
 def _fetch_verified(ws, artifact_id: str, sha: str) -> Path | None:
     # Indexed-but-absent bytes are the normal state on a non-producing
-    # ws-share peer.  The host can register a content-addressed fetcher;
+    # sync peer.  The host can register a content-addressed fetcher;
     # without one this remains an ordinary unknown/missing artifact.  With
     # one, transport and digest failures are loud named errors — never an
     # empty or substituted download.

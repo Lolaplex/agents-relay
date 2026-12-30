@@ -1348,7 +1348,7 @@ class TestPersonaTrailingSlashRegression(unittest.TestCase):
 
 
 class TestW22PatchFoldersIsolation(unittest.TestCase):
-    """klanker#175/#176: PATCH folders/isolation/execution.guest_mode."""
+    """klanker#175/#176: PATCH folders/isolation."""
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -1449,34 +1449,27 @@ class TestW22PatchFoldersIsolation(unittest.TestCase):
         row = self._row("demo")
         self.assertTrue(row["effective_workdir_lock"])
 
-    def test_patch_execution_guest_mode_roundtrip(self):
+    def test_patch_execution_guest_mode_is_unknown(self):
         Host.from_env().create("demo")
         resp = self._patch("demo", {
             "execution": {"owner": "", "failover": "none", "lease_sec": 45,
                           "guest_mode": "sync_only"}})
-        self.assertEqual(resp.status, 200, resp.read())
-
-        ws = Host.from_env().workspace("demo")
-        self.assertEqual(ws.execution.get("guest_mode"), "sync_only")
-
-    def test_patch_execution_guest_mode_invalid_400(self):
-        Host.from_env().create("demo")
-        resp = self._patch("demo", {
-            "execution": {"owner": "", "failover": "none", "lease_sec": 45,
-                          "guest_mode": "yolo"}})
         resp.read()
         self.assertEqual(resp.status, 400)
 
-    def test_patch_local_strict_with_strict_approval_together(self):
+    def test_patch_sync_policy_shared_is_unknown(self):
         Host.from_env().create("demo")
-        resp = self._patch("demo", {
-            "execution": {"owner": "", "failover": "none", "lease_sec": 45,
-                          "guest_mode": "local_strict"},
-            "approval_mode": "strict"})
+        resp = self._patch("demo", {"sync_policy": "shared"})
+        body = resp.read().decode("utf-8", errors="replace")
+        self.assertEqual(resp.status, 400)
+        self.assertIn("unknown sync_policy", body)
+
+    def test_patch_strict_approval_mode(self):
+        Host.from_env().create("demo")
+        resp = self._patch("demo", {"approval_mode": "strict"})
         self.assertEqual(resp.status, 200, resp.read())
         from agents_workspace import read_workspace_config
 
         ws = Host.from_env().workspace("demo")
-        self.assertEqual(ws.execution.get("guest_mode"), "local_strict")
         cfg = read_workspace_config(ws)
         self.assertEqual((cfg.get("approval") or {}).get("mode"), "strict")

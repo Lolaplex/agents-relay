@@ -2,7 +2,7 @@
 ``persona:*`` / ``inbox:*`` projection in ``<ws>/store.db``.
 
 Klanker's msgsync projects trace messages into the workspace store; a
-host that received ``store.db`` via ws-share holds the projection without
+host that received ``store.db`` via workspace sync holds the projection without
 the peer's traces or ``personas/*/sessions`` records. Session surfaces
 union these rows with local JSONL/JSON state so synced-only sessions stay
 listable and readable. Soft-import of ``agents_store`` only — absent
@@ -15,7 +15,7 @@ ordering is ``(ts, ord, entity)``.
 Session tombstones (agents-relay#45): ``session:<sid>`` carrying
 ``session:deleted='true'`` suppresses the session everywhere — written
 by ``tombstone_session`` via the same ingest path msgsync uses so the
-mark survives ws-share replication on both directions.
+mark survives workspace sync replication on both directions.
 """
 
 from __future__ import annotations
@@ -263,6 +263,9 @@ def _with_session_attr_stamps(meta: dict[str, Any], stamps: dict[str, int]) -> d
 def _meta_from(session_id: str, attrs: dict[str, str],
                live: list[dict]) -> dict[str, Any]:
     """session:* binding + title/last_active + first persona/user seen."""
+    # Lines that pass the word inside a team are not words of the person.
+    live = [r for r in live if not (
+        r.get("role") == "user" and str(r.get("text") or "").startswith("[team] "))]
     title = str(attrs.get("title") or "")
     if not title:
         title = next(
@@ -328,6 +331,7 @@ def _meta_from(session_id: str, attrs: dict[str, str],
         "conversation": str(attrs.get("conversation") or ""),
         "channel": str(attrs.get("channel") or ""),
         "origin_channel": str(attrs.get("origin_channel") or ""),
+        "team": str(attrs.get("team") or ""),
     }
 
 

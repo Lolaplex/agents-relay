@@ -98,7 +98,6 @@ def load_devices(base_dir: Path | None = None) -> dict:
                     "role": str(meta.get("role") or "host"),
                     "created_at": meta.get("created_at") or 0,
                     "last_seen": meta.get("last_seen") or 0,
-                    "allowlist": list(meta.get("allowlist") or []),
                     # DID wave D1 (#329): tolerant reads — rows minted
                     # before key identity simply carry no key material.
                     "pubkey_did": str(meta.get("pubkey_did") or ""),
@@ -142,7 +141,7 @@ def device_revoked_keys(device_id: str) -> tuple:
 
 
 def all_device_pubkeys() -> dict:
-    """pubkey_did -> {device_id, role, host_id, allowlist} across the registry.
+    """pubkey_did -> {device_id, role, host_id} across the registry.
 
     Rows without key material (pre-D1 legacy, never adopted) do not
     appear — an unkeyed device must never masquerade as a keyed one.
@@ -156,7 +155,6 @@ def all_device_pubkeys() -> dict:
             "device_id": did,
             "role": str(meta.get("role") or "host"),
             "host_id": str(meta.get("host_id") or ""),
-            "allowlist": list(meta.get("allowlist") or []),
         }
     return out
 
@@ -299,24 +297,19 @@ def apply_device_key(device_id: str, pubkey_did: str) -> str:
 
 def mint_device(device_id: str = "", *, label: str = "", host_id: str = "",
                 role: str = "host",
-                allowlist: list[str] | None = None,
                 pubkey_did: str = "", local_ipc: bool = False) -> dict:
     """Mint a device row + vault token. Re-minting the same id rotates the
-    token (re-pair flow) and keeps label/role/allowlist unless overridden.
+    token (re-pair flow) and keeps label/role unless overridden.
 
     role: 'host' = compute node (channel + ws ops); 'client' = operator UI
-    (chat + own approvals); 'ws_member' = workspace guest minted by a
-    mode=ws invite (klanker#145) — restricted to the workspaces in its
-    allowlist and denied everywhere else (admin surfaces stay
-    device-denied regardless — see _check_secret(allow_device=False)
-    routes and the channel http-RPC denylist)."""
+    (chat + own approvals). Admin surfaces stay device-denied regardless —
+    see _check_secret(allow_device=False) routes and the channel http-RPC
+    denylist."""
     did = (device_id or "").strip() or secrets.token_hex(6)
     if not valid_id(did):
         raise ValueError(f"invalid device id: {did!r}")
-    if role not in ("host", "client", "ws_member"):
+    if role not in ("host", "client"):
         raise ValueError(f"invalid device role: {role!r}")
-    if role == "ws_member" and not (allowlist or []):
-        raise ValueError("ws_member devices need a non-empty allowlist")
     with _LOCK:
         rows = load_devices()
         prev = rows.get(did) or {}
@@ -328,7 +321,6 @@ def mint_device(device_id: str = "", *, label: str = "", host_id: str = "",
             "role": role or prev.get("role") or "host",
             "created_at": prev.get("created_at") or int(time.time()),
             "last_seen": 0,
-            "allowlist": allowlist if allowlist is not None else prev.get("allowlist", []),
             "pubkey_did": str(prev.get("pubkey_did") or ""),
             "revoked_keys": list(prev.get("revoked_keys") or []),
         }
@@ -348,35 +340,27 @@ def mint_device(device_id: str = "", *, label: str = "", host_id: str = "",
 
 
 def update_device(device_id: str, *, label: str = "", host_id: str = "",
-                  role: str = "", allowlist: list[str] | None = None,
-                  local_ipc: bool = False) -> dict | None:
+                  role: str = "", local_ipc: bool = False) -> dict | None:
     """Update device meta in place without rotating its vault token."""
     did = (device_id or "").strip()
-    if role and role not in ("host", "client", "ws_member"):
+    if role and role not in ("host", "client"):
         raise ValueError(f"invalid device role: {role!r}")
     with _LOCK:
         rows = load_devices()
         meta = rows.get(did)
         if meta is None:
             return None
-        next_role = role or str(meta.get("role") or "host")
-        next_allowlist = (
-            list(allowlist) if allowlist is not None
-            else list(meta.get("allowlist") or [])
-        )
-        if next_role == "ws_member" and not next_allowlist:
-            raise ValueError("ws_member devices need a non-empty allowlist")
         if label:
             meta["label"] = label
         if host_id:
             meta["host_id"] = host_id
         if local_ipc:
             meta["local_ipc"] = True
-        meta["role"] = next_role
-        meta["allowlist"] = next_allowlist
+        if role:
+            meta["role"] = role
         rows[did] = meta
         _store(rows)
-        return {**meta, "allowlist": list(next_allowlist)}
+        return dict(meta)
 
 
 def update_device_labels_by_host(host_id: str, label: str, *, base_dir: Path | None = None) -> int:
@@ -464,31 +448,6 @@ def device_id_for_token(token: str) -> str:
     return ""
 
 
-def add_allowlist(device_id: str, ws_id: str) -> bool:
-    """Extend a device's ws allowlist — an already-paired device
-    redeeming another ws invite gains the grant without re-pairing
-    (agents-relay#42)."""
-    ws = (ws_id or "").strip()
-    if not ws:
-        return False
-    with _LOCK:
-        rows = load_devices()
-        meta = rows.get(device_id)
-        if meta is None:
-            return False
-        al = list(meta.get("allowlist") or [])
-        if not al and str(meta.get("role") or "") != "ws_member":
-            # An empty allowlist means unrestricted — narrowing it to
-            # one ws would silently de-scope a wildcard client
-            # (agents-relay#44). Only ws_member rows are ws-scoped.
-            return True
-        if ws not in al:
-            al.append(ws)
-            rows[device_id]["allowlist"] = al
-            _store(rows)
-    return True
-
-
 def touch_device(device_id: str) -> None:
     with _LOCK:
         rows = load_devices()
@@ -515,8 +474,6 @@ def list_public() -> list[dict]:
     return [
         {"id": did, "label": m["label"], "host_id": m["host_id"],
          "role": m["role"],
-         # ws-share pills need the allowlist client-side (agents-relay#45)
-         "allowlist": list(m.get("allowlist") or []),
          "created_at": m["created_at"], "last_seen": m["last_seen"],
          # Public key material is safe to disclose — never the private key.
          "pubkey_did": str(m.get("pubkey_did") or ""),

@@ -159,26 +159,41 @@ def test_export_requires_auth(ws):
         srv.close()
 
 
-def test_export_ws_member_allowlist_and_device_admission(tmp_path, monkeypatch):
+def test_export_device_admission_and_legacy_role_fail_closed(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTS_HOST_DIR", str(tmp_path / "host"))
     ws = Host.from_env().create(
-        "w1", sync_policy="shared", sync_hosts=["guestdev"])
+        "w1", sync_policy="synced", sync_hosts=["hostdev", "clientdev", "legacydev"])
     ws.traces.mkdir(parents=True, exist_ok=True)
     _seed_session(ws)
-    from agents_relay.devices import mint_device
+    from agents_relay.devices import _path, mint_device
 
-    admitted = mint_device("guestdev", role="ws_member", allowlist=["w1"])
-    outside = mint_device("outside", role="ws_member", allowlist=["other"])
-    not_admitted = mint_device("notinws", role="ws_member", allowlist=["w1"])
+    admitted_host = mint_device("hostdev", role="host")
+    admitted_client = mint_device("clientdev", role="client")
+    outside_host = mint_device("outside", role="host")
+    outside_client = mint_device("notinws", role="client")
+    legacy = mint_device("legacydev", role="client")
+    registry = _path()
+    data = json.loads(registry.read_text(encoding="utf-8"))
+    data["devices"]["legacydev"]["role"] = "legacy"
+    registry.write_text(json.dumps(data), encoding="utf-8")
+
     srv = _Srv(_cfg())
     try:
         for dev, expected in (
-                (admitted, 200), (outside, 403), (not_admitted, 403)):
+                (admitted_host, 200), (admitted_client, 200),
+                (outside_host, 403), (outside_client, 403)):
             status, _headers, _body = srv.req(
                 "GET",
                 "/v1/workspaces/w1/sessions/ses_export/export",
                 headers={"Authorization": f"Bearer {dev['device_token']}"})
             assert status == expected
+
+        status, _headers, body = srv.req(
+            "GET",
+            "/v1/workspaces/w1/sessions/ses_export/export",
+            headers={"Authorization": f"Bearer {legacy['device_token']}"})
+        assert status == 403
+        assert json.loads(body) == {"ok": False, "error": "this access has ended"}
     finally:
         srv.close()
 

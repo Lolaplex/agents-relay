@@ -144,37 +144,27 @@ class _Base(unittest.TestCase):
         self.addCleanup(pairing.clear_pairs)
         self.addCleanup(web.reset_login_limits)
         self.addCleanup(channel.reset_hub)
-        self.addCleanup(setattr, ha, "ws_invite_auth", None)
-        self.addCleanup(setattr, ha, "ws_grant_hook", None)
-        self.ws = Host.from_env().create("w1", "w1", sync_policy="shared")
+        self.ws = Host.from_env().create("w1", "w1", sync_policy="synced")
         _seed_artifacts(self.ws)
 
     @staticmethod
     def _admin():
         return {"Authorization": "Bearer expected"}
 
-    def _pair_ws_member(self, srv, ws="w1"):
-        st, p, _ = srv.req("POST", "/v1/pair/create", {"mode": "remote"},
-                           headers=self._admin())
-        assert st == 200, p
-        st, owner, _ = srv.req("POST", "/v1/pair/redeem",
-                               {"token": p["token"], "label": "owner"})
-        assert st == 200, owner
-        ha.ws_invite_auth = lambda did, w: did == owner["device_id"]
-        ha.ws_grant_hook = lambda did, w, by: None
-        st, inv, _ = srv.req("POST", "/v1/ws/invite", {"ws": ws},
-                             headers={"Authorization": "Bearer " + owner["token"],
-                                      "X-Device-Id": owner["device_id"]})
-        assert st == 200, inv
-        st, m, _ = srv.req("POST", "/v1/pair/redeem",
-                           {"token": inv["token"], "label": "guest"})
-        assert st == 200, m
-        return owner, m
-
     @staticmethod
     def _auth(dev):
-        return {"Authorization": "Bearer " + dev["token"],
+        token = dev.get("token") or dev.get("device_token")
+        return {"Authorization": "Bearer " + token,
                 "X-Device-Id": dev["device_id"]}
+
+    @staticmethod
+    def _rewrite_role(device_id: str, role: str) -> None:
+        from agents_relay import devices
+
+        path = devices._path()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["devices"][device_id]["role"] = role
+        path.write_text(json.dumps(data), encoding="utf-8")
 
 
 class TestArtifactServing(_Base):
@@ -198,30 +188,37 @@ class TestArtifactServing(_Base):
         finally:
             srv.close()
 
-    def test_ws_member_cross_workspace_403(self):
-        Host.from_env().create("w2", "w2")
+    def test_valid_host_and_client_devices_can_list_artifacts(self):
+        from agents_relay import devices
+
         srv = _Srv(_cfg())
         try:
-            _owner, m = self._pair_ws_member(srv, ws="w1")
-            st, _b, _h = srv.req(
-                "GET", "/v1/workspaces/w2/artifacts/" + ART_PNG,
-                headers=self._auth(m))
-            self.assertEqual(st, 403)
-            st, _b, _h = srv.req(
-                "GET", "/v1/workspaces/w2/artifacts", headers=self._auth(m))
-            self.assertEqual(st, 403)
+            minted = [
+                devices.mint_device(label=role, role=role)
+                for role in ("host", "client")
+            ]
+            Host.from_env().update_workspace(
+                "w1", sync_hosts=[dev["device_id"] for dev in minted])
+            for dev in minted:
+                st, body, _h = srv.req(
+                    "GET", "/v1/workspaces/w1/artifacts", headers=self._auth(dev))
+                self.assertEqual(st, 200, (dev["role"], body))
+                self.assertTrue(body["ok"])
+                self.assertEqual(len(body["artifacts"]), 4)
         finally:
             srv.close()
 
-    def test_ws_member_allowlisted_ok(self):
+    def test_legacy_device_role_fails_closed_exactly(self):
+        from agents_relay import devices
+
         srv = _Srv(_cfg())
         try:
-            _owner, m = self._pair_ws_member(srv, ws="w1")
+            dev = devices.mint_device(label="legacy", role="client")
+            self._rewrite_role(dev["device_id"], "legacy")
             st, body, _h = srv.req(
-                "GET", "/v1/workspaces/w1/artifacts", headers=self._auth(m))
-            self.assertEqual(st, 200)
-            self.assertTrue(body["ok"])
-            self.assertEqual(len(body["artifacts"]), 4)
+                "GET", "/v1/workspaces/w1/artifacts", headers=self._auth(dev))
+            self.assertEqual(st, 403)
+            self.assertEqual(body, {"ok": False, "error": "this access has ended"})
         finally:
             srv.close()
 

@@ -272,29 +272,18 @@ class TestLoopbackPairLinks(_W6Base):
         finally:
             srv.close()
 
-    def test_ws_invite_uses_the_same_loopback_substitution(self):
-        ha.ws_invite_auth = lambda did, ws: did == "__admin__" and ws == "w1"
-        ha.ws_grant_hook = lambda did, ws, by: None
+    def test_ws_pairing_mode_is_gone(self):
         srv = _Srv(_cfg())
         try:
-            env = {"AGENTS_RELAY_PUBLIC_URL": "", "AGENTS_RELAY_URL": ""}
-            with patch.dict(os.environ, env), \
-                    patch.object(ha, "_tailscale_ipv4", return_value="100.64.2.3"), \
-                    patch.object(ha, "_default_route_ipv4", return_value="192.168.1.20"):
-                st, body = srv.req(
-                    "POST", "/v1/ws/invite", {"ws": "w1"},
-                    headers=self._auth())
-            self.assertEqual(st, 200, body)
-            expected = f"http://100.64.2.3:{srv.port}"
-            self.assertTrue(
-                body["pair_url"].startswith(
-                    expected + "/#kind=ws&ws=w1&pair="),
-                body["pair_url"],
-            )
-            self.assertTrue(body["loopback_substituted"])
+            st, body = srv.req(
+                "POST", "/v1/pair/create", {"mode": "ws"},
+                headers=self._auth())
+            self.assertEqual(st, 410)
+            self.assertEqual(body, {
+                "ok": False,
+                "error": "sharing a workspace by link has ended",
+            })
         finally:
-            ha.ws_invite_auth = None
-            ha.ws_grant_hook = None
             srv.close()
 
     def test_detector_injection_prefers_tailscale_then_lan(self):
@@ -367,7 +356,7 @@ class TestRemoteRelinkReuse(_W6Base):
         srv = _Srv(_cfg())
         try:
             client = devices.mint_device(
-                label="operator", role="client", allowlist=[])
+                label="operator", role="client")
             pair = self._pair_create(srv)
             st, body = self._redeem(
                 srv, pair["token"], token=client["device_token"])
@@ -380,38 +369,39 @@ class TestRemoteRelinkReuse(_W6Base):
         finally:
             srv.close()
 
-    def test_admin_remote_pair_can_upgrade_ws_member_in_place(self):
+    def test_remote_reuse_reissues_host_scrub_keys_without_rotation(self):
         srv = _Srv(_cfg())
         try:
-            member = devices.mint_device(
-                label="guest", role="ws_member", allowlist=["w1"])
+            host = devices.mint_device(label="compute", role="host")
             pair = self._pair_create(srv)
             st, body = self._redeem(
-                srv, pair["token"], token=member["device_token"])
+                srv, pair["token"], token=host["device_token"], label="relinked")
             self.assertEqual(st, 200, body)
             self.assertTrue(body["reused"])
-            self.assertEqual(body["device_id"], member["device_id"])
+            self.assertEqual(body["device_id"], host["device_id"])
             self.assertEqual(body["role"], "host")
-            meta = devices.load_devices()[member["device_id"]]
-            self.assertEqual(meta["role"], "host")
-            self.assertEqual(meta["allowlist"], [])
+            self.assertEqual(body["token"], "")
+            self.assertIn("scrub_keys", body)
+            self.assertEqual(
+                devices.device_id_for_token(host["device_token"]), host["device_id"])
             self.assertEqual(len(devices.load_devices()), 1)
         finally:
             srv.close()
 
-    def test_non_admin_remote_pair_cannot_upgrade_ws_member(self):
+    def test_remote_pair_reuse_never_upgrades_client_to_host(self):
         srv = _Srv(_cfg())
         try:
-            member = devices.mint_device(
-                label="guest", role="ws_member", allowlist=["w1"])
-            foreign = pairing.create_pair(mode="remote", granted_by="peer-device")
+            client = devices.mint_device(label="operator", role="client")
+            pair = self._pair_create(srv)
             st, body = self._redeem(
-                srv, foreign["token"], token=member["device_token"])
-            self.assertEqual(st, 403)
-            self.assertIn("cannot upgrade", body["error"])
-            meta = devices.load_devices()[member["device_id"]]
-            self.assertEqual(meta["role"], "ws_member")
-            self.assertEqual(meta["allowlist"], ["w1"])
+                srv, pair["token"], token=client["device_token"])
+            self.assertEqual(st, 200, body)
+            self.assertTrue(body["reused"])
+            self.assertEqual(body["device_id"], client["device_id"])
+            self.assertEqual(body["role"], "client")
+            self.assertNotIn("scrub_keys", body)
+            meta = devices.load_devices()[client["device_id"]]
+            self.assertEqual(meta["role"], "client")
             self.assertEqual(len(devices.load_devices()), 1)
         finally:
             srv.close()
@@ -613,17 +603,17 @@ class TestWebSessionSteer(_W6Base):
         finally:
             srv.close()
 
-    def test_ws_member_wrong_workspace_gets_403(self):
-        member = devices.mint_device(
-            label="guest", role="ws_member", allowlist=["w1"])
+    def test_client_device_inject_reaches_active_run_handling(self):
+        client = devices.mint_device(label="operator", role="client")
         srv = _Srv(_cfg())
         try:
-            st, _ = srv.req(
+            st, body = srv.req(
                 "POST", "/v1/inject",
                 {"session_id": "ses-x", "text": "hello",
                  "workspace": "w2", "user": "web"},
-                headers=self._auth(member["device_token"]))
-            self.assertEqual(st, 403)
+                headers=self._auth(client["device_token"]))
+            self.assertEqual(st, 409)
+            self.assertEqual(body["error"], "no active run for session")
         finally:
             srv.close()
 

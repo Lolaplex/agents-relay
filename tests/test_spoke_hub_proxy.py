@@ -220,7 +220,7 @@ class TestSpokeHubProxy(unittest.TestCase):
         self.assertEqual(_Upstream.seen, [])
 
 
-class TestWsMemberProvidersRead(unittest.TestCase):
+class TestDeviceProvidersRead(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.host_dir = Path(self.tmp.name) / "host"
@@ -239,7 +239,7 @@ class TestWsMemberProvidersRead(unittest.TestCase):
         self._env.stop()
         self.tmp.cleanup()
 
-    def test_ws_member_reads_providers_but_cannot_write(self) -> None:
+    def test_host_and_client_read_providers_but_cannot_write(self) -> None:
         from agents_relay import devices
         from agents_workspace import write_secret
 
@@ -254,33 +254,36 @@ class TestWsMemberProvidersRead(unittest.TestCase):
             "verb": "chat.completions",
             "cadence": "on_request",
             "rests_on": "test provider",
+            "auto_discover": False,
         }), encoding="utf-8")
         write_secret("TEST_PROVIDER_API_KEY", "test-secret-value", scope="host")
 
-        member = devices.mint_device(
-            device_id="dev-member", label="member", role="ws_member",
-            allowlist=["w1"])
-        auth = {
-            "Authorization": f"Bearer {member['device_token']}",
-            "X-Device-Id": member["device_id"],
-        }
-        status, data = self.relay.request(
-            "GET", "/v1/providers", headers=auth, auth=False)
-        self.assertEqual(status, 200)
-        self.assertTrue(data["ok"])
-        self.assertIn("providers", data)
-        self.assertNotIn("test-secret-value", json.dumps(data))
-        for row in data["providers"]:
-            self.assertNotIn("secret", row)
-            self.assertNotIn("api_key", row)
+        host_device = devices.mint_device(
+            device_id="dev-provider-host", label="host", role="host")
+        client_device = devices.mint_device(
+            device_id="dev-provider-client", label="client", role="client")
+        for device in (host_device, client_device):
+            auth = {
+                "Authorization": f"Bearer {device['device_token']}",
+                "X-Device-Id": device["device_id"],
+            }
+            status, data = self.relay.request(
+                "GET", "/v1/providers", headers=auth, auth=False)
+            self.assertEqual(status, 200)
+            self.assertTrue(data["ok"])
+            self.assertIn("providers", data)
+            self.assertNotIn("test-secret-value", json.dumps(data))
+            for row in data["providers"]:
+                self.assertNotIn("secret", row)
+                self.assertNotIn("api_key", row)
 
-        status, _ = self.relay.request(
-            "POST", "/v1/providers", {"name": "test.write"}, headers=auth,
-            auth=False)
-        self.assertEqual(status, 403)
-        status, _ = self.relay.request(
-            "DELETE", "/v1/providers/test.write", headers=auth, auth=False)
-        self.assertEqual(status, 403)
+            status, _ = self.relay.request(
+                "POST", "/v1/providers", {"name": "test.write"}, headers=auth,
+                auth=False)
+            self.assertEqual(status, 401)
+            status, _ = self.relay.request(
+                "DELETE", "/v1/providers/test.write", headers=auth, auth=False)
+            self.assertEqual(status, 401)
 
 
 if __name__ == "__main__":

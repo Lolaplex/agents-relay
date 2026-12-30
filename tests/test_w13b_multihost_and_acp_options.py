@@ -83,17 +83,11 @@ def _auth() -> dict[str, str]:
 
 @pytest.fixture(autouse=True)
 def _clean_w13b_state():
-    ha.ws_invite_proxy_fn = None
-    ha.ws_invite_auth = None
-    ha.ws_grant_hook = None
     ha.spoke_hosts_fn = None
     pairing.clear_pairs()
     channel.reset_hub()
     relay_read_cache.clear()
     yield
-    ha.ws_invite_proxy_fn = None
-    ha.ws_invite_auth = None
-    ha.ws_grant_hook = None
     ha.spoke_hosts_fn = None
     pairing.clear_pairs()
     channel.reset_hub()
@@ -197,15 +191,18 @@ def test_connect_hub_passes_spoke_identity_and_prefers_hub_response_label(
 # Part 2 — hub peers + accurate spoke host maps
 
 
-def test_hub_peers_admin_and_host_device_but_never_ws_member(tmp_path: Path) -> None:
+def test_hub_peers_admin_and_host_device_but_never_client_or_legacy_role(tmp_path: Path) -> None:
     host = Host.from_env()
     host.set_host_label("hub-vps")
     hub_host_id = host.host_id()
     host_dev = devices.mint_device(
         device_id="dev-host", label="FelixPC", host_id="host_spoke", role="host")
-    devices.mint_device(device_id="dev-client", label="client", role="client", allowlist=[])
-    member = devices.mint_device(
-        device_id="dev-member", label="guest", role="ws_member", allowlist=["w1"])
+    client_dev = devices.mint_device(device_id="dev-client", label="client", role="client")
+    legacy_dev = devices.mint_device(device_id="dev-legacy", label="legacy", role="client")
+    registry = devices._path()
+    data = json.loads(registry.read_text(encoding="utf-8"))
+    data["devices"]["dev-legacy"]["role"] = "legacy"
+    registry.write_text(json.dumps(data), encoding="utf-8")
     link, _, _ = channel.hub().connect("dev-host")
     srv = _Server(_cfg(tmp_path))
     try:
@@ -227,10 +224,11 @@ def test_hub_peers_admin_and_host_device_but_never_ws_member(tmp_path: Path) -> 
         assert rows["dev-host"]["online"] is True
         assert rows["dev-host"]["via"] == "channel"
         assert "dev-client" not in rows
-        assert "dev-member" not in rows
+        assert "dev-legacy" not in rows
         encoded = json.dumps(res)
         assert host_dev["device_token"] not in encoded
-        assert member["device_token"] not in encoded
+        assert client_dev["device_token"] not in encoded
+        assert legacy_dev["device_token"] not in encoded
 
         st, host_res = srv.json(
             "GET", "/v1/hub/peers",
@@ -240,8 +238,14 @@ def test_hub_peers_admin_and_host_device_but_never_ws_member(tmp_path: Path) -> 
 
         st, _ = srv.json(
             "GET", "/v1/hub/peers",
-            headers={"Authorization": f"Bearer {member['device_token']}"})
+            headers={"Authorization": f"Bearer {client_dev['device_token']}"})
         assert st == 403
+
+        st, res = srv.json(
+            "GET", "/v1/hub/peers",
+            headers={"Authorization": f"Bearer {legacy_dev['device_token']}"})
+        assert st == 403
+        assert res == {"ok": False, "error": "this access has ended"}
     finally:
         channel.hub().disconnect("dev-host", generation=link.generation)
         srv.close()
@@ -260,7 +264,7 @@ def test_spoke_hosts_map_honors_hub_offline_and_dedupes_self() -> None:
             {"device_id": "dev-spoke", "label": "duplicate", "role": "host",
              "self": False, "online": False, "via": "channel",
              "last_seen": 1, "status": "offline", "leases": []},
-            {"device_id": "dev-other", "label": "other", "role": "member",
+            {"device_id": "dev-other", "label": "other", "role": "client",
              "self": False, "online": True, "via": "channel",
              "last_seen": 1, "status": "online", "leases": []},
         ],
@@ -285,41 +289,6 @@ def test_local_workspace_with_stored_hub_link_is_not_hub_offline() -> None:
     })
     out = ha._ws_hosts_payload(ws, {"device_id": ""}, spoke_hosts_fn=None)
     assert out["hub_offline"] is False
-
-
-# ---------------------------------------------------------------------------
-# Part 3 — spoke guest-invite proxy hook
-
-
-def test_ws_invite_proxy_success_error_and_none_fallback(tmp_path: Path) -> None:
-    calls: list[tuple[str, int]] = []
-
-    def proxy(ws_id: str, ttl_sec: int):
-        calls.append((ws_id, ttl_sec))
-        return {"ok": True, "code": "ABCD-EFGH", "ws": ws_id, "proxied": True}
-
-    ha.ws_invite_proxy_fn = proxy
-    srv = _Server(_cfg(tmp_path))
-    try:
-        st, res = srv.json(
-            "POST", "/v1/ws/invite", {"ws": "w1", "ttl_sec": 90}, headers=_auth())
-        assert st == 200, res
-        assert res["proxied"] is True
-        assert calls == [("w1", 90)]
-
-        ha.ws_invite_proxy_fn = lambda _ws, _ttl: {
-            "ok": False, "error": "hub unavailable", "status": 409}
-        st, res = srv.json("POST", "/v1/ws/invite", {"ws": "w1"}, headers=_auth())
-        assert st == 409
-        assert res["error"] == "hub unavailable"
-
-        # None means normal local minting behavior; without local ws hooks
-        # that is the pre-existing 503, proving control fell through.
-        ha.ws_invite_proxy_fn = lambda _ws, _ttl: None
-        st, res = srv.json("POST", "/v1/ws/invite", {"ws": "w1"}, headers=_auth())
-        assert st == 503
-    finally:
-        srv.close()
 
 
 # ---------------------------------------------------------------------------

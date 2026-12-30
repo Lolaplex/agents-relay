@@ -29,7 +29,7 @@ The role gate is a read-time invariant as much as a write-time one.
 `user:op`/`user:ack` DO enter the replay ring (reconnect catch-up needs
 them), but ring membership is permanent while device roles are mutable:
 the publish gate cannot help frames buffered while a device WAS a host
-when that device is later downgraded to client/ws_member. Replay
+when that device is later downgraded to client. Replay
 (`connect()` snapshot and `replay_since()`) therefore re-checks the
 CURRENT registry role and strips user-plane kinds for a non-host reader
 — delivery is filtered, the ring itself is never rewritten, so a device
@@ -39,13 +39,11 @@ approval frames fan out by workspace membership (`ws.allows_device`),
 not host role — a client device is their primary consumer — so a
 host-role downgrade says nothing about who may read them. Residual gap
 by design: nothing yet re-checks ws membership at replay time, so a
-buffered approval frame can outlive an unshare; fixing that is per-frame
+buffered approval frame can outlive device removal; fixing that is per-frame
 ws-ACL evaluation, a different mechanism than a role check.
 
 Consequences that follow from the ruling:
 
-- `ws_member` guests never learn owner-plane identity: `owner_user`/
-  `owner_did` ride host-role pair responses only.
 - Owner convergence is intent-revealing, not eager — but the FIRST host
   pairing already IS the host-to-host act. devices.json only ever holds
   REMOTE paired devices; the hub itself is never a row, so a single

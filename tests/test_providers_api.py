@@ -44,10 +44,15 @@ class _Server:
         self.server.shutdown()
         self.thread.join(timeout=2)
 
-    def request(self, method: str, path: str, body: dict | None = None):
+    def request(self, method: str, path: str, body: dict | None = None,
+                extra_headers: dict | None = None, *, include_admin: bool = True):
         conn = HTTPConnection(self.host, self.port, timeout=10)
         payload = json.dumps(body) if body is not None else None
-        headers = {"Content-Type": "application/json", "X-Relay-Secret": "expected"}
+        headers = {"Content-Type": "application/json"}
+        if include_admin:
+            headers["X-Relay-Secret"] = "expected"
+        if extra_headers:
+            headers.update(extra_headers)
         conn.request(method, path, body=payload, headers=headers)
         res = conn.getresponse()
         raw = res.read() or b"{}"
@@ -736,6 +741,44 @@ class TestSessionPicksAndFavorites(unittest.TestCase):
         )
         self.assertEqual(data["favorites"], [])
 
+    def test_model_and_favorites_mutations_stay_operator_only(self):
+        from agents_relay.devices import mint_device
+        from agents_relay.web import COOKIE_NAME, issue_cookie
+
+        host_device = mint_device(label="compute", role="host")
+        client_device = mint_device(label="operator", role="client")
+        model_body = {"provider": "echo", "model": "op-model", "workspace": "qa"}
+        favorite_body = {"provider": "echo", "model": "op-model", "star": True}
+        for device in (host_device, client_device):
+            headers = {
+                "Authorization": f"Bearer {device['device_token']}",
+                "X-Device-Id": device["device_id"],
+            }
+            status, _ = self.srv.request(
+                "POST", "/v1/model", model_body,
+                extra_headers=headers, include_admin=False)
+            self.assertEqual(status, 403)
+            status, _ = self.srv.request(
+                "POST", "/v1/favorites", favorite_body,
+                extra_headers=headers, include_admin=False)
+            self.assertEqual(status, 403)
+
+        cfg = _cfg()
+        cookie_headers = {"Cookie": f"{COOKIE_NAME}={issue_cookie(cfg)}"}
+        status, data = self.srv.request(
+            "POST", "/v1/model", model_body,
+            extra_headers=cookie_headers, include_admin=False)
+        self.assertEqual(status, 200, data)
+        status, data = self.srv.request(
+            "POST", "/v1/favorites", favorite_body,
+            extra_headers=cookie_headers, include_admin=False)
+        self.assertEqual(status, 200, data)
+
+        status, data = self.srv.request("POST", "/v1/model", model_body)
+        self.assertEqual(status, 200, data)
+        status, data = self.srv.request("POST", "/v1/favorites", favorite_body)
+        self.assertEqual(status, 200, data)
+
 
 _CLEAR_KEY_ENV = {
     "LLM_API_KEY": "",
@@ -1377,76 +1420,6 @@ class TestProbeUpgrade(_DiscoveryBase):
         self.assertNotEqual(data["status"], "missing-key")
 
 
-class TestMemberDiscoverySuppression(unittest.TestCase):
-    """ws_member guests may read cached rows but never trigger host key use
-    or network fanout (probe/refresh/discovery)."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        env = {"AGENTS_HOST_DIR": self.tmp.name, **_CLEAR_KEY_ENV}
-        self.env = patch.dict(os.environ, env, clear=False)
-        self.env.start()
-        self.addCleanup(self.env.stop)
-        self.host = Host(dir=Path(self.tmp.name))
-        self.ws = self.host.create("qa", env=os.environ)
-        self.srv = _Server(_cfg(state_dir=str(Path(self.tmp.name) / "relay")))
-        self.addCleanup(self.srv.close)
-        from agents_relay import devices
-
-        self.member = devices.mint_device(
-            device_id="dev-member-w25",
-            label="member",
-            role="ws_member",
-            allowlist=["qa"],
-        )
-
-    def _member_headers(self):
-        return {
-            "Authorization": f"Bearer {self.member['device_token']}",
-            "X-Device-Id": self.member["device_id"],
-        }
-
-    def _member_request(self, method, path):
-        conn = HTTPConnection(self.srv.host, self.srv.port, timeout=10)
-        conn.request(method, path, headers=self._member_headers())
-        res = conn.getresponse()
-        raw = res.read() or b"{}"
-        try:
-            return res.status, json.loads(raw)
-        except json.JSONDecodeError:
-            return res.status, {"error": raw.decode("utf-8", "replace")}
-
-    def test_member_refresh_triggers_no_fetch(self):
-        with patch(
-            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["m"]
-        ) as fetch:
-            status, data = self._member_request("GET", "/v1/providers?refresh=1")
-            self.assertEqual(status, 200, data)
-            from agents_relay.providers_api import wait_for_discovery
-
-            wait_for_discovery(timeout=3.0)
-            self.assertFalse(fetch.called)
-
-    def test_member_probe_denied(self):
-        with patch(
-            "agents_relay.providers_api.fetch_openai_compat_models_detailed", return_value=["m"]
-        ) as fetch:
-            status, _ = self._member_request("GET", "/v1/providers/lmstudio/probe")
-            self.assertEqual(status, 403)
-            self.assertFalse(fetch.called)
-
-    def test_member_rows_carry_no_discovery_internals(self):
-        # Even when the cache holds error metadata, guest rows stay limited
-        # to display-safe keys.
-        status, data = self._member_request("GET", "/v1/providers")
-        self.assertEqual(status, 200, data)
-        for row in data["providers"]:
-            self.assertNotIn("key_env", row)
-            self.assertNotIn("url", row)
-            self.assertNotIn("models_error", row)
-            self.assertNotIn("models_ts", row)
-            self.assertNotIn("key_present", row)
 
 
 if __name__ == "__main__":

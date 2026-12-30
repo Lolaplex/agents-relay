@@ -86,7 +86,7 @@ class _Srv:
 def host_ws(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTS_HOST_DIR", str(tmp_path / "host"))
     ws = Host.from_env().create(
-        "w1", "w1", sync_policy="synced", sync_hosts=["devmember"])
+        "w1", "w1", sync_policy="synced", sync_hosts=["devhost", "devclient", "devlegacy"])
     yield ws
 
 
@@ -158,36 +158,37 @@ def test_blob_route_auth_acl_approval_and_named_error(srv, host_ws, tmp_path):
                  "X-Device-Id": "devoutsider"})
     assert status == 403
 
-    member = devices.mint_device("devmember", label="member")
+    host_dev = devices.mint_device("devhost", label="host", role="host")
     status, body, _headers = srv.req(
         "GET", f"/v1/workspaces/w1/blobs/{BLOB_SHA[:12]}",
-        headers={"Authorization": "Bearer " + member["device_token"],
-                 "X-Device-Id": "devmember"})
+        headers={"Authorization": "Bearer " + host_dev["device_token"],
+                 "X-Device-Id": "devhost"})
     assert status == 200
     assert body == BLOB
-    assert calls[-1]["requester_device"] == "devmember"
+    assert calls[-1]["requester_device"] == "devhost"
 
-    # ws_member guests follow the same membership rule: admitted for their
-    # granted workspace, fail-closed elsewhere.  The ws grant path normally
-    # adds the guest to sync_hosts; mirror that durable membership here.
-    guest = devices.mint_device(
-        "devguest", label="guest", role="ws_member", allowlist=["w1"])
-    Host.from_env().update_workspace(
-        "w1", sync_hosts=["devmember", "devguest"])
+    client_dev = devices.mint_device("devclient", label="client", role="client")
     status, body, _headers = srv.req(
         "GET", f"/v1/workspaces/w1/blobs/{BLOB_SHA[:12]}",
-        headers={"Authorization": "Bearer " + guest["device_token"],
-                 "X-Device-Id": "devguest"})
+        headers={"Authorization": "Bearer " + client_dev["device_token"],
+                 "X-Device-Id": "devclient"})
     assert status == 200
     assert body == BLOB
+    assert calls[-1]["requester_device"] == "devclient"
 
-    cross = devices.mint_device(
-        "devcross", label="cross", role="ws_member", allowlist=["other"])
-    status, _body, _headers = srv.req(
+    # A retired registry role is refused before route handling even when the
+    # device id is still present in sync_hosts.
+    legacy = devices.mint_device("devlegacy", label="legacy", role="client")
+    registry = devices._path()
+    data = json.loads(registry.read_text(encoding="utf-8"))
+    data["devices"]["devlegacy"]["role"] = "legacy"
+    registry.write_text(json.dumps(data), encoding="utf-8")
+    status, body, _headers = srv.req(
         "GET", f"/v1/workspaces/w1/blobs/{BLOB_SHA[:12]}",
-        headers={"Authorization": "Bearer " + cross["device_token"],
-                 "X-Device-Id": "devcross"})
+        headers={"Authorization": "Bearer " + legacy["device_token"],
+                 "X-Device-Id": "devlegacy"})
     assert status == 403
+    assert body == {"ok": False, "error": "this access has ended"}
 
     missing = "0" * 64
     status, body, _headers = srv.req(

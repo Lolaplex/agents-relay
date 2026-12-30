@@ -513,7 +513,7 @@ def test_workspaces_cache_keys_include_host_dir(monkeypatch: pytest.MonkeyPatch,
         srv.close()
 
 
-def test_workspaces_cache_caller_scope_and_ws_member_acl(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_workspaces_cache_caller_scope_and_device_role_keys(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     real_row = workspaces_api.workspace_row
     calls: list[str] = []
 
@@ -523,18 +523,26 @@ def test_workspaces_cache_caller_scope_and_ws_member_acl(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(workspaces_api, "workspace_row", counting_row)
     host_device = devices.mint_device(device_id="dev-cache-host", label="host", role="host")
-    member = devices.mint_device(
-        device_id="dev-cache-member",
-        label="member",
-        role="ws_member",
-        allowlist=["default"],
-    )
+    client_device = devices.mint_device(device_id="dev-cache-client", label="client", role="client")
     srv = _Server(_cfg(tmp_path))
     try:
         status, data = srv.json("GET", "/v1/workspaces", headers=_auth())
         assert status == 200, data
+        admin_ids = {row.get("id") for row in data["workspaces"]}
         admin_count = len(calls)
         assert admin_count > 0
+
+        from agents_relay.web import COOKIE_NAME, issue_cookie
+
+        cookie_cfg = _cfg(tmp_path)
+        cookie_headers = {"Cookie": f"{COOKIE_NAME}={issue_cookie(cookie_cfg)}"}
+        status, data = srv.json("GET", "/v1/workspaces", headers=cookie_headers)
+        assert status == 200, data
+        assert {row.get("id") for row in data["workspaces"]} == admin_ids
+        cookie_count = len(calls)
+        assert cookie_count > admin_count
+        srv.json("GET", "/v1/workspaces", headers=cookie_headers)
+        assert len(calls) == cookie_count
 
         host_headers = {
             "Authorization": f"Bearer {host_device['device_token']}",
@@ -542,15 +550,24 @@ def test_workspaces_cache_caller_scope_and_ws_member_acl(monkeypatch: pytest.Mon
         }
         status, data = srv.json("GET", "/v1/workspaces", headers=host_headers)
         assert status == 200, data
-        assert len(calls) > admin_count
+        assert {row.get("id") for row in data["workspaces"]} == admin_ids
+        host_count = len(calls)
+        assert host_count > admin_count
 
-        member_headers = {
-            "Authorization": f"Bearer {member['device_token']}",
-            "X-Device-Id": member["device_id"],
+        status, data = srv.json("GET", "/v1/workspaces", headers=host_headers)
+        assert status == 200, data
+        assert len(calls) == host_count
+
+        client_headers = {
+            "Authorization": f"Bearer {client_device['device_token']}",
+            "X-Device-Id": client_device["device_id"],
         }
-        status, raw, _ = srv.request("GET", "/v1/workspaces", headers=member_headers)
-        assert status == 403
-        assert b'"workspaces"' not in raw
+        status, raw, _ = srv.request("GET", "/v1/workspaces", headers=client_headers)
+        assert status == 200
+        assert b'"workspaces"' in raw
+        client_data = json.loads(raw or b"{}")
+        assert {row.get("id") for row in client_data["workspaces"]} == admin_ids
+        assert len(calls) > host_count
     finally:
         srv.close()
 

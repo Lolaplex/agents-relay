@@ -464,31 +464,3 @@ def test_sidebar_host_and_inbox_failures_are_workspace_scoped(relay_server, monk
     assert sidebar["hosts_by_workspace"][lab.id] == []
     assert sidebar["inbox_counts"][demo.id] == 0
     assert sidebar["inbox_counts"][lab.id] == 0
-
-
-def test_sidebar_ws_member_is_allowlist_scoped_fail_closed(relay_server):
-    host = Host.from_env()
-    host.create("ws-a", "Workspace A")
-    host.create("ws-b", "Workspace B")
-    guest = devices.mint_device(
-        label="guest", role="ws_member", allowlist=["ws-a"])
-    auth = {"Authorization": f"Bearer {guest['device_token']}"}
-
-    status, denied = relay_server.request(
-        "GET", "/v1/sidebar?workspace=ws-b", headers=auth)
-    assert status == 403
-    assert denied["ok"] is False
-
-    status, allowed = relay_server.request(
-        "GET", "/v1/sidebar?workspace=ws-a", headers=auth)
-    assert status == 200
-    assert allowed["active_workspace"] == "ws-a"
-    assert [row["id"] for row in allowed["workspaces"]] == ["ws-a"]
-    assert "folders" not in allowed["workspaces"][0]
-    assert set(allowed["hosts_by_workspace"]) == {"ws-a"}
-    assert set(allowed["inbox_counts"]) == {"ws-a"}
-
-    status, defaulted = relay_server.request("GET", "/v1/sidebar", headers=auth)
-    assert status == 200
-    assert defaulted["active_workspace"] == "ws-a"
-    assert [row["id"] for row in defaulted["workspaces"]] == ["ws-a"]

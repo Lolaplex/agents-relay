@@ -92,23 +92,10 @@ class _PairMixin:
         assert st == 200, r
         return r
 
-    def _pair_ws_member(self, srv, ws="w1"):
-        """Owner device mints a ws invite; second redeems as ws_member."""
-        owner = self._pair_remote(srv, "owner")
-        ha.ws_invite_auth = lambda did, w: did == owner["device_id"]
-        ha.ws_grant_hook = lambda did, w, by: None
-        st, _, inv = srv.req("POST", "/v1/ws/invite", {"ws": ws},
-                             headers={"Authorization": f"Bearer {owner['token']}",
-                                      "X-Device-Id": owner["device_id"]})
-        assert st == 200, inv
-        st, _, m = srv.req("POST", "/v1/pair/redeem",
-                           {"token": inv["token"], "label": "guest"})
-        assert st == 200, m
-        return owner, m
-
     @staticmethod
     def _auth(dev):
-        return {"Authorization": f"Bearer {dev['token']}",
+        token = dev.get("token") or dev.get("device_token")
+        return {"Authorization": f"Bearer {token}",
                 "X-Device-Id": dev["device_id"]}
 
 
@@ -125,9 +112,8 @@ class TestApprovalResForgery(unittest.TestCase):
         self.addCleanup(self.env.stop)
         self.addCleanup(channel.reset_hub)
 
-    def _mk_dev(self, role, allowlist=()):
-        return devices.mint_device(label="t", host_id="h", role=role,
-                                   allowlist=list(allowlist))
+    def _mk_dev(self, role):
+        return devices.mint_device(label="t", host_id="h", role=role)
 
     def test_approval_res_dropped_for_wrong_role(self):
         hub = channel.hub()
@@ -209,101 +195,66 @@ class TestApprovalResForgery(unittest.TestCase):
         self.assertEqual(hub._channels["dseq"].seq, seq_after_op)
 
 
-class TestWsMemberRouteBypass(_EnvBase, _PairMixin):
-    """C2: ws_member bypasses on turn/stop/inject/stream surfaces."""
+class TestDeviceRouteContract(_EnvBase, _PairMixin):
+    """C2: host/client device routes; retired registry roles fail closed."""
 
-    def test_runs_stream_requires_allowlisted_ws(self):
+    @staticmethod
+    def _rewrite_role(device_id: str, role: str) -> None:
+        path = devices._path()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["devices"][device_id]["role"] = role
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_legacy_device_role_fails_closed_exactly(self):
         srv = _Srv(_cfg())
         try:
-            _owner, m = self._pair_ws_member(srv)
-            st, _, _ = srv.req("GET", "/v1/runs/stream",
-                               headers=self._auth(m))
-            self.assertEqual(st, 403)
-            st, _, _ = srv.req("GET", "/v1/runs/stream?workspace=w2",
-                               headers=self._auth(m))
-            self.assertEqual(st, 403)
+            dev = self._pair_remote(srv, "legacy-caller")
+            self._rewrite_role(dev["device_id"], "legacy")
+            for method, path, body in (
+                    ("GET", "/v1/hub/peers", None),
+                    ("POST", "/v1/turn", {"text": "hi"})):
+                st, _, res = srv.req(method, path, body,
+                                     headers=self._auth(dev))
+                self.assertEqual(st, 403, (method, path, res))
+                self.assertEqual(
+                    res, {"ok": False, "error": "this access has ended"})
         finally:
             srv.close()
 
-    def test_chat_stop_empty_body_denied_for_member(self):
+    def test_workspace_patch_operator_only_and_retired_share_fields_rejected(self):
+        Host.from_env().create("w1", "w1")
         srv = _Srv(_cfg())
         try:
-            _owner, m = self._pair_ws_member(srv)
-            st, _, _ = srv.req("POST", "/v1/chat/stop", {},
-                               headers=self._auth(m))
-            self.assertEqual(st, 403)
-            st, _, _ = srv.req("POST", "/v1/chat/stop",
-                               {"workspace": "w2"},
-                               headers=self._auth(m))
-            self.assertEqual(st, 403)
+            host_dev = self._pair_remote(srv, "host")
+            client = devices.mint_device(label="operator-ui", role="client")
+            for dev in (host_dev, client):
+                st, _, _res = srv.req(
+                    "PATCH", "/v1/workspaces/w1", {"label": "new"},
+                    headers=self._auth(dev))
+                self.assertEqual(st, 403)
+
+            for body in (
+                    {"sync_policy": "shared"},
+                    {"execution": {"guest_mode": "container"}}):
+                st, _, _res = srv.req(
+                    "PATCH", "/v1/workspaces/w1", body,
+                    headers={"Authorization": "Bearer expected"})
+                self.assertEqual(st, 400, body)
+
+            st, _, res = srv.req(
+                "PATCH", "/v1/workspaces/w1", {"label": "new"},
+                headers={"Authorization": "Bearer expected"})
+            self.assertEqual(st, 200, res)
+            self.assertTrue(res["ok"])
         finally:
             srv.close()
 
-    def test_inject_denied_for_member_outside_allowlist(self):
+    def test_remote_proxy_host_and_operator_allowed_client_denied(self):
         srv = _Srv(_cfg())
         try:
-            _owner, m = self._pair_ws_member(srv)
-            st, _, _ = srv.req("POST", "/v1/inject",
-                               {"chat_id": 1, "text": "hi", "workspace": "w2"},
-                               headers=self._auth(m))
-            self.assertEqual(st, 403)
-            # empty workspace = unscoped inject -> denied for ws_member
-            st, _, _ = srv.req("POST", "/v1/inject",
-                               {"chat_id": 1, "text": "hi"},
-                               headers=self._auth(m))
-            self.assertEqual(st, 403)
-        finally:
-            srv.close()
-
-    def test_turn_workdir_denied_for_member(self):
-        srv = _Srv(_cfg())
-        try:
-            _owner, m = self._pair_ws_member(srv)
-            for body in ({"text": "t", "workspace": "w1", "workdir": "/tmp/x"},
-                         {"text": "t", "workspace": "w1",
-                          "browser_profile": "/etc"},
-                         {"text": "t", "workspace": "w1", "force": True}):
-                st, _, _ = srv.req("POST", "/v1/turn", body,
-                                   headers=self._auth(m))
-                self.assertEqual(st, 403, body)
-        finally:
-            srv.close()
-
-    def test_persona_hard_delete_denied_for_member(self):
-        srv = _Srv(_cfg())
-        try:
-            _owner, m = self._pair_ws_member(srv)
-            st, _, _ = srv.req(
-                "DELETE", "/v1/workspaces/w1/personas/p1?hard=1",
-                headers=self._auth(m))
-            self.assertEqual(st, 403)
-        finally:
-            srv.close()
-
-    def test_remote_proxy_member_needs_ws_sync_hosts(self):
-        srv = _Srv(_cfg())
-        try:
-            _owner, m = self._pair_ws_member(srv)
-            # register target remote bound to a channel device not in w1
-            from agents_relay import remotes
-            remotes.upsert_remote(srv.server.RequestHandlerClass.config,
-                                  {"id": "devX", "via": "channel",
-                                   "device_id": "targetDev"})
-            st, _, _ = srv.req("POST", "/v1/remote/devX/v1/turn",
-                               {"text": "t"},
-                               headers=self._auth(m))
-            self.assertEqual(st, 403)
-        finally:
-            srv.close()
-
-    def test_remote_proxy_member_turn_reaches_channel_spoke(self):
-        srv = _Srv(_cfg())
-        try:
-            _owner, m = self._pair_ws_member(srv)
+            caller = self._pair_remote(srv, "caller")
             target = self._pair_remote(srv, "target")
-            Host.from_env().create(
-                "w1", "w1", sync_policy="synced",
-                sync_hosts=[m["device_id"], target["device_id"]])
+            client = devices.mint_device(label="operator-ui", role="client")
             from agents_relay import remotes
             remotes.upsert_remote(
                 srv.server.RequestHandlerClass.config,
@@ -320,60 +271,36 @@ class TestWsMemberRouteBypass(_EnvBase, _PairMixin):
                 }])
 
             with patch.object(channel.hub(), "rpc_call", fake_rpc):
-                st, _, res = srv.req(
+                for headers in (
+                        {"Authorization": "Bearer expected"},
+                        self._auth(caller)):
+                    st, _, res = srv.req(
+                        "POST", "/v1/remote/devX/v1/turn",
+                        {"text": "t", "workspace": "w1"}, headers=headers)
+                    self.assertEqual(st, 200, res)
+                    self.assertTrue(res["spoke"])
+
+                before = len(calls)
+                st, _, _res = srv.req(
                     "POST", "/v1/remote/devX/v1/turn",
                     {"text": "t", "workspace": "w1"},
-                    headers=self._auth(m))
-            self.assertEqual(st, 200, res)
-            self.assertTrue(res["spoke"])
-            self.assertEqual(len(calls), 1)
-            device_id, kind, payload, _timeout = calls[0]
-            self.assertEqual(device_id, target["device_id"])
-            self.assertEqual(kind, "http")
-            req = payload["req"]
-            self.assertEqual(req["method"], "POST")
-            self.assertEqual(req["path"], "/v1/turn")
-            import base64
+                    headers=self._auth(client))
+                self.assertEqual(st, 403)
+                self.assertEqual(len(calls), before)
 
-            forwarded = json.loads(base64.b64decode(
-                req["body_b64"]).decode("utf-8"))
-            self.assertEqual(forwarded["workspace"], "w1")
-            self.assertEqual(forwarded["text"], "t")
-        finally:
-            srv.close()
+            self.assertEqual(len(calls), 2)
+            for device_id, kind, payload, _timeout in calls:
+                self.assertEqual(device_id, target["device_id"])
+                self.assertEqual(kind, "http")
+                req = payload["req"]
+                self.assertEqual(req["method"], "POST")
+                self.assertEqual(req["path"], "/v1/turn")
+                import base64
 
-    def test_remote_proxy_member_body_scope_fail_closed(self):
-        srv = _Srv(_cfg())
-        try:
-            _owner, m = self._pair_ws_member(srv)
-            target = self._pair_remote(srv, "target")
-            Host.from_env().create(
-                "w1", "w1", sync_policy="synced",
-                sync_hosts=[m["device_id"], target["device_id"]])
-            from agents_relay import remotes
-            remotes.upsert_remote(
-                srv.server.RequestHandlerClass.config,
-                {"id": "devX", "via": "channel",
-                 "device_id": target["device_id"]})
-            calls = []
-
-            def fake_rpc(device_id, kind, payload, timeout_sec=0):
-                calls.append(payload)
-                return iter([{"status": 200, "body": "{}"}])
-
-            bodies = (
-                {"text": "t"},
-                {"text": "t", "workspace": "w2"},
-                {"text": "t", "workspace": "w1", "force": True},
-                {"text": "t", "workspace": "w1", "workdir": "/tmp/x"},
-            )
-            with patch.object(channel.hub(), "rpc_call", fake_rpc):
-                for body in bodies:
-                    st, _, _ = srv.req(
-                        "POST", "/v1/remote/devX/v1/turn", body,
-                        headers=self._auth(m))
-                    self.assertEqual(st, 403, body)
-            self.assertEqual(calls, [])
+                forwarded = json.loads(base64.b64decode(
+                    req["body_b64"]).decode("utf-8"))
+                self.assertEqual(forwarded["workspace"], "w1")
+                self.assertEqual(forwarded["text"], "t")
         finally:
             srv.close()
 
@@ -433,43 +360,24 @@ class TestDevicesRegistry(_EnvBase):
         self.assertNotIn(dev["device_id"], rows_b)
         self.assertIn(dev["device_id"], rows_a)
 
-    def test_allowlist_deepcopy(self):
-        dev = devices.mint_device(label="x", host_id="h",
-                                  role="ws_member", allowlist=["w1"])
-        r1 = devices.load_devices()[dev["device_id"]]
-        r1["allowlist"].append("EVIL")
-        r2 = devices.load_devices()[dev["device_id"]]
-        self.assertNotIn("EVIL", r2["allowlist"])
-
-    def test_add_allowlist_no_wildcard_narrow(self):
+    def test_registry_rows_deepcopy(self):
         dev = devices.mint_device(label="x", host_id="h", role="host")
-        self.assertTrue(devices.add_allowlist(dev["device_id"], "w9"))
-        self.assertEqual(
-            devices.load_devices()[dev["device_id"]]["allowlist"], [])
-        # ws_member still accumulates
-        m = devices.mint_device(label="y", host_id="h", role="ws_member",
-                                allowlist=["w1"])
-        devices.add_allowlist(m["device_id"], "w2")
-        self.assertIn("w2", devices.load_devices()
-                      [m["device_id"]]["allowlist"])
+        r1 = devices.load_devices()[dev["device_id"]]
+        r1["revoked_keys"].append("EVIL")
+        r2 = devices.load_devices()[dev["device_id"]]
+        self.assertNotIn("EVIL", r2["revoked_keys"])
 
-
-class TestWsInviteCookieAuth(_EnvBase):
-    """W02: /v1/ws/invite accepts operator cookie auth."""
-
-    def test_cookie_auth_can_mint_invite(self):
-        srv = _Srv(_cfg())
-        try:
-            cookie_val = web.issue_cookie(srv.server.RequestHandlerClass.config)
-            ha.ws_invite_auth = lambda did, ws: did == "__admin__"
-            ha.ws_grant_hook = lambda d, w, b: None
-            st, _, res = srv.req(
-                "POST", "/v1/ws/invite", {"ws": "w1"},
-                headers={"Cookie": f"relay_web={cookie_val}"})
-            self.assertEqual(st, 200)
-            self.assertEqual(res["ws"], "w1")
-        finally:
-            srv.close()
+    def test_device_roles_are_host_or_client_only(self):
+        for role in ("host", "client"):
+            dev = devices.mint_device(label=role, host_id="h", role=role)
+            self.assertEqual(
+                devices.load_devices()[dev["device_id"]]["role"], role)
+        for bad in ("legacy", "operator", "member"):
+            with self.assertRaises(ValueError):
+                devices.mint_device(label="bad", host_id="h", role=bad)
+        dev = devices.mint_device(label="x", host_id="h", role="host")
+        with self.assertRaises(ValueError):
+            devices.update_device(dev["device_id"], role="legacy")
 
 
 class TestConnectHubReuse(_EnvBase):
@@ -504,7 +412,7 @@ class TestRpcHttpStream(_EnvBase):
         for p in ("/v1/inject", "/v1/jobs", "/v1/favorites", "/v1/push",
                   "/v1/a2a", "/v1/webhook/x", "/v1/alert",
                   "/v1/klanker/skills", "/v1/klanker/memory",
-                  "/v1/ws/invite", "/v1/pair/create"):
+                  "/v1/pair/create"):
             self.assertTrue(cc._rpc_denied("POST", p), p)
         # provider probe denied even on GET
         self.assertTrue(cc._rpc_denied("GET", "/v1/providers/acp.x/probe"))
@@ -618,11 +526,11 @@ class TestPairUrlShapes(_EnvBase):
         st = pairing.PairingStore()
         web_p = st.create_pair(mode="web", base_url="http://h:1")
         rem_p = st.create_pair(mode="remote", base_url="http://h:1")
-        ws_p = st.create_pair(mode="ws", ws="w1", base_url="http://h:1")
         self.assertIn("/#pair=", web_p["pair_url"])
         self.assertNotIn("kind=", web_p["pair_url"])
         self.assertIn("/#kind=remote&pair=", rem_p["pair_url"])
-        self.assertIn("/#kind=ws&ws=w1&pair=", ws_p["pair_url"])
+        with self.assertRaises(ValueError):
+            st.create_pair(mode="ws", base_url="http://h:1")
 
 
 class TestStoreAppendActor(_EnvBase):

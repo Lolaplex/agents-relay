@@ -16,10 +16,10 @@ from agents_relay.http_adapter import serve_http
 from agents_relay.leases import reset_leases
 from agents_relay.loop_client import LoopTurnResult
 from agents_relay.turn import resolve_workspace_id, run_loop_turn
+from agents_relay.web import issue_cookie
 from agents_relay.workspaces import (
     create_session, session_meta_path, session_uid, stamp_session_uid)
 from agents_workspace import Host
-from agents_workspace.members import add_member
 
 
 def _cfg(**overrides) -> RelayConfig:
@@ -41,6 +41,7 @@ def _cfg(**overrides) -> RelayConfig:
 
 class _Server:
     def __init__(self, cfg: RelayConfig, on_turn=None) -> None:
+        self.config = cfg
         self.server = serve_http(cfg, on_turn=on_turn)
         self.host, self.port = self.server.server_address  # type: ignore[misc]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -99,7 +100,7 @@ def _continuum_turn(**kwargs) -> LoopTurnResult:
 @pytest.fixture
 def relay_server():
     reset_leases()
-    srv = _Server(_cfg(), on_turn=_continuum_turn)
+    srv = _Server(_cfg(web_user="u_b"), on_turn=_continuum_turn)
     try:
         yield srv
     finally:
@@ -107,24 +108,26 @@ def relay_server():
         reset_leases()
 
 
-def _workspace():
+def _workspace(*device_ids: str):
     host = Host.from_env()
-    host.set_owner_user("u_owner")
+    host.set_owner_user("u_a")
     return host.create(
         "shared", "Shared", isolation="container",
+        sync_policy="shared", sync_hosts=list(device_ids),
         execution={
             "owner": "", "failover": "none", "lease_sec": 45,
             "guest_mode": "container",
         })
 
 
-def _member(ws, device_id: str, uid: str) -> dict:
-    dev = devices.mint_device(
-        device_id=device_id, label=device_id, role="ws_member",
-        allowlist=[ws.id])
-    add_member(ws, device_id, role="member", user_plane_id=uid)
+def _own_device(device_id: str, role: str = "client") -> dict:
+    dev = devices.mint_device(device_id=device_id, label=device_id, role=role)
     return {"Authorization": f"Bearer {dev['device_token']}",
             "X-Device-Id": device_id}
+
+
+def _operator_auth(srv) -> dict:
+    return {"Authorization": f"Bearer {issue_cookie(srv.config)}"}
 
 
 def _post_turn(srv, auth: dict, user: str, uid_spoof: str = ""):
@@ -139,9 +142,9 @@ def _session_ids(payload: dict) -> set[str]:
 
 
 def test_shared_workspace_users_get_isolated_sessions_and_sidebar(relay_server):
-    ws = _workspace()
-    auth_a = _member(ws, "dev-a1", "u_a")
-    auth_b = _member(ws, "dev-b1", "u_b")
+    _workspace("dev-a1")
+    auth_a = _own_device("dev-a1", role="client")
+    auth_b = _operator_auth(relay_server)
 
     status, turn_a = _post_turn(relay_server, auth_a, "alice", uid_spoof="u_b")
     assert status == 200, turn_a
@@ -197,9 +200,9 @@ def test_shared_workspace_users_get_isolated_sessions_and_sidebar(relay_server):
 
 
 def test_same_uid_devices_resolve_exact_same_continuum_session(relay_server):
-    ws = _workspace()
-    auth_a1 = _member(ws, "dev-a1", "u_a")
-    auth_a2 = _member(ws, "dev-a2", "u_a")
+    _workspace("dev-a1", "dev-a2")
+    auth_a1 = _own_device("dev-a1", role="client")
+    auth_a2 = _own_device("dev-a2", role="host")
 
     status, first = _post_turn(relay_server, auth_a1, "alice-phone")
     assert status == 200, first
@@ -216,24 +219,21 @@ def test_same_uid_devices_resolve_exact_same_continuum_session(relay_server):
 
 
 def test_legacy_unstamped_sessions_fall_back_to_owner_uid(relay_server):
-    ws = _workspace()
-    auth_b = _member(ws, "dev-b1", "u_b")
-    owner_dev = devices.mint_device(
-        device_id="dev-owner", label="owner", role="host")
-    auth_owner = {"Authorization": f"Bearer {owner_dev['device_token']}",
-                  "X-Device-Id": "dev-owner"}
+    ws = _workspace("dev-owner")
+    auth_b = _operator_auth(relay_server)
+    auth_owner = _own_device("dev-owner", role="host")
     legacy = create_session(ws, "default", user="legacy-web")
     stamped_b = create_session(ws, "default", user="bob", uid="u_b")
 
     path = "/v1/workspaces/shared/personas/default/sessions?include_empty=1"
     status, owner_rows = relay_server.request("GET", path, headers=auth_owner)
     assert status == 200
-    status, guest_rows = relay_server.request("GET", path, headers=auth_b)
+    status, foreign_rows = relay_server.request("GET", path, headers=auth_b)
     assert status == 200
 
     assert legacy["id"] in _session_ids(owner_rows)
     assert stamped_b["id"] not in _session_ids(owner_rows)
-    assert _session_ids(guest_rows) == {stamped_b["id"]}
+    assert _session_ids(foreign_rows) == {stamped_b["id"]}
 
     status, sidebar_owner = relay_server.request(
         "GET", "/v1/sidebar?workspace=shared", headers=auth_owner)
@@ -246,9 +246,9 @@ def test_legacy_unstamped_sessions_fall_back_to_owner_uid(relay_server):
 
 
 def test_shared_room_sessions_are_not_uid_partitioned(relay_server):
-    ws = _workspace()
-    auth_a = _member(ws, "dev-a1", "u_a")
-    auth_b = _member(ws, "dev-b1", "u_b")
+    ws = _workspace("dev-a1")
+    auth_a = _own_device("dev-a1", role="client")
+    auth_b = _operator_auth(relay_server)
     from agents_traces.identity import IdentityStore
 
     room = IdentityStore(workspace=ws).resolve(

@@ -213,11 +213,9 @@ def _auth_context(handler: BaseHTTPRequestHandler) -> dict:
 
     kind: "admin" (master secret) | "cookie" (web session) |
           "device" (paired device token) | "" (unauthenticated).
-    Device callers carry device_id, role (host|client|ws_member) and
-    the ws allowlist — ws_member can only touch workspaces in it.
+    Device callers carry device_id and role (host|client).
     """
-    ctx = {"kind": "", "device_id": "", "role": "", "user": "",
-           "allowlist": frozenset()}
+    ctx = {"kind": "", "device_id": "", "role": "", "user": ""}
     expected = getattr(handler, "relay_secret", "") or ""
     auth_header = (handler.headers.get("Authorization") or "").strip()
     bearer = (auth_header[7:].strip()
@@ -261,10 +259,7 @@ def _auth_context(handler: BaseHTTPRequestHandler) -> dict:
             if did:
                 meta = (load_devices().get(did) or {})
                 ctx.update(kind="device", device_id=did,
-                           role=str(meta.get("role") or "host"),
-                           allowlist=frozenset(
-                               str(w) for w in (meta.get("allowlist")
-                                                or [])))
+                           role=str(meta.get("role") or "host"))
                 return ctx
         except Exception:  # noqa: BLE001
             pass
@@ -294,12 +289,10 @@ def _cache_caller_scope(ctx: dict) -> str:
     """Secret-free caller dimension for cache keys."""
     kind = str(ctx.get("kind") or "anon")
     if kind == "device":
-        allow = ",".join(sorted(str(w) for w in (ctx.get("allowlist") or ())))
         return "|".join((
             kind,
             str(ctx.get("role") or ""),
             str(ctx.get("device_id") or ""),
-            allow,
         ))
     if kind == "cookie":
         return f"cookie|{ctx.get('user') or ''}"
@@ -319,13 +312,6 @@ def _invalidate_workspace_reads() -> None:
     relay_read_cache.invalidate("workspaces")
     relay_read_cache.invalidate("personas")
     relay_read_cache.invalidate("sidebar")
-
-
-def _ws_allowed(ctx: dict, ws_id: str) -> bool:
-    """ws_member allowlist gate; every other caller passes."""
-    if ctx.get("role") == "ws_member":
-        return bool(ws_id) and ws_id in (ctx.get("allowlist") or ())
-    return True
 
 
 def _body_ws(body: dict) -> str:
@@ -391,9 +377,9 @@ def _apply_actor_uid(ctx: dict, body: dict) -> str:
     except Exception:  # noqa: BLE001 - identity failure must fail closed, not owner-fallback
         return "actor identity unavailable"
     if not uid:
-        # Legacy unbound guests may run planeless where workspace policy allows,
-        # but their client-supplied uid is never identity evidence and an
-        # explicit existing session cannot be proven safe to enter.
+        # Legacy unbound actors may run planeless, but their client-supplied
+        # uid is never identity evidence and an explicit existing session
+        # cannot be proven safe to enter.
         body.pop("user_id", None)
         if str((body or {}).get("session") or "").strip():
             return "actor identity unavailable"
@@ -458,120 +444,16 @@ def _telegram_delivery_summary(record: dict) -> tuple[bool, list[int], list[str]
     return bool(delivered), delivered, skipped
 
 
-# ws_member may proxy ONLY these surfaces to a channel device in the
-# same allowlisted workspace (agents-relay#44).
-_MEMBER_PROXY_PATHS = frozenset({
-    "/v1/turn", "/v1/chat/stream", "/v1/stream", "/v1/chat/stop",
-})
-
-
-def _proxy_allowed(ctx: dict, rid: str = "", rest: str = "",
-                   cfg: Any = None, body: dict | None = None) -> bool:
-    """`/v1/remote/*` pivots are operator/host-device surfaces —
-    client devices never reach them.
-
-    ws_member exception (agents-relay#44): Hub→Spoke turn/stream/stop
-    proxy only when the body is scoped to an allowlisted ws that admits
-    the caller AND the target device is in that same ws's sync_hosts."""
-    kind = ctx.get("kind")
-    if kind in ("admin", "cookie"):
+def _proxy_allowed(ctx: dict) -> bool:
+    """`/v1/remote/*` pivots are operator/host-device surfaces."""
+    if ctx.get("kind") in ("admin", "cookie"):
         return True
-    if kind != "device":
-        return False
-    role = ctx.get("role")
-    if role == "host":
-        return True
-    if role != "ws_member":
-        return False
-    upstream = (rest or "").split("?", 1)[0].rstrip("/")
-    if upstream not in _MEMBER_PROXY_PATHS:
-        return False
-    target = ""
-    try:
-        from .remotes import load_remotes
-
-        if cfg is not None:
-            target = str((load_remotes(cfg).get(rid) or {})
-                         .get("device_id") or "")
-    except Exception:  # noqa: BLE001 - registry read fails closed
-        return False
-    if not target:
-        return False
-    if body is None or _ws_member_body_denied(ctx, body):
-        return False
-    ws_id = _body_ws(body)
-    if not _ws_allowed(ctx, ws_id):
-        return False
-    did = str(ctx.get("device_id") or "")
-    try:
-        from .workspaces import get_workspace
-    except ImportError:
-        return False
-    try:
-        ws = get_workspace(ws_id)
-    except (KeyError, ValueError, OSError):
-        return False
-    return bool(ws.allows_device(did)
-                and target in set(ws.sync_hosts or ()))
-
-
-# ws_member path whitelist (agents-relay#41): channel frames + ws-scoped
-# app reads/writes inside the allowlist — everything else is denied.
-_WS_MEMBER_ALWAYS = frozenset({
-    "/v1/hub/stream", "/v1/hub/send", "/v1/hub/lease", "/v1/hub/leases",
-    "/v1/auth/status", "/health", "/v1/pair/redeem", "/v1/pair/claim",
-    "/v1/providers", "/v1/hub/keyauth",
-})
-_WS_MEMBER_TURN = frozenset({
-    "/v1/turn", "/v1/chat/stream", "/v1/stream",
-    "/v1/runs/stream", "/v1/runs/active", "/v1/chat/stop",
-})
-# Body keys a ws_member caller may never set — exec/policy escapes
-# (workdir, browser_profile, force-driven host switch) are host trust
-# boundaries, not guest surface (agents-relay#44).
-_WS_MEMBER_DENY_KEYS = frozenset({
-    "sync_hosts", "approval_mode", "workdir", "workdir_lock",
-    "browser_profile", "force", "new_host", "host", "label",
-    "sync_policy", "default_host", "repos", "execution",
-    "default_persona", "is_home",
-    # klanker#175/#176: attached host paths + sandbox policy are operator
-    # trust surface — guests must never write them.
-    "folders", "isolation",
-})
-
-
-def _ws_member_body_denied(ctx: dict, body: Any) -> bool:
-    """True when a ws_member body is non-object or carries policy/exec keys."""
-    if ctx.get("role") != "ws_member":
-        return False
-    if not isinstance(body, dict):
-        return True
-    return bool(set(body or {}) & _WS_MEMBER_DENY_KEYS)
-
-
-def _workspace_rows_for_caller(rows: list, ctx: dict) -> list:
-    """Drop host-local ``folders`` for ws_member callers (klanker#175) —
-    host filesystem paths are operator surface, never guest surface.
-    Copies rows so the read cache entries stay intact for operators."""
-    if ctx.get("role") != "ws_member":
-        return rows
-    return [
-        {k: v for k, v in row.items() if k != "folders"}
-        if isinstance(row, dict) else row
-        for row in rows
-    ]
-
-
-def _workspace_row_for_caller(row: dict, ctx: dict) -> dict:
-    if ctx.get("role") != "ws_member" or not isinstance(row, dict):
-        return row
-    return {k: v for k, v in row.items() if k != "folders"}
+    return ctx.get("kind") == "device" and ctx.get("role") == "host"
 
 
 def _device_admin_denied(ctx: dict) -> bool:
-    """Workspace/admin mutations are operator surface — host/client
-    device tokens never reach them (agents-relay#44)."""
-    return ctx.get("kind") == "device" and ctx.get("role") != "ws_member"
+    """Workspace/admin mutations are operator surface — device tokens never reach them."""
+    return ctx.get("kind") == "device"
 
 
 def _env_model_pick(config: RelayConfig) -> dict[str, Any]:
@@ -704,74 +586,6 @@ def _force_host_switch_allowed(ctx: dict, ws_id: str) -> bool:
     return bool(owner and did) and hmac.compare_digest(owner, did)
 
 
-def _ws_member_gate(ctx: dict, method: str, path: str,
-                    parts: list, query: dict) -> str:
-    """Rejection reason for ws_member callers, else "".
-
-    Fail-closed: a ws guest may use channel frames, turn/stream entry
-    points (body workspace is verified per-route), own approvals, and
-    /v1/workspaces/<member-ws>/* — but never ws deletion, policy keys,
-    or admin surfaces. POST remote turn/stream/stop proxying passes this
-    path gate only; `_proxy_allowed` applies the ws/body/target ACL.
-    """
-    if path in _WS_MEMBER_ALWAYS:
-        if path == "/v1/providers" and method != "GET":
-            return "provider mutation is denied to workspace guests"
-        return ""
-    if path in _WS_MEMBER_TURN:
-        return ""
-    if path == "/v1/sidebar" and method == "GET":
-        return ""
-    if path.startswith("/v1/remote/"):
-        if method == "POST":
-            rparts = path.split("/", 4)
-            upstream = "/" + rparts[4] if len(rparts) > 4 else "/"
-            if upstream.rstrip("/") in _MEMBER_PROXY_PATHS:
-                return ""
-        return "remote proxy is denied to workspace guests"
-    if path.startswith("/v1/remotes"):
-        return "remote proxy is denied to workspace guests"
-    # Device-role lookup is deliberately visible to ws_member tokens too:
-    # it returns exactly {"role": ...} for one already-addressed device,
-    # with no registry metadata beyond what share behavior already reveals.
-    if (method == "GET" and len(parts) == 6 and parts[1] == "v1"
-            and parts[2] == "hub" and parts[3] == "devices"
-            and parts[4] and parts[5] == "role"):
-        return ""
-    if path.startswith("/v1/approvals"):
-        return ""
-    if path.startswith("/v1/notifications"):
-        return ""
-    if path == "/v1/events":
-        ws = str((query or {}).get("workspace") or "")
-        if _ws_allowed(ctx, ws):
-            return ""
-        return "workspace not in allowlist"
-    if len(parts) >= 4 and parts[1] == "v1" \
-            and parts[2] == "workspaces":
-        ws_id = parts[3]
-        if ws_id == "archived" or (len(parts) >= 6
-                                   and parts[4] == "personas"
-                                   and parts[5] == "archived"):
-            return "archive management is denied to workspace guests"
-        if not _ws_allowed(ctx, ws_id):
-            return "workspace not in allowlist"
-        # Session host switches move execution between devices — host
-        # trust surface, never guest surface (agents-relay#46).
-        if (len(parts) == 7 and parts[4] == "sessions"
-                and parts[6] == "host"):
-            return "session host switch is denied to workspace guests"
-        if method == "DELETE":
-            if len(parts) == 4:
-                return "ws_member cannot delete workspaces"
-            # A guest may archive a persona row but never hard-delete
-            # it (agents-relay#44).
-            if str((query or {}).get("hard") or "") == "1":
-                return "ws_member cannot hard-delete"
-        return ""
-    return "denied to workspace guests"
-
-
 def _turn_artifact_rows(ws_ref: str, session: str) -> list:
     """Public artifact metadata for a turn completion payload — empty on
     any resolution failure so streaming never breaks (klanker#218)."""
@@ -787,87 +601,13 @@ def _turn_artifact_rows(ws_ref: str, session: str) -> list:
         return []
 
 
-def _guest_execution_denied(ws_id: str) -> str:
-    """Rejection reason when a guest turn would execute unsandboxed in
-    ``ws_id``; "" when the workspace is container-sandboxed or the owner
-    explicitly opted in. Fail-closed on every resolution error.
-
-    Older agents-workspace versions lack ``guest_execution_allowed`` —
-    the fallback demands ``isolation == "container"`` verbatim
-    (agents-relay#46)."""
-    try:
-        from .workspaces import get_workspace
-
-        ws = get_workspace(ws_id)
-    except Exception:  # noqa: BLE001 - resolution fails closed
-        return f"unknown workspace: {ws_id!r}"
-    try:
-        from agents_workspace.runtime import guest_execution_allowed
-    except ImportError:
-        guest_execution_allowed = None
-    if guest_execution_allowed is not None:
-        try:
-            ok, reason = guest_execution_allowed(ws)
-        except Exception:  # noqa: BLE001 - policy evaluation fails closed
-            return "guest execution policy unavailable"
-        return "" if ok else str(reason or "guest execution denied")
-    mode = str(getattr(ws, "isolation", "") or "").strip().lower()
-    if mode == "container":
-        return ""
-    return "guest execution requires isolation=container"
-
-
-def _ws_member_turn_denied(ctx: dict, body: dict) -> str:
-    """Turn-gate reason for ws_member callers, else "".
-
-    acp.* providers spawn arbitrary local agent binaries — host exec
-    surface, never guest surface. Unsandboxed ``local`` workspaces
-    refuse guest turns outright (agents-relay#46)."""
-    if ctx.get("role") != "ws_member":
-        return ""
-    provider = str((body or {}).get("provider") or "").strip()
-    if provider.startswith("acp."):
-        return "acp providers are denied to workspace guests"
-    return _guest_execution_denied(_body_ws(body))
-
-
-_PROVIDER_GUEST_KEYS = frozenset({
-    "id", "name", "label", "kind", "models", "model_names", "default", "configured",
-})
-
-
-def _is_acp_provider_row(row: dict) -> bool:
-    """acp.* rows spawn arbitrary local agent binaries — never guest-visible."""
-    return (str((row or {}).get("name") or "").startswith("acp.")
-            or str((row or {}).get("id") or "").startswith("acp.")
-            or str((row or {}).get("kind") or "") == "acp-agent")
-
-
-def _guest_provider_row(row: dict) -> dict:
-    """Display/selection metadata only — host internals (urls, key envs,
-    commands, paths) never leak to workspace guests (agents-relay#46)."""
-    return {k: v for k, v in dict(row or {}).items()
-            if k in _PROVIDER_GUEST_KEYS}
-
-
-def _device_role_is_host(device_id: str) -> bool:
-    """Registry role of ``device_id`` is exactly "host" — fail-closed."""
-    try:
-        from .devices import load_devices
-
-        meta = load_devices().get(device_id) or {}
-        return str(meta.get("role") or "") == "host"
-    except Exception:  # noqa: BLE001 - registry read fails closed
-        return False
-
-
 def _device_role_can_user_sync(device_id: str) -> bool:
     """Registry role may carry user-plane frames at transport level."""
     try:
         from .devices import load_devices
 
         meta = load_devices().get(device_id) or {}
-        return str(meta.get("role") or "") in ("host", "ws_member")
+        return str(meta.get("role") or "") == "host"
     except Exception:  # noqa: BLE001 - registry read fails closed
         return False
 
@@ -902,7 +642,7 @@ def _scrub_keys_payload() -> dict:
     Best-effort: a vault hiccup must never break pairing — it logs loud
     and ships no keys (the spoke simply fails closed on keyed scrubs
     until a later pair/heal). Key bytes never enter the log. NEVER attach
-    this to ws/web/ws_member responses — it is fleet key material."""
+    this to browser pairing responses — it is fleet key material."""
     try:
         from .scrubkeys import export_fleet_scrub_bundle
 
@@ -1551,7 +1291,7 @@ def _pair_advertisement(handler, cfg, mode: str, *, detector=None) -> tuple[str,
     advertised = base
     warning = False
     substituted = False
-    if mode in ("remote", "ws", "any") and not explicit:
+    if mode in ("remote", "any") and not explicit:
         try:
             parts = urllib.parse.urlsplit(base)
             host = parts.hostname or ""
@@ -1668,15 +1408,6 @@ def _relay_host_label() -> str:
         return ""
 
 
-# ws-share hooks (klanker#145): the host app (klanker serve) wires these
-# at boot. ws_invite_auth gates invite minting (owner check);
-# ws_grant_hook applies the membership grant on ws-mode redeem.
-ws_invite_auth = None   # fn(device_id, ws_id) -> bool
-ws_grant_hook = None    # fn(device_id, ws_id, granted_by) -> None
-# Spoke-side guest invite proxy (klanker wires it when the workspace lives
-# on the hub): fn(ws_id, ttl_sec) -> proxied response dict, or None to fall
-# back to local minting.
-ws_invite_proxy_fn: Callable[[str, int], dict | None] | None = None
 # session:host remote exec (klanker#145 R5): wired by klanker serve —
 # fn(handler, path, body) -> bool, True when the request was proxied to
 # the session's bound host via the hub channel.
@@ -1932,11 +1663,6 @@ def _sidebar_payload(ctx: dict, query_params: dict,
         return 500, {"ok": False, "error": f"workspaces unavailable: {exc}"}
 
     visible_ws = list(all_ws)
-    if ctx.get("role") == "ws_member":
-        allowed = set(ctx.get("allowlist") or ())
-        if requested and requested not in allowed:
-            return 403, {"ok": False, "error": "workspace not in allowlist"}
-        visible_ws = [ws for ws in visible_ws if str(ws.id) in allowed]
 
     objects: dict[str, Any] = {}
     rows: list[dict] = []
@@ -1944,14 +1670,13 @@ def _sidebar_payload(ctx: dict, query_params: dict,
         row = workspace_row(ws)
         rows.append(row)
         objects[str(ws.id)] = ws
-    rows = _workspace_rows_for_caller(rows, ctx)
 
     active = None
     if requested:
         matched = next((ws for ws in all_ws if str(ws.id) == requested), None)
         if matched is not None:
             if requested not in objects:
-                return 403, {"ok": False, "error": "workspace not in allowlist"}
+                return 404, {"ok": False, "error": "unknown workspace"}
             active = objects[requested]
     if active is None:
         home_id = next(
@@ -2032,9 +1757,8 @@ def _sidebar_payload(ctx: dict, query_params: dict,
 def _hub_peers_payload() -> dict:
     """Public hub+host-device peer map for paired compute nodes.
 
-    Only role=host rows are peers: ws_member guests are workspace-scoped
-    credentials and must never become enumerable infrastructure rows.
-    Tokens stay in the vault and are never part of this payload.
+    Only role=host rows are peers. Tokens stay in the vault and are never
+    part of this payload.
     """
     host_id = ""
     host_label = ""
@@ -2320,6 +2044,16 @@ class TurnHandler(BaseHTTPRequestHandler):
             except Exception:  # response already half-written or peer gone
                 pass
 
+    def parse_request(self) -> bool:
+        """Fail closed before routing when a paired device carries a retired role."""
+        if not super().parse_request():
+            return False
+        ctx = self._auth_ctx()
+        if ctx.get("kind") == "device" and ctx.get("role") not in ("host", "client"):
+            self._write_json({"ok": False, "error": "this access has ended"}, 403)
+            return False
+        return True
+
     def _drain_unread_request_body(self) -> None:
         """Consume the remainder of a framed request body before close.
 
@@ -2516,19 +2250,6 @@ class TurnHandler(BaseHTTPRequestHandler):
             self._ctx = ctx
         return ctx
 
-    def _gate_ws_member(self, method: str, path: str,
-                        query_params: dict) -> bool:
-        """True when the request was rejected (403 already sent)."""
-        ctx = self._auth_ctx()
-        if ctx.get("role") != "ws_member":
-            return False
-        reason = _ws_member_gate(ctx, method, path,
-                                 path.split("/"), query_params)
-        if reason:
-            self.send_error(403, reason)
-            return True
-        return False
-
     #: Origins only a Tauri webview can produce — browsers never send these,
     #: so echoing them is safe for the bundled desktop shell.
     _TAURI_ORIGINS = (
@@ -2604,16 +2325,7 @@ class TurnHandler(BaseHTTPRequestHandler):
         if ws_ref and not valid_id(ws_ref):
             self.send_error(400, f"invalid workspace id: {ws_ref!r}")
             return "", False
-        if ws_ref and not _ws_allowed(self._auth_ctx(), ws_ref):
-            self.send_error(403, "workspace not in allowlist")
-            return "", False
         return ws_ref, True
-
-    def _notification_allowed_workspaces(self) -> set[str] | None:
-        ctx = self._auth_ctx()
-        if ctx.get("role") == "ws_member":
-            return {str(ws) for ws in (ctx.get("allowlist") or ())}
-        return None
 
     def _handle_notifications_get(self, query_params: dict, workspace_route: str = "") -> None:
         ws_ref, ok = self._notification_query_scope(query_params, workspace_route)
@@ -2632,7 +2344,6 @@ class TurnHandler(BaseHTTPRequestHandler):
         out = list_notifications(
             self._cfg(),
             workspace=ws_ref if ws_ref else None,
-            allowed_workspaces=self._notification_allowed_workspaces(),
             unread_only=str(query_params.get("unread") or "").strip().lower() in ("1", "true", "yes"),
             notif_type=str(query_params.get("type") or "").strip(),
             include_dismissed=str(query_params.get("include_dismissed") or "").strip().lower() in ("1", "true", "yes"),
@@ -2653,17 +2364,11 @@ class TurnHandler(BaseHTTPRequestHandler):
         if ws_ref and not valid_id(ws_ref):
             self.send_error(400, f"invalid workspace id: {ws_ref!r}")
             return
-        if not _ws_allowed(self._auth_ctx(), ws_ref):
-            self.send_error(403, "workspace not in allowlist")
-            return
         raw_scope = str(body.get("scope") or "").strip().lower()
         if raw_scope not in {"", "user", "workspace"}:
             self.send_error(400, "scope must be user or workspace")
             return
         effective_scope = raw_scope or ("workspace" if ws_ref else "user")
-        if effective_scope == "user" and self._auth_ctx().get("role") == "ws_member":
-            self.send_error(403, "user-plane notifications are denied to workspace guests")
-            return
         title = str(body.get("title") or "").strip()
         if not title:
             self.send_error(400, "title is required")
@@ -2703,20 +2408,9 @@ class TurnHandler(BaseHTTPRequestHandler):
         rec_ws = str(rec.get("workspace") or "")
         rec_scope = str(rec.get("scope") or "").strip().lower()
         if workspace_route:
-            if rec_scope == "user":
-                if not _ws_allowed(self._auth_ctx(), workspace_route):
-                    self.send_error(403, "workspace not in allowlist")
-                    return None
-            elif rec_ws != workspace_route:
+            if rec_scope != "user" and rec_ws != workspace_route:
                 self.send_error(404, "unknown notification")
                 return None
-        if (self._auth_ctx().get("role") == "ws_member"
-                and rec_scope == "user"):
-            self.send_error(404, "unknown notification")
-            return None
-        if not _ws_allowed(self._auth_ctx(), rec_ws):
-            self.send_error(403, "workspace not in allowlist")
-            return None
         return rec
 
     def _handle_notification_get_one(self, notif_id: str, workspace_route: str = "") -> None:
@@ -2758,7 +2452,6 @@ class TurnHandler(BaseHTTPRequestHandler):
         count = mark_all_read(
             self._cfg(),
             workspace=ws_ref if ws_ref else None,
-            allowed_workspaces=self._notification_allowed_workspaces(),
         )
         self._write_json({"ok": True, "count": count, "marked": count}, 200)
 
@@ -2872,9 +2565,6 @@ class TurnHandler(BaseHTTPRequestHandler):
             self.send_error(400, "valid endpoint is required")
             return
         ws_ref = str(body.get("workspace") or body.get("ws") or (query_params or {}).get("workspace") or "").strip()
-        if ws_ref and not _ws_allowed(self._auth_ctx(), ws_ref):
-            self.send_error(403, "workspace not in allowlist")
-            return
         from .push import remove_subscription
 
         removed = remove_subscription(self._cfg(), endpoint, ws_ref=ws_ref)
@@ -2884,15 +2574,7 @@ class TurnHandler(BaseHTTPRequestHandler):
         body = self._read_json()
         if body is None:
             return
-        # ws_member inject was the last unguarded turn surface — a guest
-        # could smuggle text into any telegram chat (agents-relay#44).
         ctx = self._auth_ctx()
-        if not _ws_allowed(ctx, _body_ws(body)):
-            self.send_error(403, "workspace not in allowlist")
-            return
-        if _ws_member_body_denied(ctx, body):
-            self.send_error(403, "ws_member cannot set workdir/policy fields")
-            return
         qp = query_params or {}
         cfg = self._cfg()
         web_session = str(body.get("session_id") or "").strip() or str(
@@ -3126,9 +2808,6 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self._write_json({"ok": True, "comment": result}, 201)
                 return
 
-        if self._gate_ws_member("POST", path, query_params):
-            return
-
         parts = path.split("/")
         if (len(parts) == 5 and parts[1] == "v1"
                 and parts[2] == "workspaces" and parts[4] == "artifacts"):
@@ -3256,9 +2935,8 @@ class TurnHandler(BaseHTTPRequestHandler):
 
             mode = str(body.get("mode") or "web").strip().lower()
             if mode == "ws":
-                # ws invites are minted by an owner device through
-                # /v1/ws/invite, never by the admin pair endpoint.
-                self.send_error(400, "mode=ws requires /v1/ws/invite")
+                self._write_json(
+                    {"ok": False, "error": "sharing a workspace by link has ended"}, 410)
                 return
             ttl = body.get("ttl_sec", 60)
             host_id = ""
@@ -3279,121 +2957,14 @@ class TurnHandler(BaseHTTPRequestHandler):
                     ttl_sec=ttl,
                     host_id=host_id,
                     base_url=pair_base,
-                    granted_by="__admin__",
                 )
             except ValueError as exc:
                 self.send_error(400, str(exc))
                 return
             payload = {"ok": True, **res}
-            if mode in ("remote", "ws", "any"):
+            if mode in ("remote", "any"):
                 payload.update(pair_meta)
             self._write_json(payload, 200)
-            return
-
-        if path == "/v1/ws/invite":
-            # ws-share invite mint (klanker#145): a paired device or the
-            # hub operator (master secret/cookie -> __admin__) asks for
-            # a single-use code that redeems as device pair AND ws
-            # member grant. ws_invite_auth decides ownership — never
-            # grant without it; an unconfigured hook means invites are
-            # off. relay_web cookie auth counts as operator too —
-            # the UI mints invites for its own workspaces
-            # (agents-relay#44).
-            ctx = self._auth_ctx()
-            device_id = ""
-            if ctx.get("kind") == "device":
-                device_id = str(ctx.get("device_id") or "")
-            elif ctx.get("kind") in ("admin", "cookie"):
-                device_id = "__admin__"
-            if not device_id:
-                self.send_error(401, "unauthorized")
-                return
-            body = self._read_json()
-            if body is None:
-                return
-            ws_id = str(body.get("ws") or "").strip()
-            if not valid_id(ws_id):
-                self.send_error(400, f"invalid workspace id: {ws_id!r}")
-                return
-            try:
-                ttl_sec = int(body.get("ttl_sec", 86400))
-            except (TypeError, ValueError):
-                ttl_sec = 86400
-            # Keep the signed grant lifetime aligned with the clamped ws
-            # invite lifetime; otherwise a tiny requested TTL would mint a
-            # code that is mathematically valid but impossible to redeem.
-            ttl_sec = max(15, min(7 * 24 * 3600, ttl_sec))
-            if device_id == "__admin__" and ws_invite_proxy_fn is not None:
-                try:
-                    proxied = ws_invite_proxy_fn(ws_id, ttl_sec)
-                except Exception as exc:  # noqa: BLE001 - proxy failure must be a clean API error
-                    self._write_json(
-                        {"ok": False, "error": f"invite proxy failed: {exc}"},
-                        502,
-                    )
-                    return
-                if isinstance(proxied, dict):
-                    if proxied.get("error") and not proxied.get("ok", True):
-                        try:
-                            status = int(proxied.get("status") or 502)
-                        except (TypeError, ValueError):
-                            status = 502
-                        self._write_json(proxied, status)
-                        return
-                    self._write_json(proxied, 200)
-                    return
-            if ws_grant_hook is None or ws_invite_auth is None:
-                self.send_error(503, "workspace invites not configured")
-                return
-            if not ws_invite_auth(device_id, ws_id):
-                self.send_error(403, "not the workspace owner")
-                return
-            from .pairing import create_pair
-
-            cfg = self._cfg()
-            host_id = ""
-            try:
-                from agents_workspace import Host
-
-                hid_fn = getattr(Host.from_env(), "host_id", None)
-                if callable(hid_fn):
-                    host_id = str(hid_fn() or "")
-            except Exception:
-                pass
-            from .grants import mint_workspace_grant, validate_workspace_grant
-
-            subject_did = str(body.get("subject_did") or "*").strip() or "*"
-            supplied = body.get("grant")
-            if supplied is not None:
-                grant, grant_error = validate_workspace_grant(
-                    supplied, ws_id=ws_id, allowed_roles=("member",))
-                if grant is None:
-                    self._write_json(
-                        {"ok": False, "error": grant_error or "invalid_grant"}, 403)
-                    return
-                if subject_did != "*" and grant.get("subject_did") not in ("*", subject_did):
-                    self._write_json(
-                        {"ok": False, "error": "grant_subject_mismatch"}, 403)
-                    return
-            else:
-                try:
-                    grant = mint_workspace_grant(
-                        ws_id,
-                        issuer_device_id=device_id,
-                        subject_did=subject_did,
-                        role="member",
-                        ttl_seconds=ttl_sec,
-                    )
-                except Exception as exc:  # noqa: BLE001 - bad subject/role/key shape is caller-visible
-                    self._write_json(
-                        {"ok": False, "error": f"grant mint failed: {exc}"}, 400)
-                    return
-            pair_base, pair_meta = _pair_advertisement(self, cfg, "ws")
-            res = create_pair(
-                mode="ws", ws=ws_id, granted_by=device_id,
-                host_id=host_id, ttl_sec=ttl_sec,
-                base_url=pair_base, grant=grant)
-            self._write_json({"ok": True, **res, **pair_meta}, 200)
             return
 
         if path == "/v1/pair/redeem":
@@ -3414,7 +2985,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             if entry["mode"] == "any":
                 # Presenting a key declares a device pair; without one this is
                 # a browser sign-in. Deciding here means a present but invalid
-                # proof is refused by the existing remote/ws block with 403 and
+                # proof is refused by the remote block with 403 and
                 # can never downgrade the redeem into a browser sign-in.
                 entry["mode"] = (
                     "remote" if str(body.get("pubkey") or "").strip() else "web")
@@ -3427,7 +2998,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             # window, but loud.
             presented_did = str(body.get("pubkey") or "").strip()
             pair_sig = str(body.get("pair_sig") or "").strip()
-            if entry["mode"] in ("remote", "ws"):
+            if entry["mode"] == "remote":
                 if presented_did:
                     if not presented_did.startswith("did:key:z"):
                         self._write_json(
@@ -3474,104 +3045,11 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(payload)
                 return
-            ws_id = str(entry.get("ws") or "")
-            granted_by = str(entry.get("granted_by") or "")
             label = str(body.get("label") or "").strip()
             client_host_id = str(body.get("client_host_id") or "").strip()
             local_ipc = bool(body.get("local_ipc"))
             device_host_id = client_host_id or str(entry.get("host_id") or "")
             host_label = _relay_host_label()
-            if entry["mode"] == "ws":
-                # Re-verify at redeem time (agents-relay#42): the inviter
-                # may have been revoked or lost ownership since the code
-                # was minted — the invite window is not a grant window.
-                if ws_grant_hook is None or ws_invite_auth is None:
-                    self._write_json(
-                        {"ok": False,
-                         "error": "workspace invites not configured"}, 503)
-                    return
-                from .devices import load_devices
-
-                # __admin__ minted under the master secret — nothing to
-                # re-verify at redeem; a device inviter must still exist
-                # AND still pass the ownership hook.
-                granter_ok = (
-                    granted_by == "__admin__"
-                    or (granted_by in load_devices()
-                        and ws_invite_auth(granted_by, ws_id))
-                )
-                if not granter_ok:
-                    self._write_json(
-                        {"ok": False,
-                         "error": "invite grant no longer valid"}, 403)
-                    return
-                from .grants import require_signed_grants, validate_workspace_grant
-
-                signed_grant = entry.get("grant") if isinstance(entry.get("grant"), dict) else None
-                if signed_grant is None:
-                    if require_signed_grants():
-                        self._write_json(
-                            {"ok": False, "error": "signed_grant_required"}, 403)
-                        return
-                else:
-                    if (signed_grant.get("subject_did") != "*" and not presented_did):
-                        self._write_json(
-                            {"ok": False, "error": "grant_subject_mismatch"}, 403)
-                        return
-                    verified_grant, grant_error = validate_workspace_grant(
-                        signed_grant,
-                        ws_id=ws_id,
-                        subject_did=presented_did,
-                        allowed_roles=("member",),
-                    )
-                    if verified_grant is None:
-                        self._write_json(
-                            {"ok": False,
-                             "error": grant_error or "invalid_grant"}, 403)
-                        return
-                # An already-paired device presenting its credential
-                # gains the ws grant without a second device_id.
-                ctx = self._auth_ctx()
-                if ctx.get("kind") == "device" and ctx.get("device_id"):
-                    did = str(ctx["device_id"])
-                    try:
-                        from .devices import update_device
-
-                        # Reused ws memberships still carry the spoke's real
-                        # identity; older rows minted before client_host_id
-                        # are healed in place without rotating credentials.
-                        update_device(
-                            did, label=label, host_id=device_host_id,
-                            local_ipc=local_ipc)
-                        if presented_did:
-                            from .devices import apply_device_key
-
-                            apply_device_key(did, presented_did)
-                        ws_grant_hook(did, ws_id, granted_by)
-                        from .devices import add_allowlist
-
-                        add_allowlist(did, ws_id)
-                    except Exception as exc:  # noqa: BLE001
-                        self._write_json(
-                            {"ok": False,
-                             "error": f"ws grant failed: {exc}"}, 500)
-                        return
-                    self._write_json(
-                        {"ok": True, "mode": "ws", "ws": ws_id,
-                         "host_id": entry.get("host_id", ""),
-                         "host_label": host_label,
-                         "granted_by": granted_by,
-                         "device_id": did, "token": "",
-                         "reused": True,
-                         "hub": {
-                             "stream": "/v1/hub/stream",
-                             "send": "/v1/hub/send",
-                             "devices": "/v1/hub/devices",
-                             "lease": "/v1/hub/lease",
-                         }},
-                        200,
-                    )
-                    return
             if entry["mode"] == "remote":
                 # Re-linking an already-paired device must reuse its row in
                 # place. The existing vault token stays authoritative; the
@@ -3588,19 +3066,11 @@ class TurnHandler(BaseHTTPRequestHandler):
                              "error": "device credential no longer valid"}, 403)
                         return
                     current_role = str(meta.get("role") or "host")
-                    admin_grant = granted_by == "__admin__"
-                    if current_role == "ws_member" and not admin_grant:
-                        self._write_json(
-                            {"ok": False,
-                             "error": "remote pair cannot upgrade ws_member"}, 403)
-                        return
                     try:
                         updated = update_device(
                             did,
                             label=label,
                             host_id=device_host_id,
-                            role="host" if current_role == "ws_member" else "",
-                            allowlist=[] if current_role == "ws_member" else None,
                             local_ipc=local_ipc,
                         )
                     except ValueError as exc:
@@ -3625,10 +3095,9 @@ class TurnHandler(BaseHTTPRequestHandler):
                     scrub_bundle = (
                         _scrub_keys_payload() if final_role == "host" else {})
                     self._write_json(
-                        {"ok": True, "mode": "remote", "ws": "",
+                        {"ok": True, "mode": "remote",
                          "host_id": entry.get("host_id", ""),
                          "host_label": host_label,
-                         "granted_by": granted_by,
                          "device_id": did, "token": "",
                          "reused": True,
                          "role": final_role,
@@ -3643,18 +3112,15 @@ class TurnHandler(BaseHTTPRequestHandler):
                         200,
                     )
                     return
-            # mode=remote|ws mints a scoped device credential — the master
+            # mode=remote mints a scoped device credential — the master
             # relay_secret is never handed out by pairing (agents-relay#38/#40).
             try:
                 from .devices import mint_device
 
-                # mode=ws guests are ws_member-scoped to the granted ws;
-                # mode=remote pairs a compute node (role=host).
                 dev = mint_device(
                     label=label or self.address_string(),
                     host_id=device_host_id,
-                    role="ws_member" if entry["mode"] == "ws" else "host",
-                    allowlist=[ws_id] if entry["mode"] == "ws" else None,
+                    role="host",
                     pubkey_did=presented_did,
                     local_ipc=local_ipc,
                 )
@@ -3662,42 +3128,19 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self._write_json(
                     {"ok": False, "error": f"device mint failed: {exc}"}, 500)
                 return
-            if entry["mode"] == "ws" and ws_id and ws_grant_hook is not None:
-                try:
-                    ws_grant_hook(
-                        dev["device_id"], ws_id, granted_by)
-                except Exception as exc:  # noqa: BLE001
-                    # Roll back the minted device — no leaked credential
-                    # for a grant that never landed (agents-relay#42).
-                    from .devices import revoke_device
-
-                    revoke_device(dev["device_id"])
-                    self._write_json(
-                        {"ok": False,
-                         "error": f"ws grant failed: {exc}"}, 500)
-                    return
-            is_host_pair = entry["mode"] != "ws"
-            if is_host_pair:
-                # Host-role mint: propagate the hub owner identity and wire
-                # user-plane sync_hosts (best-effort, never fatal).
-                _owner_sync_on_host_redeem(dev["device_id"])
-            scrub_bundle = (
-                _scrub_keys_payload()
-                if entry["mode"] == "remote" and is_host_pair else {})
+            # Host-role mint: propagate the hub owner identity and wire
+            # user-plane sync_hosts (best-effort, never fatal).
+            _owner_sync_on_host_redeem(dev["device_id"])
+            scrub_bundle = _scrub_keys_payload()
             self._write_json(
                 {
                     "ok": True,
                     "mode": entry["mode"],
                     "host_id": entry.get("host_id", ""),
                     "host_label": host_label,
-                    "ws": ws_id,
-                    "granted_by": entry.get("granted_by", ""),
                     "device_id": dev["device_id"],
                     "token": dev["device_token"],
-                    # owner_user/owner_did/scrub_keys only for host-role
-                    # pairings — ws_member guests never learn owner-plane
-                    # identity, and NEVER receive fleet key material.
-                    **(_owner_user_meta() if is_host_pair else {}),
+                    **_owner_user_meta(),
                     **scrub_bundle,
                     "hub": {
                         "stream": "/v1/hub/stream",
@@ -3710,167 +3153,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if path == "/v1/pair/claim":
-            # Direct signed-grant claim (D5): the grant itself is the invite.
-            # A wildcard grant is a bearer invite; a subject-bound grant also
-            # requires proof of possession of that subject did:key.
-            body = self._read_json()
-            if body is None:
-                return
-            raw_grant = body.get("grant")
-            if not isinstance(raw_grant, dict):
-                self._write_json({"ok": False, "error": "grant required"}, 400)
-                return
-            ws_id = str(raw_grant.get("ws_id") or "").strip()
-            if not valid_id(ws_id):
-                self._write_json({"ok": False, "error": f"invalid workspace id: {ws_id!r}"}, 400)
-                return
-            presented_did = str(body.get("pubkey") or "").strip()
-            from .grants import grant_claim_message, validate_workspace_grant
-
-            verified, grant_error = validate_workspace_grant(
-                raw_grant, ws_id=ws_id,
-                subject_did=presented_did,
-                allowed_roles=("member",),
-            )
-            if verified is None:
-                self._write_json(
-                    {"ok": False, "error": grant_error or "invalid_grant"}, 403)
-                return
-            subject = str(verified.get("subject_did") or "")
-            if presented_did:
-                if not presented_did.startswith("did:key:z"):
-                    self._write_json({"ok": False, "error": "pubkey must be a did:key"}, 400)
-                    return
-                if subject != "*" and subject != presented_did:
-                    self._write_json({"ok": False, "error": "grant_subject_mismatch"}, 403)
-                    return
-                from .devicekeys import verify_did_signature
-
-                claim_sig = str(body.get("claim_sig") or "").strip()
-                if not claim_sig or not verify_did_signature(
-                        presented_did,
-                        grant_claim_message(str(verified.get("jti") or ""), presented_did),
-                        claim_sig):
-                    self._write_json({"ok": False, "error": "invalid_claim_proof"}, 403)
-                    return
-            elif subject != "*":
-                self._write_json({"ok": False, "error": "claim_proof_required"}, 403)
-                return
-            if ws_grant_hook is None:
-                self._write_json(
-                    {"ok": False, "error": "workspace grants not configured"}, 503)
-                return
-            label = str(body.get("label") or "").strip()
-            client_host_id = str(body.get("client_host_id") or "").strip()
-            granted_by = str(verified.get("issuer_device_id") or "")
-            ctx = self._auth_ctx()
-            if ctx.get("kind") == "device" and ctx.get("device_id"):
-                did = str(ctx["device_id"])
-                try:
-                    from .devices import add_allowlist, apply_device_key, update_device
-
-                    update_device(did, label=label, host_id=client_host_id)
-                    if presented_did:
-                        apply_device_key(did, presented_did)
-                    ws_grant_hook(did, ws_id, granted_by)
-                    add_allowlist(did, ws_id)
-                except Exception as exc:  # noqa: BLE001
-                    self._write_json(
-                        {"ok": False, "error": f"ws grant failed: {exc}"}, 500)
-                    return
-                self._write_json({
-                    "ok": True, "mode": "ws", "ws": ws_id,
-                    "granted_by": granted_by, "device_id": did,
-                    "token": "", "reused": True,
-                }, 200)
-                return
-            try:
-                from .devices import mint_device
-
-                dev = mint_device(
-                    label=label or self.address_string(),
-                    host_id=client_host_id,
-                    role="ws_member",
-                    allowlist=[ws_id],
-                    pubkey_did=presented_did,
-                )
-                try:
-                    ws_grant_hook(dev["device_id"], ws_id, granted_by)
-                except Exception:
-                    from .devices import revoke_device
-
-                    revoke_device(dev["device_id"])
-                    raise
-            except Exception as exc:  # noqa: BLE001
-                self._write_json(
-                    {"ok": False, "error": f"ws grant failed: {exc}"}, 500)
-                return
-            self._write_json({
-                "ok": True, "mode": "ws", "ws": ws_id,
-                "granted_by": granted_by,
-                "device_id": dev["device_id"],
-                "token": dev["device_token"],
-            }, 200)
-            return
-
         parts = path.split("/")
-        if (len(parts) == 6 and parts[1] == "v1"
-                and parts[2] == "workspaces" and parts[4] == "grants"
-                and parts[5] in ("verify", "revoke")):
-            body = self._read_json()
-            if body is None:
-                return
-            ws_id = parts[3]
-            if not valid_id(ws_id):
-                self._write_json({"ok": False, "error": f"invalid workspace id: {ws_id!r}"}, 400)
-                return
-            raw_grant = body.get("grant")
-            if parts[5] == "verify":
-                if not isinstance(raw_grant, dict):
-                    self._write_json({"ok": False, "error": "grant required"}, 400)
-                    return
-                from .grants import validate_workspace_grant
-
-                verified, grant_error = validate_workspace_grant(
-                    raw_grant,
-                    ws_id=ws_id,
-                    subject_did=str(body.get("subject_did") or "").strip(),
-                    allowed_roles=("host", "member", "guest"),
-                )
-                if verified is None:
-                    self._write_json(
-                        {"ok": False, "error": grant_error or "invalid_grant"}, 403)
-                    return
-                self._write_json({"ok": True, "grant": verified}, 200)
-                return
-            # Explicit grant revocation is operator-only and fail-closed for
-            # every later redemption/verification of the same jti.
-            if not _check_secret(self, self.relay_secret, query_params,
-                                 allow_device=False):
-                self.send_error(401, "unauthorized")
-                return
-            if self._auth_ctx().get("kind") not in ("admin", "cookie"):
-                self.send_error(403, "grant revocation is operator-only")
-                return
-            jti = str(body.get("jti") or "").strip()
-            if not jti and isinstance(raw_grant, dict):
-                jti = str(raw_grant.get("jti") or "").strip()
-                if str(raw_grant.get("ws_id") or "") and str(raw_grant.get("ws_id") or "") != ws_id:
-                    self._write_json({"ok": False, "error": "grant_workspace_mismatch"}, 403)
-                    return
-            if not jti:
-                self._write_json({"ok": False, "error": "jti required"}, 400)
-                return
-            from .pairing import revoke_grant_jti
-
-            actor = str(self._auth_ctx().get("user") or self._auth_ctx().get("kind") or "")
-            row = revoke_grant_jti(
-                jti, ws_id=ws_id,
-                reason=str(body.get("reason") or "explicit"),
-                revoked_by=actor)
-            self._write_json({"ok": True, "revoked": row}, 200)
-            return
 
         if path == "/v1/remotes":
             # Vault writes are admin-only — device tokens may read mounts
@@ -3932,18 +3215,16 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             # User-plane ingress enforcement: any user:op/user:ack frame
             # in the batch from a device whose registry role is neither
-            # "host" nor "ws_member" 403s the WHOLE batch before a single
-            # frame is applied — no partial application, and client/unknown
-            # devices can never probe the user plane with a mixed batch.
-            # ws_member admission is transport-only; klanker's hub handler
-            # proves the member -> uid binding before applying anything.
+            # "host" 403s the WHOLE batch before a single frame is applied —
+            # no partial application, and client/unknown devices can never
+            # probe the user plane with a mixed batch.
             msgs = body.get("msgs")
             if isinstance(msgs, list) and any(
                     isinstance(m, dict)
                     and m.get("kind") in ("user:op", "user:ack")
                     for m in msgs):
                 if not _device_role_can_user_sync(did):
-                    self.send_error(403, "user-plane sync is host/ws-member device only")
+                    self.send_error(403, "user-plane sync is host-device only")
                     return
             from .channel import handle_hub_send
 
@@ -3967,9 +3248,6 @@ class TurnHandler(BaseHTTPRequestHandler):
             if not ws or not session:
                 self.send_error(400, "ws and session required")
                 return
-            if not _ws_allowed(self._auth_ctx(), ws):
-                self.send_error(403, "workspace not in allowlist")
-                return
             fence = 0
             if action in ("renew", "release"):
                 raw_fence = body.get("fence")
@@ -3984,9 +3262,8 @@ class TurnHandler(BaseHTTPRequestHandler):
                 if fence <= 0:
                     self.send_error(400, "fence must be positive")
                     return
-            # The workspace must actually admit this device — an
-            # allowlist row is a route filter, ws.allows_device is the
-            # exec trust boundary (agents-relay#44).
+            # The workspace must actually admit this device — ws.allows_device
+            # is the exec trust boundary (agents-relay#44).
             try:
                 from .workspaces import get_workspace
             except ImportError:
@@ -4342,9 +3619,6 @@ class TurnHandler(BaseHTTPRequestHandler):
             if body is None:
                 return  # _read_json already sent 400/413 (agents-relay#45)
             ctx = self._auth_ctx()
-            if _ws_member_body_denied(ctx, body):
-                self.send_error(403, "ws_member cannot set workdir/policy fields")
-                return
             new_host = str(body.get("host") or "").strip()
             if not new_host:
                 self.send_error(400, "host is required")
@@ -4475,7 +3749,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             return
 
         # POST /v1/hub/connect — live hub-link management (agents-relay#43):
-        # redeem invite + write hubs.json + vault + spawn ChannelClient —
+        # redeem pair + write hubs.json + vault + spawn ChannelClient —
         # the klanker hook owns the lifecycle, no serve restart.
         if path == "/v1/hub/connect":
             if not _check_secret(self, self.relay_secret, query_params,
@@ -4832,7 +4106,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                         pick_kwargs["options"] = clean_execution_options(body.get("options"))
                     # Legacy userless callers still update the historical
                     # workspace last-used row. A user-scoped write must not
-                    # publish one person's execution pick into shared workspace
+                    # publish one person's execution pick into common workspace
                     # config; its exact/recency rows are the durable state.
                     user_supplied = bool(str(body.get("user") or query_params.get("user") or "").strip())
                     if user_supplied or requested_scope in {"session", "persona", "user", "helpers"}:
@@ -5068,16 +4342,6 @@ class TurnHandler(BaseHTTPRequestHandler):
             if body is None:
                 return
             ctx = self._auth_ctx()
-            if not _ws_allowed(ctx, _body_ws(body)):
-                self.send_error(403, "workspace not in allowlist")
-                return
-            if _ws_member_body_denied(ctx, body):
-                self.send_error(403, "ws_member cannot set workdir/policy fields")
-                return
-            turn_denied = _ws_member_turn_denied(ctx, body)
-            if turn_denied:
-                self.send_error(403, turn_denied)
-                return
             actor_error = _apply_actor_uid(ctx, body)
             if actor_error:
                 self.send_error(403, actor_error)
@@ -5125,11 +4389,6 @@ class TurnHandler(BaseHTTPRequestHandler):
             body = self._read_json()
             if body is None:
                 return
-            # ws gate BEFORE dispatch/local — `{}` from a ws_member must
-            # never fan out a host-wide cancel (agents-relay#44).
-            if not _ws_allowed(self._auth_ctx(), _body_ws(body)):
-                self.send_error(403, "workspace not in allowlist")
-                return
             # a bound session's stop must reach the executing host —
             # local _ACTIVE has nothing for remote runs (klanker#148)
             if remote_turn_dispatch is not None and remote_turn_dispatch(
@@ -5170,34 +4429,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             rest = "/" + rparts[4] if len(rparts) > 4 else "/"
             ctx = self._auth_ctx()
-            proxy_body = None
-            if ctx.get("role") == "ws_member":
-                # The proxy forwards raw bytes, so read once here for the
-                # ws ACL and cache them for handle_proxy. Member turn
-                # surfaces are JSON objects; anything else fails closed.
-                from .remotes import _read_proxy_body
-
-                try:
-                    raw_body = _read_proxy_body(self)
-                except ValueError as exc:
-                    self._write_json(
-                        {"ok": False, "error": str(exc)},
-                        413 if "too large" in str(exc) else 400)
-                    return
-                self._proxy_body_read = True
-                self._proxy_body = raw_body
-                try:
-                    proxy_body = (json.loads(raw_body.decode("utf-8"))
-                                  if raw_body else {})
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    self._write_json(
-                        {"ok": False, "error": "invalid json"}, 400)
-                    return
-                if not isinstance(proxy_body, dict):
-                    self._write_json(
-                        {"ok": False, "error": "json object required"}, 400)
-                    return
-            if not _proxy_allowed(ctx, rid, rest, self._cfg(), proxy_body):
+            if not _proxy_allowed(ctx):
                 self.send_error(403, "remote proxy denied")
                 return
             from .remotes import handle_proxy
@@ -5240,16 +4472,6 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(400, "invalid json")
                 return
             ctx = self._auth_ctx()
-            if not _ws_allowed(ctx, _body_ws(body)):
-                self.send_error(403, "workspace not in allowlist")
-                return
-            if _ws_member_body_denied(ctx, body):
-                self.send_error(403, "ws_member cannot set workdir/policy fields")
-                return
-            turn_denied = _ws_member_turn_denied(ctx, body)
-            if turn_denied:
-                self.send_error(403, turn_denied)
-                return
             actor_error = _apply_actor_uid(ctx, body)
             if actor_error:
                 self.send_error(403, actor_error)
@@ -5299,16 +4521,6 @@ class TurnHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         ctx = self._auth_ctx()
-        if not _ws_allowed(ctx, _body_ws(body)):
-            self.send_error(403, "workspace not in allowlist")
-            return
-        if _ws_member_body_denied(ctx, body):
-            self.send_error(403, "ws_member cannot set workdir/policy fields")
-            return
-        turn_denied = _ws_member_turn_denied(ctx, body)
-        if turn_denied:
-            self.send_error(403, turn_denied)
-            return
         actor_error = _apply_actor_uid(ctx, body)
         if actor_error:
             self.send_error(403, actor_error)
@@ -5492,9 +4704,6 @@ class TurnHandler(BaseHTTPRequestHandler):
             return
         if len(parts) == 7 and parts[6] == "sessions":
             # POST .../personas/<p>/sessions {user, channel, workdir}
-            if _ws_member_body_denied(self._auth_ctx(), body):
-                self.send_error(403, "ws_member cannot set workdir/policy fields")
-                return
             try:
                 from .workspaces import actor_uid_for_context, _canonical_uid
 
@@ -5585,11 +4794,6 @@ class TurnHandler(BaseHTTPRequestHandler):
             ) or bool(task.get("wake"))
             if wake:
                 hctx = self._auth_ctx()
-                if hctx.get("role") == "ws_member":
-                    guest_denied = _guest_execution_denied(ws.id)
-                    if guest_denied:
-                        self.send_error(403, guest_denied)
-                        return
                 from .wake import wake_task
 
                 wake_task(
@@ -5617,14 +4821,11 @@ class TurnHandler(BaseHTTPRequestHandler):
              "inbox": list_inbox_union(ws, persona)}, 200)
 
     def _require_ws_access(self, ws_ref: str):
-        """Workspace object after id, ws_member allowlist, and device admission checks."""
+        """Workspace object after id validation and device admission checks."""
         if not valid_id(ws_ref):
             self.send_error(400, f"invalid workspace id: {ws_ref!r}")
             return None
         ctx = self._auth_ctx()
-        if ctx.get("role") == "ws_member" and not _ws_allowed(ctx, ws_ref):
-            self.send_error(403, "workspace not in allowlist")
-            return None
         from .workspaces import get_workspace
 
         try:
@@ -6358,17 +5559,14 @@ class TurnHandler(BaseHTTPRequestHandler):
             self.send_error(400, str(exc))
             return
         ws_ref = str(query_params.get("workspace") or "").strip()
-        allow_ws = (ctx.get("allowlist") or frozenset()
-                    ) if ctx.get("kind") == "device" else frozenset()
         from .approvals import pending_rows
 
-        rows = pending_rows(
-            adir, workspace=ws_ref, allow_workspaces=allow_ws)
+        rows = pending_rows(adir, workspace=ws_ref)
         self._write_json({"ok": True, "approvals": rows}, 200)
 
     def _approval_actor_allowed(self) -> dict:
         """Approval decisions belong to operators only: admin/cookie
-        callers or role=client devices. host/ws_member tokens that did
+        callers or role=client devices. host tokens that did
         not create the record never decide it (agents-relay#41)."""
         ctx = self._auth_ctx()
         kind = ctx.get("kind")
@@ -6415,11 +5613,6 @@ class TurnHandler(BaseHTTPRequestHandler):
         if ws_ref and rec is not None and rec_ws != ws_ref:
             self.send_error(403, "workspace mismatch")
             return
-        if rec is not None and ctx.get("kind") == "device":
-            allow_ws = ctx.get("allowlist") or frozenset()
-            if allow_ws and rec_ws not in allow_ws:
-                self.send_error(403, "workspace not in allowlist")
-                return
         try:
             code, note = decide_approval(
                 cfg,
@@ -6603,8 +5796,6 @@ class TurnHandler(BaseHTTPRequestHandler):
             }, 200)
             return
 
-        if self._gate_ws_member("GET", path, query_params):
-            return
         if path == "/v1/auth/status":
             handle_status(self)
             return
@@ -6643,7 +5834,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             handle_events_sse(
                 self, workspace=ws_filter, heartbeat_sec=hb,
                 tag=str(self._auth_ctx().get("device_id") or ""),
-                exclude_user_notifications=self._auth_ctx().get("role") == "ws_member",
+                exclude_user_notifications=False,
                 after=_events_cursor(self, query_params))
             return
         # GET /v1/workspaces/archived — operator-only archive listing.
@@ -6703,7 +5894,6 @@ class TurnHandler(BaseHTTPRequestHandler):
 
             rows = relay_read_cache.get_or_load(
                 key, 5.0, _load_workspaces, refresh=refresh)
-            rows = _workspace_rows_for_caller(rows, self._auth_ctx())
             self._write_json({"ok": True, "workspaces": rows}, 200)
             return
         parts = path.split("/")
@@ -6724,7 +5914,6 @@ class TurnHandler(BaseHTTPRequestHandler):
             except KeyError:
                 self.send_error(404, "unknown workspace")
                 return
-            row = _workspace_row_for_caller(row, self._auth_ctx())
             self._write_json({"ok": True, "workspace": row}, 200)
             return
         if path == "/v1/personas":
@@ -6778,14 +5967,6 @@ class TurnHandler(BaseHTTPRequestHandler):
             rctx = self._auth_ctx()
             ws_ref = str(query_params.get("workspace") or "")
             sid = str(query_params.get("session") or "")
-            if not _ws_allowed(rctx, ws_ref):
-                self.send_error(403, "workspace not in allowlist")
-                return
-            if rctx.get("role") == "ws_member":
-                guest_denied = _guest_execution_denied(ws_ref)
-                if guest_denied:
-                    self.send_error(403, guest_denied)
-                    return
             if not sid:
                 self.send_error(400, "session is required")
                 return
@@ -6810,16 +5991,6 @@ class TurnHandler(BaseHTTPRequestHandler):
             # ws gate BEFORE dispatch — an unscoped attach must never
             # leak another workspace's run events (agents-relay#44).
             rctx = self._auth_ctx()
-            if not _ws_allowed(
-                    rctx, str(query_params.get("workspace") or "")):
-                self.send_error(403, "workspace not in allowlist")
-                return
-            if rctx.get("role") == "ws_member":
-                guest_denied = _guest_execution_denied(
-                    str(query_params.get("workspace") or ""))
-                if guest_denied:
-                    self.send_error(403, guest_denied)
-                    return
             # re-attach follows the run's executing host, not the local
             # (empty) _ACTIVE table (klanker#148)
             if remote_query_dispatch is not None and remote_query_dispatch(
@@ -6923,23 +6094,19 @@ class TurnHandler(BaseHTTPRequestHandler):
                 )
 
                 refresh = _refresh_requested(query_params)
-                # ws_member guests may read cached rows but never trigger
-                # host key use or network fanout (agents-relay w25b).
-                is_guest = self._auth_ctx().get("role") == "ws_member"
-                if not is_guest:
-                    if refresh:
-                        # Forced refresh: fan out in parallel, bounded wait,
-                        # then serve rows with the fresh cache merged in.
-                        schedule_discovery(force=True, on_done=_discovery_done)
-                        wait_for_discovery(timeout=9.0)
-                        _invalidate_provider_reads()
-                    else:
-                        # Plain GET stays network-free: stale/missing caches
-                        # refresh on background threads, rows serve immediately.
-                        # Passive completion deliberately neither invalidates
-                        # the read cache (hot-read coalescing) nor emits —
-                        # fresh rows surface at natural TTL expiry.
-                        schedule_discovery()
+                if refresh:
+                    # Forced refresh: fan out in parallel, bounded wait,
+                    # then serve rows with the fresh cache merged in.
+                    schedule_discovery(force=True, on_done=_discovery_done)
+                    wait_for_discovery(timeout=9.0)
+                    _invalidate_provider_reads()
+                else:
+                    # Plain GET stays network-free: stale/missing caches
+                    # refresh on background threads, rows serve immediately.
+                    # Passive completion deliberately neither invalidates
+                    # the read cache (hot-read coalescing) nor emits —
+                    # fresh rows surface at natural TTL expiry.
+                    schedule_discovery()
                 include_hidden = str(query_params.get("include_hidden") or "").strip().lower() in ("1", "true", "yes")
                 key = cache_key(
                     "providers",
@@ -6963,11 +6130,6 @@ class TurnHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self.send_error(500, f"providers unavailable: {exc}")
                 return
-            if self._auth_ctx().get("role") == "ws_member":
-                rows = [_guest_provider_row(r) for r in rows
-                        if not _is_acp_provider_row(r)]
-                hidden_list = [h for h in hidden_list
-                               if not str(h).startswith("acp.")]
             self._write_json({"ok": True, "providers": rows, "hidden": hidden_list}, 200)
             return
         if path == "/v1/host":
@@ -7006,10 +6168,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             if not _check_secret(self, self.relay_secret, query_params):
                 self.send_error(401, "unauthorized")
                 return
-            # Probe forces network fanout with host keys — never guest surface.
-            if self._auth_ctx().get("role") == "ws_member":
-                self.send_error(403, "probe is denied to workspace guests")
-                return
+            # Probe forces network fanout with host keys.
             from .providers_api import ProviderError, probe_provider
 
             try:
@@ -7121,12 +6280,9 @@ class TurnHandler(BaseHTTPRequestHandler):
                 and device_role_parts[3] == "devices"
                 and device_role_parts[4]
                 and device_role_parts[5] == "role"):
-            # Narrow workspace-share role proof (klanker#284): unlike the
-            # full registry list, any paired device token may read
-            # this one field. ws_member tokens are allowed too — the
-            # answer carries only the role string, never label/host_id,
-            # allowlist, presence, or token material, and role is already
-            # inferable from whether fleet-share behavior admits a device.
+            # Narrow role lookup: unlike the full registry list, any paired
+            # device token may read this one field. The answer carries only
+            # the role string, never label/host_id, presence, or token material.
             if not _check_secret(self, self.relay_secret, query_params):
                 self.send_error(401, "unauthorized")
                 return
@@ -7163,24 +6319,18 @@ class TurnHandler(BaseHTTPRequestHandler):
             ctx = self._auth_ctx()
             rows = hub_leases().snapshot()
             if ctx.get("kind") == "device":
-                # Every device reads only workspaces that actually
-                # admit it — ws.allows_device is the trust boundary,
-                # the allowlist narrows ws_member reads further
-                # (agents-relay#44).
+                # Every device reads only workspaces that actually admit it —
+                # ws.allows_device is the trust boundary.
                 did = str(ctx.get("device_id") or "")
-                allow = (set(ctx.get("allowlist") or ())
-                         if ctx.get("role") == "ws_member" else None)
                 try:
                     from .workspaces import get_workspace
                 except ImportError:
                     get_workspace = None
 
                 def _lease_visible(s: dict) -> bool:
-                    ws_name = str(s.get("ws") or "")
-                    if allow is not None and ws_name not in allow:
-                        return False
                     if get_workspace is None:
                         return False
+                    ws_name = str(s.get("ws") or "")
                     try:
                         return bool(get_workspace(ws_name)
                                     .allows_device(did))
@@ -7225,8 +6375,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             handle_proxy(self, rid, "/" + parts[4] if len(parts) > 4 else "/")
             return
         parts = path.split("/")
-        # GET notification API — host-global routes are filtered down to
-        # allowlisted workspaces for ws_member guests inside the helpers.
+        # GET notification API.
         if path == "/v1/notifications/prefs":
             if not _check_secret(self, self.relay_secret, query_params):
                 self.send_error(401, "unauthorized")
@@ -7325,10 +6474,9 @@ class TurnHandler(BaseHTTPRequestHandler):
                 and parts[2] == "approvals" and parts[4] == "wait"):
             self._handle_approval_wait(parts[3], query_params)
             return
-        # GET /v1/workspaces/<ws>/hosts — member presence + active
-        # leases for the host picker (agents-relay#43): on the hub this
-        # aggregates sync_hosts ∩ connected devices + hub_leases rows;
-        # a member device sees only its own allowlisted workspaces.
+        # GET /v1/workspaces/<ws>/hosts — device presence + active leases
+        # for the host picker (agents-relay#43): on the hub this aggregates
+        # sync_hosts ∩ connected devices + hub_leases rows.
         if (len(parts) == 5 and parts[1] == "v1"
                 and parts[2] == "workspaces" and parts[4] == "hosts"):
             if not _check_secret(self, self.relay_secret, query_params):
@@ -7339,10 +6487,6 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(400, f"invalid workspace id: {ws_ref!r}")
                 return
             ctx = self._auth_ctx()
-            if ctx.get("role") == "ws_member" \
-                    and not _ws_allowed(ctx, ws_ref):
-                self.send_error(403, "workspace not in allowlist")
-                return
             from .workspaces import get_workspace
 
             try:
@@ -7351,9 +6495,9 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(404, "unknown workspace")
                 return
             if ctx.get("kind") == "device":
-                # EVERY device caller (host/client/ws_member) must be on
-                # the ws sync allowlist — membership in another ws's
-                # sync_hosts grants nothing here (agents-relay#45).
+                # EVERY device caller (host/client) must be admitted by this
+                # workspace — membership in another ws's sync_hosts grants
+                # nothing here (agents-relay#45).
                 did = str(ctx.get("device_id") or "")
                 try:
                     admitted = bool(ws.allows_device(did))
@@ -7612,7 +6756,7 @@ class TurnHandler(BaseHTTPRequestHandler):
         # GET /v1/workspaces/<ws>/artifacts[/<id>[/meta]] — workspace-scoped
         # artifact serving (klanker#218, wave 25-05). Same auth boundary as
         # every other /v1/workspaces/<ws>/* read: bearer secret, web cookie
-        # or device token; ws_member allowlist enforced by _gate_ws_member.
+        # or device token.
         if (len(parts) in (5, 6, 7) and parts[1] == "v1"
                 and parts[2] == "workspaces" and parts[4] == "artifacts"):
             if not _check_secret(self, self.relay_secret, query_params):
@@ -7817,8 +6961,6 @@ class TurnHandler(BaseHTTPRequestHandler):
             _invalidate_provider_reads()
         if path.startswith("/v1/workspaces"):
             _invalidate_workspace_reads()
-        if self._gate_ws_member("PATCH", path, query_params):
-            return
         parts = path.split("/")
         # PATCH /v1/workspaces/<id> — per-workspace separation settings.
         if (len(parts) == 4 and parts[1] == "v1"
@@ -7837,9 +6979,6 @@ class TurnHandler(BaseHTTPRequestHandler):
             body = self._read_json()
             if body is None:
                 return
-            if _ws_member_body_denied(ctx, body):
-                self.send_error(403, "ws_member cannot set sync/policy fields")
-                return
             from .workspaces import patch_workspace
 
             try:
@@ -7855,7 +6994,6 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             # workspace.changed is emitted once inside patch_workspace
             # (canonical "workspace" key — agents-relay#45).
-            row = _workspace_row_for_caller(row, ctx)
             self._write_json({"ok": True, "workspace": row}, 200)
             return
         # PATCH /v1/workspaces/<ws>/personas[/] names no persona. Query
@@ -7869,7 +7007,7 @@ class TurnHandler(BaseHTTPRequestHandler):
             self.send_error(400, "persona id is required")
             return
         # PATCH /v1/workspaces/<ws>/personas/<p> — edit one manifest.
-        # On a ws-share peer this materializes a synced-only persona as the
+        # On a sync peer this materializes a synced-only persona as the
         # local override that klanker's next projection tick owns.
         if (len(parts) == 6 and parts[1] == "v1"
                 and parts[2] == "workspaces" and parts[4] == "personas"):
@@ -7944,8 +7082,6 @@ class TurnHandler(BaseHTTPRequestHandler):
         if self._warming_gate(path):
             return
         parts = path.split("/")
-        if self._gate_ws_member("PUT", path, query_params):
-            return
         if path == "/v1/notifications/prefs":
             if not _check_secret(self, self.relay_secret, query_params):
                 self.send_error(401, "unauthorized")
@@ -7968,8 +7104,6 @@ class TurnHandler(BaseHTTPRequestHandler):
             _invalidate_provider_reads()
         if path.startswith("/v1/workspaces"):
             _invalidate_workspace_reads()
-        if self._gate_ws_member("DELETE", path, query_params):
-            return
         parts = path.split("/")
 
         # DELETE /v1/shares/<token> — revoke frozen share snapshot (#374).
@@ -8195,7 +7329,7 @@ class TurnHandler(BaseHTTPRequestHandler):
                 self.send_error(400, f"invalid remote id: {rid!r}")
                 return
             rest = "/" + rparts[4] if len(rparts) > 4 else "/"
-            if not _proxy_allowed(self._auth_ctx(), rid, rest, self._cfg()):
+            if not _proxy_allowed(self._auth_ctx()):
                 self.send_error(403, "remote proxy denied")
                 return
             from .remotes import handle_proxy
