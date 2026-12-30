@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- A background run that outlived a restart of the server ends with its worker. It stayed "running" until the next restart.
 - Claude Code sign-in now accepts the code shown at the end of the browser login on every platform, while still finishing automatically when the browser callback succeeds.
 - Codex and Claude Code install with one click on Windows, also without Node.js. Klanker brings its own there, as on Linux and macOS. With Node.js installed the click failed too, because `npm` is `npm.cmd`.
 - Cancelling a sign-in no longer hangs when the agent was started by npm.

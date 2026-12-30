@@ -35,7 +35,7 @@ from typing import Any
 
 from .config import RelayConfig
 from .run_journal import RunJournal
-from .run_supervisor import RunSupervisor, pid_alive
+from .run_supervisor import _TERMINAL_STATUSES, RunSupervisor, pid_alive
 from .turn import TurnParams, iter_loop_stream_live, turn_directive_error
 
 log = logging.getLogger("agents_relay.web")
@@ -1851,8 +1851,34 @@ def cancel_run(run_id: str, *, workspace: str = "") -> dict[str, Any] | None:
     }
 
 
+def _settle_adopted_runs() -> None:
+    """End runs taken up after a restart once their worker has reported.
+
+    Their worker is no child of this process and writes only the manifest.
+    """
+    with _ACTIVE_LOCK:
+        adopted = [(rid, e) for rid, e in _ACTIVE.items() if e.get("detached") and not e.get("done")]
+    for rid, entry in adopted:
+        supervisor = entry.get("supervisor")
+        row = supervisor.get_run(rid) if supervisor is not None else None
+        if row is None or str(row.get("status") or "") not in _TERMINAL_STATUSES:
+            continue
+        with entry["cond"]:
+            if entry.get("done"):
+                continue
+            entry["done"] = True
+            entry["done_at"] = time.monotonic()
+            entry["finished_at"] = float(row.get("updated_at") or time.time())
+            entry["detached"] = False
+            entry["cond"].notify_all()
+        if entry.get("journal") is not None:
+            entry["journal"].mark_done(rid)
+        _schedule_reap(rid, entry)
+
+
 def active_sessions() -> list[tuple[str, str]]:
     """``(workspace, session)`` for every run still executing."""
+    _settle_adopted_runs()
     with _ACTIVE_LOCK:
         return [
             (
@@ -1870,6 +1896,7 @@ def active_run_info(workspace: str, session: str) -> dict[str, Any] | None:
     sid = str(session or "").strip()
     if not sid:
         return None
+    _settle_adopted_runs()
     with _ACTIVE_LOCK:
         matches = [
             (rid, entry)
@@ -1996,5 +2023,6 @@ def reconcile_runs_on_boot(config: RelayConfig) -> list[dict[str, Any]]:
 def active_runs() -> list[str]:
     """Runs whose turn is still executing (finished runs linger only for
     re-attach and are not listed)."""
+    _settle_adopted_runs()
     with _ACTIVE_LOCK:
         return sorted(k for k, e in _ACTIVE.items() if not e.get("done"))
