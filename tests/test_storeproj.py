@@ -374,6 +374,16 @@ def test_synced_only_session_lists(ws, store_db):
     assert meta["last_role"] == "assistant"
 
 
+def test_the_chat_list_names_the_team(ws, store_db, monkeypatch):
+    from agents_relay import storeproj
+
+    _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user", "write it", seq=1, user="me")
+    known = synced_sessions(ws)
+    known["live"]["s1"]["team"] = "crew"
+    monkeypatch.setattr(storeproj, "synced_sessions", lambda *_a, **_k: known)
+    assert list_sessions(ws, persona="default", empty_grace_sec=0)[0]["team"] == "crew"
+
+
 def test_synced_session_end_question_then_user_clears_it(ws, store_db):
     end = {"kind": "question", "text": "Pick one", "options": ["a", "b"]}
     _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user", "hi", seq=1)

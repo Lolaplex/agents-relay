@@ -1338,7 +1338,7 @@ def _synced_row(ws: Workspace, sid: str, meta: dict, persona: str) -> dict:
         row["uid"] = _canonical_uid(meta.get("uid"))
     for key in ("title", "last_active", "last_message", "last_role",
                 "host", "branch", "repo", "channel", "conversation",
-                "origin_channel"):
+                "origin_channel", "team"):
         if meta.get(key):
             row[key] = meta[key]
     if meta.get("wip_unpushed"):
@@ -1753,7 +1753,7 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
             r["last_message"] = meta["last_message"]
             r["last_role"] = meta["last_role"]
         for key in ("last_active", "host", "branch", "repo", "channel",
-                    "conversation", "origin_channel", "uid"):
+                    "conversation", "origin_channel", "uid", "team"):
             if meta.get(key) and not r.get(key):
                 r[key] = meta[key]
             elif key == "last_active" and meta.get(key) \
