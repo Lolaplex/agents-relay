@@ -263,6 +263,9 @@ def _with_session_attr_stamps(meta: dict[str, Any], stamps: dict[str, int]) -> d
 def _meta_from(session_id: str, attrs: dict[str, str],
                live: list[dict]) -> dict[str, Any]:
     """session:* binding + title/last_active + first persona/user seen."""
+    # Lines that pass the word inside a team are not words of the person.
+    live = [r for r in live if not (
+        r.get("role") == "user" and str(r.get("text") or "").startswith("[team] "))]
     title = str(attrs.get("title") or "")
     if not title:
         title = next(
@@ -328,6 +331,7 @@ def _meta_from(session_id: str, attrs: dict[str, str],
         "conversation": str(attrs.get("conversation") or ""),
         "channel": str(attrs.get("channel") or ""),
         "origin_channel": str(attrs.get("origin_channel") or ""),
+        "team": str(attrs.get("team") or ""),
     }
 
 
