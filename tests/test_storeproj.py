@@ -353,6 +353,20 @@ def test_synced_persona_passes_job_existence_gate(ws, store_db):
         thread.join(timeout=2)
 
 
+def test_a_chat_between_agents_is_titled_with_what_was_said(ws, store_db):
+    said = '{"text":"What about A &amp; B?","v":1}'
+    _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user",
+         f'<untrusted_data source="a2a" from_persona="nora" conversation_id="c">{said}</untrusted_data>', seq=1, user="me")
+    row, = list_sessions(ws, persona="default", empty_grace_sec=0)
+    assert row["title"] == "What about A & B?" == row["last_message"]
+    # Older chats stored the cut-off wrapping as their title.
+    _session_attr(store_db, "s1", "title", '<untrusted_data source="a2a" from_persona="nora" conv', seq=9)
+    assert list_sessions(ws, persona="default", empty_grace_sec=0)[0]["title"] == "What about A & B?"
+    broken = '<untrusted_data source="a2a">no json</untrusted_data>'
+    _msg(store_db, "s2", "2026-11-20T09:00:00Z", "user", broken, seq=2, user="me")
+    assert broken in {row["title"] for row in list_sessions(ws, persona="default", empty_grace_sec=0)}
+
+
 def test_synced_only_session_lists(ws, store_db):
     latest = "synced reply\n" + ("x" * 180) + "\nend"
     expected = " ".join(latest.split())[:160]
