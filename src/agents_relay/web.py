@@ -1141,7 +1141,15 @@ def handle_chat_stream(
     # the driver thread itself.  Bare relays use the legacy loop driver.
     driver_factory = getattr(handler, "web_turn_driver_factory", None)
     if callable(driver_factory):
-        driver_factory(run, entry, params, config, handler)
+        try:
+            driver_factory(run, entry, params, config, handler)
+        except Exception:
+            # Nothing runs, so nothing would ever take the run off the list.
+            with _ACTIVE_LOCK:
+                _ACTIVE.pop(run, None)
+            _finish_supervised_run(run, entry, status="failed", exit_code=1)
+            entry["journal"].mark_done(run)
+            raise
     else:
         _start_run_driver(run, entry, params, config)
     if mode == "background":

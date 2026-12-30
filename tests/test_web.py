@@ -13,6 +13,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
 
+from agents_relay import web as web_module
 from agents_relay.config import RelayConfig
 from agents_relay.http_adapter import serve_http
 from agents_relay.turn import StreamEvent
@@ -605,6 +606,28 @@ class TestChatStream(unittest.TestCase):
         body = att.read().decode()
         worker.join(timeout=5)
         self.assertIn('"run": "r-find"', body)
+
+class TestStartThatFails(unittest.TestCase):
+    def test_a_turn_that_never_started_is_not_shown_as_running(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ, {"AGENTS_HOST_DIR": str(Path(tmp) / "host")}
+        ):
+            srv = _Server(_cfg())
+
+            def broken(*_args):
+                raise RuntimeError("not ready")
+
+            srv.server.RequestHandlerClass.web_turn_driver_factory = staticmethod(broken)
+            try:
+                resp = srv.request("POST", "/v1/chat/stream", {"text": "hi", "session": "ses_never"},
+                                   {"Authorization": "Bearer expected"})
+                resp.read()
+                self.assertEqual(resp.status, 500)
+                self.assertNotIn("ses_never", [
+                    str((entry.get("meta") or {}).get("session")) for entry in web_module._ACTIVE.values()])
+            finally:
+                srv.close()
+
 
 class TestPush(unittest.TestCase):
     def setUp(self):
