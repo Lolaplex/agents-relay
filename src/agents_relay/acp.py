@@ -1157,7 +1157,10 @@ def _missed_messages(trace_store, session: str, after: str, message: str) -> str
     try:
         from agents_traces.assemble import assemble_messages
 
-        rows = assemble_messages(session, store=trace_store, limit=40, after=after)
+        team = os.environ.get("AGENTS_TEAM_CHAT", "").strip() == "1"
+        rows = assemble_messages(
+            session, store=trace_store, limit=40, after=after,
+            **({"speaker": os.environ.get("AGENTS_PERSONA", "").strip() or "default"} if team else {}))
     except Exception as exc:  # noqa: BLE001 - the turn itself still works
         detail = " ".join(str(exc).split()) or exc.__class__.__name__
         sys.stderr.write(f"acp: earlier messages could not be read: {detail}\n")
@@ -1168,6 +1171,8 @@ def _missed_messages(trace_store, session: str, after: str, message: str) -> str
     if not rows:
         return ""
     names = {"user": "User", "assistant": "Assistant"}
+    if team:  # who spoke stands in front of the text
+        names = {"user": "In the chat", "assistant": "You"}
     lines = [f"{names.get(row['role'], 'Note')}: {row['content']}" for row in rows]
     return ("Said in this chat without you, partly by other assistants. "
             "It is background; answer only the message after it.\n\n"
@@ -1217,6 +1222,8 @@ def _mcp_inject_servers(workspace_id: str = "", persona: str = "") -> list[dict[
         # What the persona and specialist tools need to hand out work.
         "AGENTS_ORCHESTRATOR_MODE",
         "AGENTS_SPECIALIST_DISPATCH_CMD",
+        "AGENTS_WORKSPACE_CMD",
+        "AGENTS_SEARCH_WORKSPACES",
         "AGENTS_JOB_CMD",
         "AGENTS_JOB_TASK_ID",
         "AGENTS_MISSION_ID",
@@ -1475,7 +1482,9 @@ def _resolve_acp_identity(
             str(rec.id or fallback),
             str(resolved.user.id or user_id or ""),
             str(resolved.alias or ""),
-            str(rec.persona or persona or ""),
+            # A chat remembers its first persona; in a team the speaker changes.
+            persona if persona and os.environ.get("AGENTS_TEAM_CHAT", "").strip() == "1"
+            else str(rec.persona or persona or ""),
             str(rec.channel or channel or ""),
         )
     except Exception as exc:  # noqa: BLE001 - identity failure is loud and degraded
@@ -1842,7 +1851,10 @@ def run_acp_turn(
     book = read_json(state_path) or {}
     # Each agent keeps a session of its own. Older files hold just one.
     agents = book.get("agents") if isinstance(book.get("agents"), dict) else {}
-    stored = agents.setdefault(provider or "default", {
+    thread = provider or "default"
+    if os.environ.get("AGENTS_TEAM_CHAT", "").strip() == "1":
+        thread += f":{persona}"  # two members may be the same agent program
+    stored = agents.setdefault(thread, {
         k: book[k] for k in ("acpSessionId", "hostNote") if k in book})
 
     prompted = False

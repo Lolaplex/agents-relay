@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 import json
 import os
@@ -15,6 +16,8 @@ from unittest.mock import patch
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
+
+from agents_traces.assemble import assemble_messages  # noqa: E402
 
 from agents_relay import acp  # noqa: E402
 from agents_relay.acp import _mcp_inject_servers, run_acp_turn  # noqa: E402
@@ -109,13 +112,13 @@ class TestAgentsTakeTurns(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def say(self, provider: str, message: str) -> tuple[list[str], str]:
+    def say(self, provider: str, message: str, persona: str = "") -> tuple[list[str], str]:
         """Blocks the agent got, and how its session was opened."""
         self.log.write_text("", encoding="utf-8")
         with contextlib.redirect_stdout(io.StringIO()):
             code = run_acp_turn(
                 agent_argv=[sys.executable, str(self.agent)], message=message,
-                session="s1", provider=provider, workdir=str(self.home),
+                session="s1", provider=provider, persona=persona, workdir=str(self.home),
                 config=replace(RelayConfig.from_env(), state_dir=str(self.home)))
         self.assertEqual(code, 0)
         rows = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
@@ -139,6 +142,15 @@ class TestAgentsTakeTurns(unittest.TestCase):
         self.assertIn("User: third", blocks[0])
         self.assertNotIn("Bo", blocks[0])
         self.assertEqual(self.say("acp.a", "fifth")[0], ["fifth"])
+
+    @unittest.skipUnless("speaker" in inspect.signature(assemble_messages).parameters, "agents-traces is older")
+    def test_two_members_of_a_team_on_the_same_agent_do_not_mix(self):
+        with patch.dict(os.environ, {"AGENTS_TEAM_CHAT": "1", "AGENTS_PERSONA": "nora"}):
+            self.say("acp.a", "plan it", "nora")
+        with patch.dict(os.environ, {"AGENTS_TEAM_CHAT": "1", "AGENTS_PERSONA": "ben"}):
+            blocks, opened = self.say("acp.a", "check it", "ben")
+        self.assertEqual(opened, "session/new")
+        self.assertIn("In the chat: [nora] done", blocks[0])
 
     def test_answers_of_a_built_in_model_are_passed_on(self):
         from agents_traces.assemble import record_message
