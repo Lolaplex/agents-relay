@@ -130,9 +130,7 @@ def authorized_dids() -> dict[str, str]:
 
         for did, meta in all_device_pubkeys().items():
             role = str(meta.get("role") or "host")
-            if role == "ws_member":
-                # A workspace guest key must never mint an operator session;
-                # ws_member authority stays scoped to its allowlisted ws.
+            if role not in ("host", "client"):
                 continue
             out.setdefault(str(did), f"device:{role}")
     except Exception:  # noqa: BLE001

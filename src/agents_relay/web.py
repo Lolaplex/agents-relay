@@ -35,7 +35,7 @@ from typing import Any
 
 from .config import RelayConfig
 from .run_journal import RunJournal
-from .run_supervisor import RunSupervisor, pid_alive
+from .run_supervisor import _TERMINAL_STATUSES, RunSupervisor, pid_alive
 from .turn import TurnParams, iter_loop_stream_live, turn_directive_error
 
 log = logging.getLogger("agents_relay.web")
@@ -1141,7 +1141,15 @@ def handle_chat_stream(
     # the driver thread itself.  Bare relays use the legacy loop driver.
     driver_factory = getattr(handler, "web_turn_driver_factory", None)
     if callable(driver_factory):
-        driver_factory(run, entry, params, config, handler)
+        try:
+            driver_factory(run, entry, params, config, handler)
+        except Exception:
+            # Nothing runs, so nothing would ever take the run off the list.
+            with _ACTIVE_LOCK:
+                _ACTIVE.pop(run, None)
+            _finish_supervised_run(run, entry, status="failed", exit_code=1)
+            entry["journal"].mark_done(run)
+            raise
     else:
         _start_run_driver(run, entry, params, config)
     if mode == "background":
@@ -1843,12 +1851,52 @@ def cancel_run(run_id: str, *, workspace: str = "") -> dict[str, Any] | None:
     }
 
 
+def _settle_adopted_runs() -> None:
+    """End runs taken up after a restart once their worker has reported.
+
+    Their worker is no child of this process and writes only the manifest.
+    """
+    with _ACTIVE_LOCK:
+        adopted = [(rid, e) for rid, e in _ACTIVE.items() if e.get("detached") and not e.get("done")]
+    for rid, entry in adopted:
+        supervisor = entry.get("supervisor")
+        row = supervisor.get_run(rid) if supervisor is not None else None
+        if row is None or str(row.get("status") or "") not in _TERMINAL_STATUSES:
+            continue
+        with entry["cond"]:
+            if entry.get("done"):
+                continue
+            entry["done"] = True
+            entry["done_at"] = time.monotonic()
+            entry["finished_at"] = float(row.get("updated_at") or time.time())
+            entry["detached"] = False
+            entry["cond"].notify_all()
+        if entry.get("journal") is not None:
+            entry["journal"].mark_done(rid)
+        _schedule_reap(rid, entry)
+
+
+def active_sessions() -> list[tuple[str, str]]:
+    """``(workspace, session)`` for every run still executing."""
+    _settle_adopted_runs()
+    with _ACTIVE_LOCK:
+        return [
+            (
+                str((entry.get("meta") or {}).get("workspace") or ""),
+                str((entry.get("meta") or {}).get("session") or ""),
+            )
+            for entry in _ACTIVE.values()
+            if not entry.get("done")
+        ]
+
+
 def active_run_info(workspace: str, session: str) -> dict[str, Any] | None:
     """Live or grace-window run matching one (workspace, session)."""
     ws_ref = str(workspace or "").strip()
     sid = str(session or "").strip()
     if not sid:
         return None
+    _settle_adopted_runs()
     with _ACTIVE_LOCK:
         matches = [
             (rid, entry)
@@ -1975,5 +2023,6 @@ def reconcile_runs_on_boot(config: RelayConfig) -> list[dict[str, Any]]:
 def active_runs() -> list[str]:
     """Runs whose turn is still executing (finished runs linger only for
     re-attach and are not listed)."""
+    _settle_adopted_runs()
     with _ACTIVE_LOCK:
         return sorted(k for k, e in _ACTIVE.items() if not e.get("done"))

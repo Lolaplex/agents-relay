@@ -9,13 +9,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import agents_relay.http_adapter as ha
-from agents_relay import artifacts
+from agents_relay import artifacts, devices
 from agents_relay.artifacts import list_workspace_artifacts
 from agents_relay.attachments import (
     MAX_ATTACHMENT_BYTES,
     materialize_for_turn,
     prepare_turn_files,
 )
+from agents_workspace import Host
 
 from test_w25_artifacts import _Base, _cfg, _Srv
 
@@ -59,9 +60,20 @@ class TestUpload(_Base):
         self.assertEqual(self._send(b"x", headers={"X": "y"})[0], 401)
         self.assertEqual(self._send(b"x", name="")[0], 400)
         self.assertEqual(self._send(b"x", ws="nope")[0], 404)
-        _owner, guest = self._pair_ws_member(self.srv)
-        self.assertEqual(self._send(b"x", headers=self._auth(guest))[0], 201)
-        self.assertEqual(self._send(b"x", headers=self._auth(guest), ws="default")[0], 403)
+
+        own_devices = [
+            devices.mint_device(
+                device_id=f"dev-own-{role}", label=f"own {role}", role=role)
+            for role in ("host", "client")
+        ]
+        Host.from_env().update_workspace(
+            "w1", sync_hosts=[row["device_id"] for row in own_devices])
+        for own in own_devices:
+            with self.subTest(role=own["role"]):
+                self.assertEqual(self._send(b"x", headers=self._auth({
+                    "token": own["device_token"],
+                    "device_id": own["device_id"],
+                }))[0], 201)
 
     def test_a_full_disk_is_named_and_nothing_is_kept(self):
         with patch.object(ha.shutil, "disk_usage", return_value=SimpleNamespace(free=5)):

@@ -207,6 +207,52 @@ def verify_approval_token(token: str, *, workspace: str = "") -> dict[str, Any] 
     return rec
 
 
+def pending_rows(
+    approvals_dir,
+    *,
+    workspace: str = "",
+    allow_workspaces=frozenset(),
+) -> list[dict]:
+    """Pending approval rows, oldest first, with fail-closed workspace scoping."""
+    adir = Path(approvals_dir)
+    ws_ref = str(workspace or "").strip()
+    pending: list[tuple[float, dict]] = []
+    if adir.is_dir():
+        for path in adir.glob("*.json"):
+            rec = read_json(path)
+            if not rec or rec.get("status") != "pending":
+                continue
+            req = rec.get("request")
+            if not isinstance(req, dict):
+                req = {}
+            rec_ws = str(rec.get("workspace") or req.get("workspace") or "").strip()
+            # Fail closed: a ws-scoped filter hides unscoped records
+            # too — a missing rec_ws must never widen visibility
+            # (agents-relay#44).
+            if ws_ref and rec_ws != ws_ref:
+                continue
+            if allow_workspaces and rec_ws not in allow_workspaces:
+                continue
+            try:
+                created = float(rec.get("created_at") or 0)
+            except (TypeError, ValueError):
+                created = 0.0
+            row = {
+                "id": str(rec.get("id") or path.stem),
+                "tool": str(req.get("tool") or ""),
+                "summary": str(req.get("summary") or ""),
+                "session": str(rec.get("session") or req.get("session") or ""),
+                "device": str(rec.get("device") or req.get("device") or ""),
+                "created_at": created,
+            }
+            if rec_ws:
+                row["workspace"] = rec_ws
+            if isinstance(req.get("preview"), dict):
+                row["preview"] = req["preview"]
+            pending.append((created, row))
+    return [row for _, row in sorted(pending, key=lambda item: item[0])]
+
+
 def approval_path(config: RelayConfig, ident: str) -> Path:
     safe = re.sub(r"[^A-Za-z0-9_-]", "_", ident)
     return approval_dir(config) / f"{safe}.json"

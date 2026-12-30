@@ -62,13 +62,15 @@ def _server(cfg):
 
 
 def _request(server, method: str, path: str, body: dict | None = None,
-             token: str = "expected") -> tuple[int, dict]:
+             token: str = "expected", extra_headers: dict | None = None) -> tuple[int, dict]:
     host, port = server.server_address
     conn = HTTPConnection(host, port, timeout=5)
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
         headers["X-Relay-Secret"] = token
+    if extra_headers:
+        headers.update(extra_headers)
     conn.request(method, path, body=json.dumps(body or {}), headers=headers)
     resp = conn.getresponse()
     raw = resp.read().decode()
@@ -640,47 +642,35 @@ class TestWebhookAndHttp:
             server.shutdown()
             thread.join(timeout=2)
 
-    def test_ws_member_filtered_and_prefs_denied(self):
+    def test_notification_prefs_host_denied_client_allowed(self):
         from agents_relay.devices import mint_device
 
         cfg = _cfg()
-        member = mint_device(label="guest", role="ws_member", allowlist=["w1"])
-        emit_notification(cfg, type="system", title="mine", workspace="w1", emit_external=False)
-        emit_notification(cfg, type="system", title="other", workspace="w2", emit_external=False)
-        emit_notification(cfg, type="system", title="global", emit_external=False)
-        contextual = emit_notification(
-            cfg, type="system", title="owner contextual", workspace="w1",
-            scope="user", emit_external=False)
+        host_device = mint_device(label="compute", role="host")
+        client_device = mint_device(label="operator", role="client")
         server, thread = _server(cfg)
-        token = member["device_token"]
         try:
-            status, listing = _request(server, "GET", "/v1/notifications", token=token)
-            assert status == 200
-            assert [row["title"] for row in listing["items"]] == ["mine"]
+            for method, path, body in (
+                ("GET", "/v1/notifications/prefs", None),
+                ("PUT", "/v1/notifications/prefs", {"channels": {"telegram": False}}),
+            ):
+                status, _ = _request(
+                    server, method, path, body,
+                    token=host_device["device_token"])
+                assert status == 403
 
-            status, _ = _request(server, "GET", "/v1/notifications/prefs", token=token)
-            assert status == 403
-            status, _ = _request(server, "PUT", "/v1/notifications/prefs", {}, token=token)
-            assert status == 403
-            status, _ = _request(server, "GET", "/v1/workspaces/w2/notifications", token=token)
-            assert status == 403
-            status, created = _request(server, "POST", "/v1/workspaces/w1/notifications", {
-                "title": "guest note", "type": "system", "emit_external": False,
-            }, token=token)
-            assert status == 201
-            assert created["notification"]["workspace"] == "w1"
-            status, _ = _request(server, "POST", "/v1/workspaces/w1/notifications", {
-                "title": "guest user-plane", "scope": "user", "emit_external": False,
-            }, token=token)
-            assert status == 403
-            status, _ = _request(server, "POST", "/v1/notifications", {
-                "title": "guest implicit user-plane", "emit_external": False,
-            }, token=token)
-            assert status == 403
-            status, _ = _request(
-                server, "GET", f"/v1/workspaces/w1/notifications/{contextual['id']}",
-                token=token)
-            assert status == 404
+            status, prefs = _request(
+                server, "GET", "/v1/notifications/prefs",
+                token=client_device["device_token"])
+            assert status == 200
+            assert prefs["ok"] is True
+
+            status, updated = _request(
+                server, "PUT", "/v1/notifications/prefs",
+                {"channels": {"telegram": False}},
+                token=client_device["device_token"])
+            assert status == 200
+            assert updated["prefs"]["channels"]["telegram"] is False
         finally:
             server.shutdown()
             thread.join(timeout=2)
@@ -756,14 +746,24 @@ def test_help_json_contains_notify_command():
 
 
 def test_send_route_stores_canonical_notification():
+    from agents_relay.devices import mint_device
+
     cfg = _cfg(telegram_bot_token="tok", telegram_allowed_chat_ids=(7,))
+    host_device = mint_device(label="compute", role="host")
+    client_device = mint_device(label="operator", role="client")
     server, thread = _server(cfg)
     try:
-        with patch("agents_relay.telegram_adapter.send_to_user", return_value={"message_ids": [1]}), \
+        with patch("agents_relay.telegram_adapter.send_to_user", return_value={"message_ids": [1]}) as mock_send, \
              patch("agents_relay.push.send_push_all", return_value=0):
+            for device in (host_device, client_device):
+                status, out = _request(
+                    server, "POST", "/v1/send", {"chat_id": 7, "text": "heads up"},
+                    token=device["device_token"])
+                assert status == 403
             status, out = _request(server, "POST", "/v1/send", {"chat_id": 7, "text": "heads up"})
         assert status == 200
         assert out["ok"] is True
+        assert mock_send.call_count == 1
         rows = list_notifications(cfg, notif_type="alert")["items"]
         assert len(rows) == 1
         assert rows[0]["source"] == "send"
@@ -868,11 +868,13 @@ class TestNotificationChannelConfigAndStatus:
             server.shutdown()
             thread.join(timeout=2)
 
-    def test_configure_channel_rejects_invalid_target_and_ws_member(self):
+    def test_configure_channel_rejects_invalid_target_and_host_device(self):
         from agents_relay.devices import mint_device
+        from agents_relay.web import COOKIE_NAME, issue_cookie
 
         cfg = _cfg()
-        member = mint_device(label="guest", role="ws_member", allowlist=["alpha"])
+        host_device = mint_device(label="compute", role="host")
+        client_device = mint_device(label="operator", role="client")
         server, thread = _server(cfg)
         try:
             bad_status, _ = _request(
@@ -883,12 +885,23 @@ class TestNotificationChannelConfigAndStatus:
             )
             assert bad_status == 400
 
+            cookie_status, cookie_out = _request(
+                server,
+                "POST",
+                "/v1/notifications/channels/telegram",
+                {"target": "123"},
+                token="",
+                extra_headers={"Cookie": f"{COOKIE_NAME}={issue_cookie(cfg)}"},
+            )
+            assert cookie_status == 200
+            assert cookie_out["ok"] is True
+
             denied_status, _ = _request(
                 server,
                 "POST",
                 "/v1/notifications/channels/telegram",
                 {"target": "123"},
-                token=member["device_token"],
+                token=host_device["device_token"],
             )
             assert denied_status == 403
 
@@ -897,9 +910,29 @@ class TestNotificationChannelConfigAndStatus:
                 "POST",
                 "/v1/notifications/test",
                 {"channel": "telegram"},
-                token=member["device_token"],
+                token=host_device["device_token"],
             )
             assert test_denied == 403
+
+            client_status, client_out = _request(
+                server,
+                "POST",
+                "/v1/notifications/channels/telegram",
+                {"target": "123"},
+                token=client_device["device_token"],
+            )
+            assert client_status == 200
+            assert client_out["ok"] is True
+
+            client_test, client_test_out = _request(
+                server,
+                "POST",
+                "/v1/notifications/test",
+                {"channel": "in_app"},
+                token=client_device["device_token"],
+            )
+            assert client_test == 200
+            assert client_test_out["ok"] is True
         finally:
             server.shutdown()
             thread.join(timeout=2)

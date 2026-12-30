@@ -77,8 +77,7 @@ def _sse_frames(raw: bytes) -> list[dict]:
 def _capture_hello(role: str = "host") -> tuple[dict, _FakeSSEHandler]:
     channel.reset_hub()
     reset_leases()
-    kwargs = {"allowlist": ["w1"]} if role == "ws_member" else {}
-    devices.mint_device(device_id="dev-stream", label="stream", role=role, **kwargs)
+    devices.mint_device(device_id="dev-stream", label="stream", role=role)
     handler = _FakeSSEHandler()
     thread = threading.Thread(
         target=channel.handle_hub_stream,
@@ -110,7 +109,7 @@ def _capture_hello(role: str = "host") -> tuple[dict, _FakeSSEHandler]:
     return hello, handler
 
 
-@pytest.mark.parametrize("role", ["host", "ws_member"])
+@pytest.mark.parametrize("role", ["host", "client"])
 def test_hub_hello_includes_existing_device_did(isolated_host, role):
     expected = mint(DEVICE_KEY_SLUG)["did"]
 

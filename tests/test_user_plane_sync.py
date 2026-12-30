@@ -1,10 +1,8 @@
 """User-plane sync frames: user:op/user:ack transport enforcement.
 
-Host devices carry the owner-fleet lane. ws_member devices may carry
-user-plane frames into the application ACL so member-bound planes can
-sync; client and unknown devices must never send or receive them. Unlike
-bare ``op`` frames there is no broadcast fallback when no handler is
-installed.
+Host devices carry the owner-fleet lane. Client and unknown devices must
+never send or receive user-plane frames. Unlike bare ``op`` frames there
+is no broadcast fallback when no handler is installed.
 """
 from __future__ import annotations
 
@@ -18,7 +16,6 @@ from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
 
-import agents_relay.http_adapter as ha
 from agents_relay import channel, devices, pairing
 from agents_relay.channel_client import ChannelClient, _secret_key, _store_hubs
 from agents_relay.config import RelayConfig
@@ -97,11 +94,8 @@ class _Base(unittest.TestCase):
         reset_leases()
         pairing.clear_pairs()
 
-    def _mint(self, role="host", allowlist=None):
-        kwargs = {}
-        if allowlist is not None:
-            kwargs["allowlist"] = allowlist
-        return devices.mint_device(label=f"dev-{role}", role=role, **kwargs)
+    def _mint(self, role="host"):
+        return devices.mint_device(label=f"dev-{role}", role=role)
 
 
 class TestUpstreamValidation(_Base):
@@ -141,26 +135,20 @@ class TestUpstreamValidation(_Base):
         self.assertEqual(out["acked"], 1)
         self.assertEqual(len(got), 1)
 
-    def test_client_sender_dropped_but_ws_member_reaches_handler(self):
+    def test_client_sender_dropped(self):
         hub = channel.hub()
         client_dev = self._mint("client")
-        guest = self._mint("ws_member", allowlist=["default"])
-        got = []
-        hub.set_user_op_handler(lambda did, p: got.append((did, p)))
+        got_op, got_ack = [], []
+        hub.set_user_op_handler(lambda did, p: got_op.append((did, p)))
+        hub.set_user_ack_handler(lambda did, p: got_ack.append((did, p)))
         out = hub.handle_upstream(client_dev["device_id"], [
             {"kind": "user:op", "payload": {"user": "u1", "ops": []}},
+            {"kind": "user:ack", "payload": {"user": "u1", "cursor": 1}},
         ])
-        self.assertEqual(out["malformed"], 1)
+        self.assertEqual(out["malformed"], 2)
         self.assertEqual(out["acked"], 0)
-        self.assertEqual(got, [])
-
-        out = hub.handle_upstream(guest["device_id"], [
-            {"kind": "user:op", "payload": {"user": "u1", "ops": []}},
-        ])
-        self.assertEqual(out["malformed"], 0)
-        self.assertEqual(out["acked"], 1)
-        self.assertEqual(
-            got, [(guest["device_id"], {"user": "u1", "ops": []})])
+        self.assertEqual(got_op, [])
+        self.assertEqual(got_ack, [])
 
     def test_unknown_device_sender_dropped(self):
         """A device missing from the registry entirely is not host — closed."""
@@ -202,9 +190,8 @@ class TestPublishGate(_Base):
     """publish(): user-plane frames never enter an unauthorized device's
     queue or replay ring — including reconnect replay."""
 
-    def test_publish_to_client_blocked_but_ws_member_allowed(self):
+    def test_publish_to_client_blocked_but_host_allowed(self):
         hub = channel.hub()
-        guest = self._mint("ws_member", allowlist=["default"])
         client_dev = self._mint("client")
         host_dev = self._mint("host")
         link = hub.connect(client_dev["device_id"])[0]
@@ -213,14 +200,13 @@ class TestPublishGate(_Base):
         self.assertEqual(seq, -1)
         self.assertTrue(link.queue.empty())
         self.assertEqual(len(link.chan.replay), 0)
-        # positive controls: host and ws_member devices receive it normally
-        for dev in (host_dev, guest):
-            link_h = hub.connect(dev["device_id"])[0]
-            seq = hub.publish(dev["device_id"], "user:op",
-                              {"user": "u1", "ops": [{"n": 1}]})
-            self.assertEqual(seq, 1)
-            msg = link_h.queue.get_nowait()
-            self.assertEqual(msg["kind"], "user:op")
+        # positive control: a host device receives it normally
+        link_h = hub.connect(host_dev["device_id"])[0]
+        seq = hub.publish(host_dev["device_id"], "user:op",
+                          {"user": "u1", "ops": [{"n": 1}]})
+        self.assertEqual(seq, 1)
+        msg = link_h.queue.get_nowait()
+        self.assertEqual(msg["kind"], "user:op")
 
     def test_reconnect_replay_never_contains_user_frames_for_client(self):
         hub = channel.hub()
@@ -296,17 +282,6 @@ class TestReplayRoleRecheck(_Base):
         self.assertEqual(
             ring_kinds, ["op", "user:op", "user:ack", "op"])
 
-    def test_downgrade_to_ws_member_keeps_user_frames_in_replay(self):
-        """ws_member is an admitted user-plane transport role; only the
-        application ACL narrows which uid frames it may apply."""
-        dev = self._mint("host")
-        hub, did = self._buffered_ring(dev)
-        devices.update_device(did, role="ws_member", allowlist=["default"])
-        _link, replay, resync = hub.connect(did, since=1)
-        self.assertFalse(resync)
-        self.assertEqual(
-            [m["kind"] for m in replay], ["user:op", "user:ack", "op"])
-
     def test_replay_since_public_api_filters_after_downgrade(self):
         dev = self._mint("host")
         hub, did = self._buffered_ring(dev)
@@ -368,30 +343,6 @@ class TestHttpIngress(_Base):
         self.srv.close()
         super().tearDown()
 
-    def test_ws_member_user_frames_pass_into_hub_handlers(self):
-        guest = self._mint("ws_member", allowlist=["default"])
-        got_op, got_ack = [], []
-        channel.hub().set_user_op_handler(lambda did, p: got_op.append((did, p)))
-        channel.hub().set_user_ack_handler(lambda did, p: got_ack.append((did, p)))
-        try:
-            st, body = self.srv.req(
-                "POST", "/v1/hub/send",
-                {"msgs": [{"kind": "user:op", "payload": {"user": "u1"}}]},
-                headers=_auth(guest))
-            self.assertEqual(st, 200)
-            self.assertEqual(body["malformed"], 0)
-            self.assertEqual(len(got_op), 1)
-            st, body = self.srv.req(
-                "POST", "/v1/hub/send",
-                {"msgs": [{"kind": "user:ack", "payload": {"user": "u1", "cursor": 1}}]},
-                headers=_auth(guest))
-            self.assertEqual(st, 200)
-            self.assertEqual(body["malformed"], 0)
-            self.assertEqual(len(got_ack), 1)
-        finally:
-            channel.hub().set_user_op_handler(None)
-            channel.hub().set_user_ack_handler(None)
-
     def test_mixed_batch_is_fully_rejected_no_partial_application(self):
         client_dev = self._mint("client")
         got = []
@@ -410,18 +361,23 @@ class TestHttpIngress(_Base):
         finally:
             channel.hub().set_op_handler(None)
 
-    def test_client_role_user_op_is_403(self):
+    def test_client_role_user_frames_are_403(self):
         client_dev = self._mint("client")
-        st, _ = self.srv.req(
-            "POST", "/v1/hub/send",
-            {"msgs": [{"kind": "user:op", "payload": {"user": "u1"}}]},
-            headers=_auth(client_dev))
-        self.assertEqual(st, 403)
+        for kind, payload in (
+                ("user:op", {"user": "u1", "ops": []}),
+                ("user:ack", {"user": "u1", "cursor": 1})):
+            with self.subTest(kind=kind):
+                st, _ = self.srv.req(
+                    "POST", "/v1/hub/send",
+                    {"msgs": [{"kind": kind, "payload": payload}]},
+                    headers=_auth(client_dev))
+                self.assertEqual(st, 403)
 
-    def test_host_device_user_op_passes_and_reaches_handler(self):
+    def test_host_device_user_frames_pass_and_reach_handlers(self):
         host_dev = self._mint("host")
-        got = []
-        channel.hub().set_user_op_handler(lambda did, p: got.append((did, p)))
+        got_op, got_ack = [], []
+        channel.hub().set_user_op_handler(lambda did, p: got_op.append((did, p)))
+        channel.hub().set_user_ack_handler(lambda did, p: got_ack.append((did, p)))
         try:
             st, body = self.srv.req(
                 "POST", "/v1/hub/send",
@@ -431,16 +387,28 @@ class TestHttpIngress(_Base):
             self.assertEqual(st, 200)
             self.assertTrue(body["ok"])
             self.assertEqual(body["malformed"], 0)
-            self.assertEqual(len(got), 1)
-            self.assertEqual(got[0][0], host_dev["device_id"])
+            self.assertEqual(len(got_op), 1)
+            self.assertEqual(got_op[0][0], host_dev["device_id"])
+
+            st, body = self.srv.req(
+                "POST", "/v1/hub/send",
+                {"msgs": [{"kind": "user:ack",
+                           "payload": {"user": "u1", "cursor": 1}}]},
+                headers=_auth(host_dev))
+            self.assertEqual(st, 200)
+            self.assertTrue(body["ok"])
+            self.assertEqual(body["malformed"], 0)
+            self.assertEqual(len(got_ack), 1)
+            self.assertEqual(got_ack[0][0], host_dev["device_id"])
         finally:
             channel.hub().set_user_op_handler(None)
+            channel.hub().set_user_ack_handler(None)
 
-    def test_ws_member_hello_over_http_never_reaches_owner_handler(self):
+    def test_client_hello_over_http_never_reaches_owner_handler(self):
         """hello is outside USER_KINDS, so HTTP ingress does not 403 the
         batch; the authoritative role gate inside handle_upstream must drop
         it before klanker's convergence hook."""
-        guest = self._mint("ws_member", allowlist=["default"])
+        client_dev = self._mint("client")
         got = []
         channel.hub().set_hello_handler(lambda did, p: got.append((did, p)))
         try:
@@ -452,7 +420,7 @@ class TestHttpIngress(_Base):
                         "owner_user": "u_spoof", "owner_did": "",
                         "owner_fresh": False}},
                 ]},
-                headers=_auth(guest))
+                headers=_auth(client_dev))
             self.assertEqual(st, 200)
             self.assertEqual(body["malformed"], 1)
             self.assertEqual(got, [])
@@ -469,8 +437,6 @@ class TestPairingOwnerPropagation(_Base):
 
     def tearDown(self) -> None:
         self.srv.close()
-        ha.ws_invite_auth = None
-        ha.ws_grant_hook = None
         super().tearDown()
 
     def _redeem_remote(self, label="node"):
@@ -493,24 +459,6 @@ class TestPairingOwnerPropagation(_Base):
         # the owner user was lazily initialized on the hub host
         host = Host.from_env()
         self.assertTrue(host.user_exists(res["owner_user"]))
-
-    def test_ws_mode_redeem_omits_owner_user(self):
-        owner = self._redeem_remote("owner")
-        ha.ws_invite_auth = lambda did, w: did == owner["device_id"]
-        ha.ws_grant_hook = lambda did, w, by: None
-        st, inv = self.srv.req(
-            "POST", "/v1/ws/invite", {"ws": "default"},
-            headers={"Authorization": f"Bearer {owner['token']}",
-                     "X-Device-Id": owner["device_id"]})
-        self.assertEqual(st, 200, inv)
-        st, res = self.srv.req(
-            "POST", "/v1/pair/redeem",
-            {"token": inv["token"], "label": "guest"})
-        self.assertEqual(st, 200)
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["mode"], "ws")
-        self.assertNotIn("owner_user", res)
-        self.assertNotIn("owner_did", res)
 
     def test_first_host_pairing_activates_user_sync(self):
         """The FIRST host-role pairing is already host-to-host: the hub
@@ -552,30 +500,6 @@ class TestPairingOwnerPropagation(_Base):
             self.assertIn(entry, devices.load_devices())
             self.assertEqual(
                 devices.load_devices()[entry].get("role"), "host")
-
-    def test_ws_member_pairing_does_not_activate_sync(self):
-        """A ws guest is not a user-plane peer: ws-mode redeems must
-        leave the owner policy local with an empty sync_hosts."""
-        owner = self._redeem_remote("owner")
-        uid = owner["owner_user"]
-        host = Host.from_env()
-        # reset to local so the ws pairing is the only possible activator
-        host.update_user(uid, sync_policy="local", sync_hosts=[])
-        ha.ws_invite_auth = lambda did, w: did == owner["device_id"]
-        ha.ws_grant_hook = lambda did, w, by: None
-        st, inv = self.srv.req(
-            "POST", "/v1/ws/invite", {"ws": "default"},
-            headers={"Authorization": f"Bearer {owner['token']}",
-                     "X-Device-Id": owner["device_id"]})
-        self.assertEqual(st, 200, inv)
-        st, res = self.srv.req(
-            "POST", "/v1/pair/redeem",
-            {"token": inv["token"], "label": "guest"})
-        self.assertEqual(st, 200)
-        self.assertEqual(res["mode"], "ws")
-        user = host.user(uid)
-        self.assertEqual(user.sync_policy, "local")
-        self.assertEqual(user.sync_hosts, ())
 
 
 class TestOwnerAdoption(_Base):
@@ -790,15 +714,13 @@ class TestOwnerHelloWire(_Base):
         hub = channel.hub()
         got = []
         hub.set_hello_handler(lambda did, p: got.append((did, p)))
-        for dev in (
-                self._mint("client"),
-                self._mint("ws_member", allowlist=["default"])):
-            out = hub.handle_upstream(dev["device_id"], [
-                {"kind": "hello", "payload": {
-                    "owner_user": "u_spoof", "owner_did": "",
-                    "owner_fresh": False}},
-            ])
-            self.assertEqual(out["malformed"], 1)
+        client_dev = self._mint("client")
+        out = hub.handle_upstream(client_dev["device_id"], [
+            {"kind": "hello", "payload": {
+                "owner_user": "u_spoof", "owner_did": "",
+                "owner_fresh": False}},
+        ])
+        self.assertEqual(out["malformed"], 1)
         out = hub.handle_upstream("dev-ghost", [
             {"kind": "hello", "payload": {
                 "owner_user": "u_spoof", "owner_did": "",
@@ -850,14 +772,14 @@ class TestOwnerHelloWire(_Base):
             self.assertIn("owner_user", msg["payload"])
             self.assertIn("owner_fresh", msg["payload"])
 
-    def test_read_stream_enqueues_no_owner_hello_for_ws_member_link(self):
+    def test_read_stream_enqueues_no_owner_hello_for_client_link(self):
         import agents_relay.channel_client as cc
 
         _store_hubs({"hub1": {
             "hub_url": "http://hub.example",
-            "device_id": "dev-guest",
+            "device_id": "dev-client",
             "label": "test",
-            "role": "ws_member",
+            "role": "client",
             "last_seq": 0,
             "connected_at": 1,
         }})
@@ -875,20 +797,19 @@ class TestOwnerHelloWire(_Base):
             list(client._read_stream())
         self.assertTrue(client._outbox.empty())
 
-    def test_connect_hub_persists_ws_member_role_for_hello_suppression(self):
-        """The spoke-side credential kind is the only local evidence that a
-        link is a workspace guest; losing it would volunteer owner identity
-        upstream on every reconnect."""
+    def test_connect_hub_persists_client_role_for_hello_suppression(self):
+        """The spoke-side role is the local evidence that a link must not
+        volunteer owner identity upstream on every reconnect."""
         import agents_relay.channel_client as cc
 
         _store_hubs({})
         fake_redeem = lambda *a, **kw: {
-            "ok": True, "mode": "ws", "host_id": "hubx",
-            "device_id": "dev-guest", "token": "", "ws": "default"}
+            "ok": True, "mode": "remote", "host_id": "hubx",
+            "device_id": "dev-client", "token": "", "role": "client"}
         with patch.object(cc, "redeem_device", fake_redeem):
             row = cc.connect_hub("http://hub.example", "PAIRCODE")
-        self.assertEqual(row["role"], "ws_member")
-        self.assertEqual(cc._load_hubs()["hubx"]["role"], "ws_member")
+        self.assertEqual(row["role"], "client")
+        self.assertEqual(cc._load_hubs()["hubx"]["role"], "client")
 
 
 class TestOwnerHelloOverHttp(_Base):
@@ -961,12 +882,12 @@ class TestOwnerHelloOverHttp(_Base):
         self.assertEqual(down["owner_user"], owner)
         self.assertEqual(up["owner_user"], owner)
 
-    def test_ws_member_downstream_hello_omits_owner_identity_and_upstream_is_ignored(self):
-        guest = self._mint("ws_member", allowlist=["default"])
+    def test_client_downstream_hello_omits_owner_identity_and_upstream_is_ignored(self):
+        client_dev = self._mint("client")
         downstream, upstream = [], []
         channel.hub().set_hello_handler(
             lambda did, p: upstream.append((did, p)))
-        self._start_client(guest, downstream.append)
+        self._start_client(client_dev, downstream.append)
 
         self.assertTrue(self._wait_for(lambda: bool(downstream)))
         time.sleep(0.35)

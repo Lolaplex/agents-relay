@@ -30,6 +30,7 @@ WS_PERSONA_FIELDS = frozenset(
         "notes",
         "role",
         "accepts_messages",
+        "team",
         "allow_peers",
         "memory",
         "model",
@@ -103,7 +104,7 @@ def _canonical_uid(value: object) -> str:
 def workspace_owner_uid(ws: Workspace) -> str:
     """Owner uid for legacy unstamped workspace sessions.
 
-    Shared workspaces may carry an explicit replicated ``owner_uid`` /
+    Synced workspaces may carry an explicit replicated ``owner_uid`` /
     ``owner_user`` marker in ``workspace.json``.  Local workspaces fall
     back to the host owner plane.  Malformed markers fail closed to the
     host owner rather than inventing a second owner.
@@ -118,7 +119,7 @@ def workspace_owner_uid(ws: Workspace) -> str:
     if isinstance(execution, dict):
         owner_ref = str(execution.get("owner") or "").strip()
         # execution.owner is a peer/device id in the workspace contract,
-        # not user-plane evidence.  Resolve it through the member binding;
+        # not user-plane evidence. Resolve it through the member binding;
         # only an actual user-plane id may stand as owner_uid directly.
         uid = _canonical_uid(owner_ref)
         if uid and uid.startswith("u_"):
@@ -147,9 +148,7 @@ def actor_uid_for_context(ctx: dict, ws: Workspace | None = None) -> str:
     """Canonical end-user uid for one authenticated HTTP auth context.
 
     Admin tokens are operator credentials, not a user actor, and therefore
-    deliberately resolve to no scoped uid.  ws_member devices resolve only
-    through the workspace member binding; an unbound member never inherits
-    the owner identity.
+    deliberately resolve to no scoped uid.
     """
     if not isinstance(ctx, dict):
         return ""
@@ -166,22 +165,7 @@ def actor_uid_for_context(ctx: dict, ws: Workspace | None = None) -> str:
                 meta = raw if isinstance(raw, dict) else {}
             except Exception:  # noqa: BLE001 - device metadata is advisory
                 meta = {}
-        if role == "ws_member":
-            if ws is not None and device_id:
-                try:
-                    from agents_workspace.members import resolve_member_user_id
-
-                    uid = _canonical_uid(resolve_member_user_id(ws, device_id))
-                    if uid:
-                        return uid
-                except Exception:  # noqa: BLE001 - fail closed below
-                    pass
-            for key in ("user_id", "uid"):
-                uid = _canonical_uid(meta.get(key))
-                if uid:
-                    return uid
-            return ""
-        if role in ("host", "client", "hub"):
+        if role in ("host", "client"):
             for key in ("user_id", "uid"):
                 uid = _canonical_uid(meta.get(key))
                 if uid:
@@ -299,8 +283,7 @@ def workspace_row(ws: Workspace) -> dict:
     """Serialized workspace: base fields + per-workspace separation config.
 
     ``folders`` is the host-local attached-folder list (klanker#175) —
-    operators only; ws_member callers never see it (stripped one layer up
-    in http_adapter, never leaked to guests)."""
+    operator surface."""
     from agents_workspace import read_workspace_config, workspace_config
 
     row = ws.to_dict()
@@ -532,9 +515,8 @@ _PATCH_FIELDS = frozenset(
      "is_home"}
 )
 
-# Ownership/share fields (agents-relay#43) — strict write validation
-# lives in Host.update_workspace; ws_member callers are refused one
-# layer up (http_adapter) before this function ever runs.
+# Ownership/sync fields (agents-relay#43) — strict write validation
+# lives in Host.update_workspace.
 _POLICY_FIELDS = frozenset(
     {"sync_policy", "sync_hosts", "default_host", "repos", "execution"}
 )
@@ -595,6 +577,11 @@ def patch_workspace(ws_id: str, payload: dict) -> dict:
                      if k not in _PATCH_FIELDS | _POLICY_FIELDS)
     if unknown:
         raise ValueError(f"unknown workspace fields: {', '.join(unknown)}")
+    if str(payload.get("sync_policy") or "").strip().lower() == "shared":
+        raise ValueError("unknown sync_policy: 'shared'")
+    execution = payload.get("execution")
+    if isinstance(execution, dict) and "guest_mode" in execution:
+        raise ValueError("unknown execution field: 'guest_mode'")
     from agents_workspace import update_workspace_config
 
     host = Host.from_env()
@@ -1337,7 +1324,7 @@ def _synced_row(ws: Workspace, sid: str, meta: dict, persona: str) -> dict:
         row["uid"] = _canonical_uid(meta.get("uid"))
     for key in ("title", "last_active", "last_message", "last_role",
                 "host", "branch", "repo", "channel", "conversation",
-                "origin_channel"):
+                "origin_channel", "team"):
         if meta.get(key):
             row[key] = meta[key]
     if meta.get("wip_unpushed"):
@@ -1418,7 +1405,7 @@ def stamp_session_uid(ws: Workspace, session_id: str, uid: str) -> bool:
     """Stamp canonical uid ownership in overlay + replicated session datom.
 
     The overlay gives immediate local reads; ``session:uid`` rides the same
-    store projection as titles/tombstones so ws-share peers enforce the same
+    store projection as titles/tombstones so sync peers enforce the same
     ownership boundary after replication. Repeat calls are cheap: an unchanged
     overlay is not rewritten and an already-current datom is not re-ingested.
     """
@@ -1562,7 +1549,7 @@ def set_session_title(ws: Workspace, session_id: str, title: str) -> bool:
     """Set a portable display title for one session.
 
     The title is kept in the relay overlay for immediate local reads and,
-    when agents-store is available, projected as ``session:title`` so ws-share
+    when agents-store is available, projected as ``session:title`` so sync
     peers render the same label.
     """
     sid = str(session_id or "").strip()
@@ -1656,7 +1643,7 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
         store = _session_store(ws)
     except RuntimeError:
         # agents-traces absent: still serve the synced projection —
-        # a hard 501 would blind ws-share peers (agents-relay#45).
+        # a hard 501 would blind sync peers (agents-relay#45).
         store = None
     rows = ([r.to_dict() for r in store.list(persona=persona, user=user)]
             if store is not None else [])
@@ -1752,7 +1739,7 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
             r["last_message"] = meta["last_message"]
             r["last_role"] = meta["last_role"]
         for key in ("last_active", "host", "branch", "repo", "channel",
-                    "conversation", "origin_channel", "uid"):
+                    "conversation", "origin_channel", "uid", "team"):
             if meta.get(key) and not r.get(key):
                 r[key] = meta[key]
             elif key == "last_active" and meta.get(key) \
@@ -1791,7 +1778,7 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
                 kept.append(r)
         rows = kept
     # Union synced-only sessions: no local record, possibly no local
-    # traces at all (store.db arrived via ws-share). They survive the
+    # traces at all (store.db arrived via workspace sync). They survive the
     # grace filter — their last_active comes from the projection.
     have = {str(r.get("id") or "") for r in rows}
     extras = []

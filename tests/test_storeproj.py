@@ -29,6 +29,7 @@ ATTRS = {
     "msg:event_id": ("text", "one"),
     "msg:frame_id": ("text", "one"),
     "msg:deleted": ("bool", "one"),
+    "msg:end": ("text", "one"),
     "session:host": ("text", "one"),
     "session:branch": ("text", "one"),
     "session:repo": ("text", "one"),
@@ -73,7 +74,7 @@ def _hlc(ts):
 
 
 def _msg(conn, sid, ts, role, text, *, seq, user="", persona="",
-         user_name="", event_id="", deleted=False):
+         user_name="", event_id="", deleted=False, end=""):
     e = f"msg:{sid}:{role}:{ts}"
     datoms = [
         (e, "msg:session", sid, True),
@@ -92,6 +93,8 @@ def _msg(conn, sid, ts, role, text, *, seq, user="", persona="",
         datoms.append((e, "msg:persona", persona, True))
     if deleted:
         datoms.append((e, "msg:deleted", "true", True))
+    if end:
+        datoms.append((e, "msg:end", end, True))
     ingest(conn, "proj@hostA:sid", seq, _hlc(ts), datoms)
 
 
@@ -369,6 +372,39 @@ def test_synced_only_session_lists(ws, store_db):
     meta = synced_sessions(ws)["live"]["s1"]
     assert meta["last_message"] == expected
     assert meta["last_role"] == "assistant"
+
+
+def test_the_chat_list_names_the_team(ws, store_db, monkeypatch):
+    from agents_relay import storeproj
+
+    _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user", "write it", seq=1, user="me")
+    known = synced_sessions(ws)
+    known["live"]["s1"]["team"] = "crew"
+    monkeypatch.setattr(storeproj, "synced_sessions", lambda *_a, **_k: known)
+    assert list_sessions(ws, persona="default", empty_grace_sec=0)[0]["team"] == "crew"
+
+
+def test_synced_session_end_question_then_user_clears_it(ws, store_db):
+    end = {"kind": "question", "text": "Pick one", "options": ["a", "b"]}
+    _msg(store_db, "s1", "2026-11-20T09:00:00Z", "user", "hi", seq=1)
+    _msg(store_db, "s1", "2026-11-20T09:00:05Z", "assistant", "need input",
+         seq=2, end=json.dumps(end, separators=(",", ":")))
+    meta = synced_sessions(ws)["live"]["s1"]
+    assert meta["ended"] == end
+    assert meta["ended_at"] == "2026-11-20T09:00:05Z"
+
+    _msg(store_db, "s1", "2026-11-20T09:01:00Z", "user", "a", seq=3)
+    meta = synced_sessions(ws)["live"]["s1"]
+    assert meta["ended"] == {}
+    assert meta["ended_at"] == "2026-11-20T09:01:00Z"
+
+
+def test_synced_session_end_bad_json_is_empty(ws, store_db):
+    _msg(store_db, "s1", "2026-11-20T09:00:05Z", "assistant", "need input",
+         seq=1, end="{bad")
+    meta = synced_sessions(ws)["live"]["s1"]
+    assert meta["ended"] == {}
+    assert meta["ended_at"] == "2026-11-20T09:00:05Z"
 
 
 def test_synced_binding_fields_exposed(ws, store_db):

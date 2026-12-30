@@ -331,20 +331,14 @@ class TestAgentsEndpoint:
 
             from agents_relay import devices
 
-            client = devices.mint_device(label="client", role="client")
-            status, _ = srv.request(
-                "GET",
-                "/v1/providers/agents",
-                headers={"Authorization": f"Bearer {client['device_token']}"},
-            )
-            assert status == 403
-            member = devices.mint_device(label="member", role="ws_member", allowlist=["default"])
-            status, _ = srv.request(
-                "GET",
-                "/v1/providers/agents",
-                headers={"Authorization": f"Bearer {member['device_token']}"},
-            )
-            assert status == 403
+            for role in ("host", "client"):
+                device = devices.mint_device(label=role, role=role)
+                status, _ = srv.request(
+                    "GET",
+                    "/v1/providers/agents",
+                    headers={"Authorization": f"Bearer {device['device_token']}"},
+                )
+                assert status == 403
 
             admin = {"X-Relay-Secret": "expected"}
             status, data = srv.request("GET", "/v1/providers/agents", headers=admin)

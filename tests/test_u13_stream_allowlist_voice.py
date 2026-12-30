@@ -189,24 +189,35 @@ class TestU13AllowlistAndVoice(unittest.TestCase):
             allow_file = Path(tmp) / "allowlist.json"
             allow_file.write_text(json.dumps({"patterns": ["mcp_terminal_run pytest*", "mcp_terminal_read *"]}), encoding="utf-8")
             rec = devices.mint_device(label="laptop", role="client")
-            member_rec = devices.mint_device(label="guest", role="ws_member", allowlist=["default"])
+            host_rec = devices.mint_device(label="compute", role="host")
             dev_tok = rec["device_token"]
             dev_id = rec["device_id"]
-            mem_tok = member_rec["device_token"]
-            mem_id = member_rec["device_id"]
+            host_tok = host_rec["device_token"]
+            host_id = host_rec["device_id"]
             srv, port = _start_srv(cfg)
             try:
                 with patch.dict(os.environ, {"AGENTS_APPROVAL_ALLOWLIST": str(allow_file)}):
                     # Unauth -> 401
                     st, _, _ = _req(port, "GET", "/v1/approvals/allowlist")
                     self.assertEqual(st, 401)
-                    # ws_member / client devices -> 403
-                    st, _, _ = _req(port, "GET", "/v1/approvals/allowlist", headers={"Authorization": f"Bearer {mem_tok}", "X-Device-Id": mem_id})
+                    # host / client devices -> 403; approval allowlists stay operator-only
+                    st, _, _ = _req(port, "GET", "/v1/approvals/allowlist", headers={"Authorization": f"Bearer {host_tok}", "X-Device-Id": host_id})
                     self.assertEqual(st, 403)
                     st, _, _ = _req(port, "GET", "/v1/approvals/allowlist", headers={"Authorization": f"Bearer {dev_tok}", "X-Device-Id": dev_id})
                     self.assertEqual(st, 403)
-                    # Admin GET -> 200
+                    # Admin and cookie operators GET -> 200
                     st, _, raw = _req(port, "GET", "/v1/approvals/allowlist", headers={"X-Relay-Secret": "sec-u13"})
+                    self.assertEqual(st, 200)
+                    self.assertEqual(json.loads(raw)["patterns"], ["mcp_terminal_run pytest*", "mcp_terminal_read *"])
+                    from agents_relay.web import COOKIE_NAME, issue_cookie
+
+                    cookie = issue_cookie(cfg)
+                    st, _, raw = _req(
+                        port,
+                        "GET",
+                        "/v1/approvals/allowlist",
+                        headers={"Cookie": f"{COOKIE_NAME}={cookie}"},
+                    )
                     self.assertEqual(st, 200)
                     self.assertEqual(json.loads(raw)["patterns"], ["mcp_terminal_run pytest*", "mcp_terminal_read *"])
                     # Existing workspaces resolve by the full id (not its first character).
@@ -264,7 +275,7 @@ class TestU13AllowlistAndVoice(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
                 delete_secret(f"DEVICE_{dev_id}_TOKEN", scope="host")
-                delete_secret(f"DEVICE_{mem_id}_TOKEN", scope="host")
+                delete_secret(f"DEVICE_{host_id}_TOKEN", scope="host")
 
     def test_voice_endpoints_loud_503_size_limit_and_roundtrips(self):
         def engines(ready):

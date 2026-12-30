@@ -9,8 +9,8 @@ resume, and multiplexes ``op`` frames, ``rpc-req``/``rpc-res`` frames,
 
 v0 scope: transport + presence + RPC plane. ``op`` payloads are opaque
 blobs (op-log schema is the agents-store/agents-sync track); they are
-broadcast to every other connected device — allowlist filtering lands
-with the op layer (devices.allowlist field is stored, not yet enforced).
+broadcast to every other connected device; workspace admission is enforced
+by the op/application layer.
 """
 from __future__ import annotations
 
@@ -34,9 +34,8 @@ KINDS = frozenset({"hello", "presence", "op", "rpc-req", "rpc-res", "ack",
                    "user:op", "user:ack"})
 
 # User-plane frame kinds: personal user-state replication. Host devices are
-# the owner-fleet lane; ws_member devices may carry frames into the hub's
-# application ACL so member-bound planes can sync. Client devices never send
-# or receive them (agents-relay user plane).
+# the owner-fleet lane. Client devices never send or receive them
+# (agents-relay user plane).
 USER_KINDS = frozenset({"user:op", "user:ack"})
 REPLAY_LIMIT = 2000
 RPC_TIMEOUT_SEC = 30.0
@@ -73,8 +72,8 @@ _PRESENCE_MAX_FIELD = 64
 def _device_workspaces(device_id: str) -> list[str]:
     """Workspaces that admit ``device_id`` — the SSE fan-out scope for
     device lifecycle events (agents-relay#45). Union of
-    ``ws.allows_device`` rows and the device's own allowlist; every
-    lookup failure fails closed for that workspace only."""
+    ``ws.allows_device`` rows; every lookup failure fails closed for that
+    workspace only."""
     scopes: set[str] = set()
     try:
         from .workspaces import list_workspaces
@@ -86,14 +85,6 @@ def _device_workspaces(device_id: str) -> list[str]:
             except Exception:  # noqa: BLE001
                 continue
     except Exception:  # noqa: BLE001 - workspace layer optional
-        pass
-    try:
-        from .devices import load_devices
-
-        meta = load_devices().get(device_id) or {}
-        scopes.update(str(w) for w in (meta.get("allowlist") or ())
-                      if str(w or ""))
-    except Exception:  # noqa: BLE001 - registry read never blocks events
         pass
     return sorted(scopes)
 
@@ -335,12 +326,12 @@ class ChannelHub:
         link = self.link(device_id)
         if link is None:
             return -1
-        if kind in USER_KINDS and not _device_can_user_sync(device_id):
+        if kind in USER_KINDS and not _device_is_host(device_id):
             # Hard block BEFORE seq/replay: a user-plane frame must never
             # enter an unauthorized device's replay ring or stream — not
-            # even once. Host and ws_member devices may carry the lane;
-            # client/unknown devices are excluded by contract and registry
-            # lookup failures fail closed. Per-user authorization remains
+            # even once. Host devices carry the lane; client/unknown devices
+            # are excluded by contract and registry lookup failures fail
+            # closed. Per-user authorization remains
             # the application handler's ACL, not transport fan-out.
             log.warning(
                 "user-plane %s to unauthorized device %s blocked — dropped",
@@ -392,7 +383,7 @@ class ChannelHub:
         self._user_ack_handler = fn
 
     def set_ws_handler(self, fn) -> None:
-        """fn(device_id, kind, payload) receives ws-share control frames
+        """fn(device_id, kind, payload) receives workspace sync control frames
         (``ws:announce``/``ws:revoke``, klanker#145). Handlers are
         accepted by default, including legacy ``None`` returns; only an
         explicit ``False`` refuses the frame."""
@@ -401,7 +392,7 @@ class ChannelHub:
     def set_connect_handler(self, fn) -> None:
         """fn(device_id) fires when a device (re)connects its stream —
         the delivery opportunity for frames that dropped while offline
-        (ws:announce is fire-once-per-member-set, klanker#145)."""
+        (ws:announce is fire-once per sync-host set, klanker#145)."""
         self._connect_handler = fn
 
     def set_approval_handler(self, fn) -> None:
@@ -422,7 +413,7 @@ class ChannelHub:
 
     def handle_upstream(self, device_id: str, msgs: list[dict[str, Any]]) -> dict[str, Any]:
         """Device POSTed envelopes: route rpc-res to pending calls, ack ops,
-        forward ops to other devices (allowlist-filtered upstream)."""
+        forward ops to other connected devices."""
         acked = 0
         malformed = 0
         for msg in msgs:
@@ -454,7 +445,7 @@ class ChannelHub:
             elif kind == "hello":
                 # Owner identity is host-fleet control state.  Unlike
                 # ordinary presence/hello noise it must never be influenced
-                # by ws_member guests, client devices, unknown rows, or an
+                # by client devices, unknown rows, or an
                 # unreadable registry.  The HTTP ingress does not reject
                 # hello batches (hello is not a user-plane data frame), so
                 # this is the authoritative upstream gate.
@@ -477,11 +468,9 @@ class ChannelHub:
                     self.broadcast("op", payload, skip={device_id})
             elif kind in USER_KINDS:
                 # User-plane transport gate: the payload must name a
-                # non-empty ``user`` and the sender must be a host or
-                # ws_member device. ws_member admission only means "deliver
-                # to the application ACL"; klanker still proves the member ->
-                # uid binding per user. Anything else is dropped as
-                # malformed — NEVER broadcast, never processed.
+                # non-empty ``user`` and the sender must be a host device.
+                # Anything else is dropped as malformed — NEVER broadcast,
+                # never processed.
                 user_key = payload.get("user")
                 if not isinstance(user_key, str) or not user_key.strip():
                     log.warning(
@@ -489,7 +478,7 @@ class ChannelHub:
                         kind, device_id)
                     malformed += 1
                     continue
-                if not _device_can_user_sync(device_id):
+                if not _device_is_host(device_id):
                     log.warning(
                         "user-plane %s from unauthorized device %s — dropped",
                         kind, device_id)
@@ -550,35 +539,6 @@ class ChannelHub:
                         not str(payload.get("id") or "").strip():
                     malformed += 1
                     continue
-                # ws_member devices are workspace guests: they may NEVER
-                # inject approval-res decisions, and may only mirror an
-                # approval-req for a workspace in their allowlist under
-                # their own device_id (never cross-ws or spoofed-device
-                # phishing — agents-relay#46).
-                try:
-                    from .devices import load_devices
-
-                    dev_meta = load_devices().get(device_id) or {}
-                    sender_role = str(dev_meta.get("role") or "")
-                except Exception:  # noqa: BLE001 - registry read fails closed
-                    dev_meta = {}
-                    sender_role = ""
-                if sender_role == "ws_member":
-                    ws_id = str(payload.get("ws") or "").strip()
-                    allowlist = set(dev_meta.get("allowlist") or ())
-                    claimed_dev = str(payload.get("device") or "").strip()
-                    out_of_scope = (
-                        kind != "approval-req"
-                        or not ws_id
-                        or ws_id not in allowlist
-                        or (claimed_dev and claimed_dev != device_id)
-                    )
-                    if out_of_scope:
-                        log.warning(
-                            "ws_member %s attempted out-of-scope %s frame — dropped",
-                            device_id, kind)
-                        malformed += 1
-                        continue
                 if kind == "approval-res":
                     # Forgery guard (agents-relay#44): only a client
                     # device the approval's workspace actually allows may
@@ -652,23 +612,6 @@ def _device_is_host(device_id: str) -> bool:
         return False
 
 
-def _device_can_user_sync(device_id: str) -> bool:
-    """Whether this device role may carry user-plane frames at transport level.
-
-    ``host`` is the owner-fleet lane. ``ws_member`` is admitted so the
-    application layer can authorize member-bound planes per uid; relay
-    transport does not itself know that binding. ``client``, unknown rows,
-    and registry failures remain closed.
-    """
-    try:
-        from .devices import load_devices
-
-        meta = load_devices().get(device_id) or {}
-        return str(meta.get("role") or "") in ("host", "ws_member")
-    except Exception:  # noqa: BLE001 - registry read fails closed
-        return False
-
-
 def _hub_device_did() -> str:
     try:
         from agents_keys.store import key_path, load
@@ -686,9 +629,9 @@ def _hub_device_did() -> str:
 def _owner_hello_fields(device_id: str) -> dict[str, Any]:
     """Owner identity additive fields for a downstream host-device hello.
 
-    ws_member/client devices receive the original minimal hello shape: the
-    owner user id/DID is owner-fleet control identity, not workspace-guest
-    metadata.  Resolution errors fail closed to an empty uid rather than
+    Client devices receive the original minimal hello shape: the owner user
+    id/DID is owner-fleet control identity. Resolution errors fail closed to
+    an empty uid rather than
     blocking the channel stream.
     """
     if not _device_is_host(device_id):
@@ -721,7 +664,7 @@ def _filter_replay_for_role(device_id: str,
         return msgs
     if not any(m.get("kind") in USER_KINDS for m in msgs):
         return msgs
-    if _device_can_user_sync(device_id):
+    if _device_is_host(device_id):
         return msgs
     return [m for m in msgs if m.get("kind") not in USER_KINDS]
 

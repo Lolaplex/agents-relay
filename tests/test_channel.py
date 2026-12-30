@@ -421,20 +421,15 @@ class TestChannelWire(unittest.TestCase):
 
     def test_device_role_endpoint_is_narrow_and_device_accessible(self):
         """Paired devices may resolve one role without reading the admin
-        device list. ws_member tokens may call it too: the answer is only
-        the role string (no label/host/allowlist/token metadata), which a
-        workspace guest can already infer from share behavior."""
+        device list; the answer is only the role string."""
         res = self._redeem_device()
         client = devices.mint_device(device_id="clientdev", role="client")
-        guest = devices.mint_device(
-            device_id="guestdev", role="ws_member", allowlist=["ws-a"])
 
-        for token in (res["token"], guest["device_token"]):
-            st, body = self.srv.req(
-                "GET", f"/v1/hub/devices/{client['device_id']}/role",
-                headers={"Authorization": f"Bearer {token}"})
-            self.assertEqual(st, 200)
-            self.assertEqual(body, {"role": "client"})
+        st, body = self.srv.req(
+            "GET", f"/v1/hub/devices/{client['device_id']}/role",
+            headers={"Authorization": f"Bearer {res['token']}"})
+        self.assertEqual(st, 200)
+        self.assertEqual(body, {"role": "client"})
 
         st, body = self.srv.req(
             "GET", f"/v1/hub/devices/{res['device_id']}/role",
@@ -906,8 +901,8 @@ class TestRemotesChannel(unittest.TestCase):
         self.assertEqual(row2["id"], "vps")  # canonical row wins
 
 
-class TestWsMemberScope(unittest.TestCase):
-    """agents-relay#41: ws_member devices are allowlist-scoped guests."""
+class TestChannelSecurity(unittest.TestCase):
+    """Channel RPC and approval replay guards."""
 
     def setUp(self) -> None:
         channel.reset_hub()
@@ -923,9 +918,6 @@ class TestWsMemberScope(unittest.TestCase):
         for ws in ("ws-a", "ws-b"):
             Host.from_env().create(ws)
         self.srv = _Srv(_cfg())
-        self.dev = devices.mint_device(
-            label="guest", role="ws_member", allowlist=["ws-a"])
-        self.auth = {"Authorization": f"Bearer {self.dev['device_token']}"}
 
     def tearDown(self) -> None:
         self.srv.close()
@@ -933,63 +925,6 @@ class TestWsMemberScope(unittest.TestCase):
         self.td.cleanup()
         channel.reset_hub()
         reset_leases()
-
-    def test_ws_member_needs_nonempty_allowlist(self):
-        with self.assertRaises(ValueError):
-            devices.mint_device(role="ws_member", allowlist=[])
-
-    def test_ws_member_ws_scope_denials(self):
-        # the granted ws passes the gate
-        st, _ = self.srv.req("GET", "/v1/workspaces/ws-a/inbox",
-                             headers=self.auth)
-        self.assertEqual(st, 200)
-        # a different ws is invisible — allowlist denial, not 404
-        st, _ = self.srv.req("GET", "/v1/workspaces/ws-b/inbox",
-                             headers=self.auth)
-        self.assertEqual(st, 403)
-        st, _ = self.srv.req("GET", "/v1/events?workspace=ws-b",
-                             headers=self.auth)
-        self.assertEqual(st, 403)
-        # hard/soft delete of even a granted ws is denied
-        st, _ = self.srv.req("DELETE", "/v1/workspaces/ws-a?hard=1",
-                             headers=self.auth)
-        self.assertEqual(st, 403)
-        # policy keys are denied even inside an allowed ws
-        st, _ = self.srv.req("PATCH", "/v1/workspaces/ws-a",
-                             {"sync_hosts": ["other"]}, headers=self.auth)
-        self.assertEqual(st, 403)
-        # remote-proxy pivots and admin surfaces stay out of reach
-        st, _ = self.srv.req(
-            "GET", "/v1/remote/dev-other/v1/workspaces",
-            headers=self.auth)
-        self.assertEqual(st, 403)
-        st, _ = self.srv.req("GET", "/v1/remotes", headers=self.auth)
-        self.assertEqual(st, 403)
-        st, _ = self.srv.req("GET", "/v1/personas?workspace=ws-a",
-                             headers=self.auth)
-        self.assertEqual(st, 403)
-        # Model picks are persistent owner-plane execution state, not a guest
-        # surface. Guests may still send explicit per-turn provider/model fields
-        # subject to the stricter turn gate, but they never mutate pick memory.
-        st, _ = self.srv.req("GET", "/v1/model?workspace=ws-a",
-                             headers=self.auth)
-        self.assertEqual(st, 403)
-        st, _ = self.srv.req(
-            "POST", "/v1/remote/dev-other/v1/model",
-            {"workspace": "ws-a", "provider": "echo"}, headers=self.auth)
-        self.assertEqual(st, 403)
-        # approval decisions are operator-only
-        st, _ = self.srv.req("POST", "/v1/approvals/a1", {"allow": True},
-                             headers=self.auth)
-        self.assertEqual(st, 403)
-        # channel frames still work — a guest is a real device
-        st, body = self.srv.req(
-            "POST", "/v1/hub/send",
-            {"msgs": [{"kind": "presence", "payload": {}}]},
-            headers={**self.auth,
-                     "X-Device-Id": self.dev["device_id"]})
-        self.assertEqual(st, 200)
-        self.assertTrue(body["ok"])
 
     def test_rpc_http_denies_pivots_with_403(self):
         from agents_relay.channel_client import _rpc_http

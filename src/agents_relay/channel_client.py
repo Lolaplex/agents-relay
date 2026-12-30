@@ -20,7 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Callable, Iterator
 
 from .config import RelayConfig
 
@@ -403,7 +403,7 @@ def redeem_device(hub_url: str, credential: str, *, label: str = "",
                   bearer: str = "", client_host_id: str = "") -> dict:
     """POST /v1/pair/redeem on the hub -> device credentials (agents-relay#40).
 
-    ``bearer`` re-auths an already-paired device (grant reuse); ``label``
+    ``bearer`` re-auths an already-paired device (credential reuse); ``label``
     defaults to this host's label and is forwarded so the minted device row
     is not anonymous (agents-relay#44). ``client_host_id`` defaults to this
     host's canonical id so the hub does not mistake its own id for the
@@ -454,12 +454,12 @@ def redeem_device(hub_url: str, credential: str, *, label: str = "",
         detail = e.read()[:300].decode("utf-8", "replace")
         e.close()
         raise RuntimeError(f"redeem failed: HTTP {e.code} {detail}") from e
-    if not body.get("ok") or body.get("mode") not in ("remote", "ws"):
+    if not body.get("ok") or body.get("mode") != "remote":
         raise RuntimeError(f"redeem refused: {body.get('error') or body}")
     if not body.get("device_id"):
         raise RuntimeError("hub returned no device credentials")
     if not body.get("token"):
-        # Grant reuse for an already-paired device — no fresh credential
+        # Credential reuse for an already-paired device — no fresh credential
         # is issued (agents-relay#44).
         body["reused"] = True
     # User-plane owner adoption: a host-role pair response carries the
@@ -474,9 +474,7 @@ def redeem_device(hub_url: str, credential: str, *, label: str = "",
     # into the local host vault and STRIP the raw material from the
     # returned body — key hex must never leak into callers, hub records,
     # or logs downstream.
-    if (body.get("mode") == "remote"
-            and body.get("role") != "ws_member"
-            and isinstance(body.get("scrub_keys"), dict)):
+    if body.get("mode") == "remote" and isinstance(body.get("scrub_keys"), dict):
         try:
             from .scrubkeys import import_fleet_scrub_bundle
 
@@ -537,7 +535,7 @@ def connect_hub(hub_url: str, credential: str, *, label: str = "",
     """Redeem + persist the hub record; returns the stored row.
 
     Reconnecting a hub already linked in ``hubs.json`` re-sends the
-    existing Bearer token so the hub extends the grant in place —
+    existing Bearer token so the hub reuses the credential in place —
     ``token == ""`` reuse keeps the stored device_id/vault entry
     instead of minting a second device (agents-relay#44)."""
     from agents_workspace import write_secret
@@ -585,9 +583,7 @@ def connect_hub(hub_url: str, credential: str, *, label: str = "",
             resolved_hub_label = requested_label
         else:
             resolved_hub_label = url_host_label
-        device_role = str(
-            res.get("role")
-            or ("ws_member" if res.get("mode") == "ws" else "host"))
+        device_role = str(res.get("role") or "host")
         row_out = {
             "hub_url": base,
             "device_id": device_id,
@@ -611,7 +607,7 @@ def connect_hub(hub_url: str, credential: str, *, label: str = "",
         if old:
             write_secret(_secret_key(hub_id), old, scope="host")
             delete_secret(_secret_key(prev_id), scope="host")
-    return {"hub_id": hub_id, "ws": res.get("ws") or "",
+    return {"hub_id": hub_id,
             "hub_label": resolved_hub_label,
             "reused": not token, **rows[hub_id]}
 
@@ -675,7 +671,7 @@ _STREAM_PATHS = ("/v1/chat/stream", "/v1/runs/stream", "/v1/stream", "/v1/events
 # isolation while breaking the remote-picker contract.
 _RPC_DENY_ALWAYS = (
     "/v1/pair", "/v1/hub", "/v1/remotes", "/v1/remote", "/v1/discover",
-    "/v1/clients", "/v1/secrets", "/v1/vault", "/v1/ws/invite",
+    "/v1/clients", "/v1/secrets", "/v1/vault",
     "/v1/approvals", "/v1/auth", "/v1/klanker/routines",
     "/v1/klanker/skills", "/v1/klanker/memory", "/v1/klanker/doctor",
     "/v1/klanker/bg", "/v1/klanker/files", "/v1/klanker/stats",
@@ -760,8 +756,7 @@ def _rpc_http(params: dict, cfg: RelayConfig) -> Iterator[dict]:
 
     # Workspace-aware ACLs (agents-relay#46): the spoke executes with
     # its own master secret, so a hub — compromised or confused — must
-    # never reach local-only workspaces or launder unsandboxed guest
-    # turns through this proxy.
+    # never reach local-only workspaces through this proxy.
     import json as _json
 
     clean_path = path.rstrip("/")
@@ -810,37 +805,6 @@ def _rpc_http(params: dict, cfg: RelayConfig) -> Iterator[dict]:
             yield {"error": "channel http rpc denied: no valid synced workspace",
                    "status": 403, "done": True}
             return
-    caller_role = str(req.get("caller_role") or "")
-    is_handoff_wake = (
-        clean_path.endswith("/handoff")
-        and (
-            str((urllib.parse.parse_qs(query).get("wake", [""])[0] if query else "")).strip().lower() in ("1", "true", "yes")
-            or bool(body_json.get("wake"))
-        )
-    )
-    if caller_role == "ws_member" and (
-            clean_path in ("/v1/turn", "/v1/chat/stream", "/v1/stream", "/v1/runs/stream")
-            or is_handoff_wake):
-        provider = str(body_json.get("provider") or "").strip()
-        if provider.startswith("acp."):
-            yield {"error": "acp providers are denied to workspace guests",
-                   "status": 403, "done": True}
-            return
-        guest_ws = ws_ref
-        if not guest_ws:
-            try:
-                from agents_workspace import Host
-
-                guest_ws = str(Host.from_env().resolve_entry_workspace().id or "")
-            except Exception:  # noqa: BLE001
-                guest_ws = ""
-        from .http_adapter import _guest_execution_denied
-
-        denied_reason = _guest_execution_denied(guest_ws)
-        if denied_reason:
-            yield {"error": denied_reason, "status": 403, "done": True}
-            return
-
     url = f"http://127.0.0.1:{cfg.relay_port}{path}{sep + query if sep else ''}"
     hreq = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
@@ -1012,9 +976,7 @@ class ChannelClient:
         self.hub_id = hub_id
         self.hub_url = row["hub_url"]
         self.device_id = row["device_id"]
-        # Rows written before role bookkeeping are owner-fleet host links;
-        # fail open for those legacy rows, while newly minted ws_member
-        # invite links never volunteer owner-plane identity upstream.
+        # Rows written before role bookkeeping are owner-fleet host links.
         self.device_role = str(row.get("role") or "host")
         self.hub_did = str(row.get("hub_did") or "").strip()
         self.last_seq = int(row.get("last_seq") or 0)
@@ -1037,7 +999,7 @@ class ChannelClient:
         self.on_ack = None   # fn(payload) — wired by the sync layer
         self.on_user_op = None   # fn(payload) — user-plane ops (host devices only)
         self.on_user_ack = None  # fn(payload) — user-plane acks
-        self.on_ws = None    # fn(kind, payload) — ws-share control frames
+        self.on_ws = None    # fn(kind, payload) — workspace sync control frames
         self.on_hello = None  # fn(payload) — reconnect catch-up trigger
         self.on_approval = None  # fn(kind, payload) — approval mirror/decision
         self.on_revoked = None  # fn() — fires once on hub-side revocation
@@ -1449,9 +1411,8 @@ class ChannelClient:
         self.stream_connected = True
         # One upstream identity hello per successful (re)connect.  This is
         # deliberately after urlopen() succeeds: failed connects must not
-        # queue repeated control frames into the retry backlog.  ws_member
-        # invite links are workspace guests and never volunteer owner-plane
-        # identity; legacy rows without a role default to host above.
+        # queue repeated control frames into the retry backlog. Only host
+        # links volunteer owner-plane identity upstream.
         if getattr(self, "device_role", "host") == "host":
             try:
                 self.send("hello", local_owner_hello_payload())

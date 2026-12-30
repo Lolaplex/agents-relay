@@ -31,8 +31,8 @@ from .state import read_json_any, write_json_atomic
 log = logging.getLogger("agents_relay.notifications")
 
 NOTIFICATION_TYPES = frozenset({
-    "approval", "reminder", "routine", "alert", "failure", "webhook",
-    "handoff", "bg_job", "system", "turn",
+    "approval", "reminder", "routine", "alert", "failure", "question",
+    "webhook", "handoff", "bg_job", "system", "turn",
 })
 SEVERITIES = frozenset({"info", "normal", "high", "urgent"})
 STORE_LIMIT = 500
@@ -108,6 +108,8 @@ def _severity(value: Any, notif_type: str) -> str:
     text = str(value or "").strip().lower()
     if text in SEVERITIES:
         return text
+    if notif_type == "question":
+        return "high"
     return "urgent" if notif_type in ("approval", "failure") else "normal"
 
 
@@ -518,6 +520,7 @@ def default_prefs() -> dict[str, Any]:
             "routine": ch(True, True, True, True, True),
             "alert": ch(True, True, True, True, True),
             "failure": ch(True, True, True, True, True),
+            "question": ch(True, True, True, True, True),
             "webhook": ch(True, False, True, True, True),
             "handoff": ch(True, False, True, False, False),
             "bg_job": ch(True, False, True, False, False),

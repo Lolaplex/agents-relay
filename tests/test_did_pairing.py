@@ -439,43 +439,6 @@ class TestDidPairing(unittest.TestCase):
         finally:
             srv.close()
 
-    def test_ws_invite_shape_unchanged_with_keys(self):
-        """ws-scoped pair codes keep minting ws_member credentials when
-        the redeem carries v2 key material."""
-        srv = _Srv(_cfg())
-        try:
-            granted = {}
-
-            def grant_hook(device_id, ws_id, granted_by):
-                granted["row"] = (device_id, ws_id, granted_by)
-
-            import agents_relay.http_adapter as ha  # noqa
-
-            old_grant, old_auth = ha.ws_grant_hook, ha.ws_invite_auth
-            ha.ws_grant_hook = grant_hook
-            ha.ws_invite_auth = lambda device_id, ws: True
-            try:
-                st, created = srv.req(
-                    "POST", "/v1/ws/invite",
-                    {"ws": "wstest"},
-                    headers={"Authorization": "Bearer expected"})
-                self.assertEqual(st, 200, created)
-                key, did = _keypair()
-                st, res = srv.req(
-                    "POST", "/v1/pair/redeem",
-                    _redeem_body(created["code"], key, did))
-                self.assertEqual(st, 200, res)
-                self.assertEqual(res.get("mode"), "ws")
-                row = self._devices()[res["device_id"]]
-                self.assertEqual(row["role"], "ws_member")
-                self.assertEqual(row["allowlist"], ["wstest"])
-                self.assertEqual(row["pubkey_did"], did)
-            finally:
-                ha.ws_grant_hook, ha.ws_invite_auth = old_grant, old_auth
-        finally:
-            srv.close()
-
-
 class TestDeviceKeyFiles(unittest.TestCase):
     """D1: keypair generation is idempotent, host-only, never rotated."""
 

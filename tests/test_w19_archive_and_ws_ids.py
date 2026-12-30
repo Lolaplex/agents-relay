@@ -439,22 +439,19 @@ _ARCHIVE_ROUTES = [
 ]
 
 
-@pytest.mark.parametrize("role", ["host", "ws_member"])
+@pytest.mark.parametrize("role", ["host", "client"])
 @pytest.mark.parametrize("method,path", _ARCHIVE_ROUTES)
 def test_archive_routes_reject_device_tokens(
         srv: _Server, role: str, method: str, path: str) -> None:
-    kwargs = {"label": f"{role} device", "role": role}
-    if role == "ws_member":
-        kwargs["allowlist"] = ["default"]
-    row = devices.mint_device(**kwargs)
+    row = devices.mint_device(label=f"{role} device", role=role)
     status, _ = srv.request(method, path, headers=_device_headers(row))
     assert status == 403
 
 
-def test_ws_member_cannot_patch_workspace_label(srv: _Server) -> None:
+@pytest.mark.parametrize("role", ["host", "client"])
+def test_device_tokens_cannot_patch_workspace_label(srv: _Server, role: str) -> None:
     _create_ws(srv, "member-ws", "Member Workspace")
-    row = devices.mint_device(
-        label="member device", role="ws_member", allowlist=["member-ws"])
+    row = devices.mint_device(label=f"{role} device", role=role)
     status, _ = srv.request(
         "PATCH", "/v1/workspaces/member-ws", {"label": "Hijacked"},
         headers=_device_headers(row))

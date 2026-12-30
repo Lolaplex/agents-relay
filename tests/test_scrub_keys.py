@@ -12,7 +12,7 @@ from agents_relay import pairing
 from agents_relay.config import RelayConfig
 from agents_relay.http_adapter import serve_http
 from agents_relay.scrubkeys import (
-    CURRENT_GEN_KEY, GEN_KEY_PREFIX, ensure_fleet_scrub_key,
+    CURRENT_GEN_KEY, ensure_fleet_scrub_key,
     export_fleet_scrub_bundle, import_fleet_scrub_bundle,
     load_fleet_scrub_keys, rotate_fleet_scrub_key)
 
@@ -204,30 +204,26 @@ class TestPairingDistribution(unittest.TestCase):
         self.assertEqual(set(bundle["keys"]), {"1"})
         self.assertEqual(len(bundle["keys"]["1"]), 64)
 
-    def test_ws_member_redeem_never_carries_scrub_keys(self):
-        import agents_relay.http_adapter as ha
+    def test_client_reuse_never_carries_scrub_keys(self):
+        from agents_relay.devices import mint_device
 
-        grants = []
-        ha.ws_invite_auth = lambda did, ws: True
-        ha.ws_grant_hook = lambda did, ws, by: grants.append((did, ws, by))
+        srv = _Srv(_cfg())
         try:
-            srv = _Srv(_cfg())
-            try:
-                st, inv = srv.req(
-                    "POST", "/v1/ws/invite", {"ws": "w1"},
-                    headers={"Authorization": "Bearer expected"})
-                self.assertEqual(st, 200, inv)
-                st, res = srv.req("POST", "/v1/pair/redeem", {"code": inv["code"]})
-                self.assertEqual(st, 200, res)
-                self.assertEqual(res["mode"], "ws")
-                self.assertNotIn("scrub_keys", res)
-                # owner-plane identity also stays closed for members
-                self.assertNotIn("owner_user", res)
-            finally:
-                srv.close()
+            client = mint_device(label="operator", role="client")
+            st, created = srv.req(
+                "POST", "/v1/pair/create", {"mode": "remote", "ttl_sec": 30},
+                headers={"Authorization": "Bearer expected"})
+            self.assertEqual(st, 200, created)
+            st, res = srv.req(
+                "POST", "/v1/pair/redeem", {"token": created["token"]},
+                headers={"Authorization": f"Bearer {client['device_token']}"})
+            self.assertEqual(st, 200, res)
+            self.assertEqual(res["mode"], "remote")
+            self.assertTrue(res["reused"])
+            self.assertEqual(res["role"], "client")
+            self.assertNotIn("scrub_keys", res)
         finally:
-            ha.ws_invite_auth = None
-            ha.ws_grant_hook = None
+            srv.close()
 
     def test_web_redeem_never_carries_scrub_keys(self):
         st, res = self._create_and_redeem("web")

@@ -71,9 +71,9 @@ Needs `runner.loop` on `PATH` (`LOOP_CMD`, default `python -m runner.loop`). Tha
 - [x] **A2A Board Mailbox Proxy (`/v1/a2a/mail`, `GET /v1/a2a/peers`)**: Peer-to-peer agent relay for board instances.
 - [x] **Inbound Webhook Hub (`/v1/webhook/{source}`)**: Generic structured ingress for CI/CD and deployment alerts.
 - [x] **Client SDK (`agents_relay.client.GatewayClient`)**: `turn()`, `stream()`, `health()` with prefs persistence.
-- [x] **Hub channel & device pairing**: paired devices hold scoped bearer credentials (`host`/`client`/`ws_member` roles + ws allowlists); per-device SSE downlink (`/v1/hub/stream`), batched uplink (`/v1/hub/send`), replay/resume, device-bound `rpc-req`/`rpc-res`, and ws-share control frames (`ws:announce`/`ws:revoke`).
+- [x] **Hub channel & device pairing**: paired devices hold scoped bearer credentials (`host`/`client` roles); per-device SSE downlink (`/v1/hub/stream`), batched uplink (`/v1/hub/send`), replay/resume, device-bound `rpc-req`/`rpc-res`, and workspace sync control frames (`ws:announce`/`ws:revoke`).
 - [x] **Session run-lock leases**: one live run per workspace+session across devices (TTL + fencing tokens, `/v1/hub/lease` + `/v1/hub/leases`).
-- [x] **Presence, hosts & live links**: `GET /v1/workspaces/<ws>/hosts` host-picker surface, ws-scoped invites (`/v1/ws/invite`), hub links (`/v1/hub/connect`, `/v1/hub/links`), session host switching, and the `/v1/events` SSE bus.
+- [x] **Presence, hosts & live links**: `GET /v1/workspaces/<ws>/hosts` host-picker surface, hub links (`/v1/hub/connect`, `/v1/hub/links`), session host switching, and the `/v1/events` SSE bus.
 - [x] **Web approvals**: `GET /v1/approvals` list + `POST /v1/approvals/<id>` decide + `approval.changed` SSE; inside turns, `POST /v1/approvals/request` + `GET /v1/approvals/<id>/wait` run on a per-turn `AGENTS_APPROVAL_TOKEN` (no relay secret needed) and mirror to connected devices.
 - [x] **Web Push**: VAPID key management (`/v1/push/vapid-key`, alias `/v1/push/key`), subscriptions (`/v1/push/subscribe`), and `/v1/push/send` (optional `pywebpush`, otherwise native `cryptography` RFC 8291/8292 delivery).
 
@@ -189,15 +189,14 @@ HTTP secret headers supported: `X-Relay-Secret`, `Relay-Secret`, `X-Gateway-Secr
 | `/v1/webhook/{source}` | POST | Generic webhook ingress (`X-Webhook-Secret` header) |
 | `/v1/a2a/mail` | POST | Board mailbox proxy |
 | `/v1/a2a/peers` | GET | Board peers (`?project=slug`) |
-| `/v1/pair/create`, `/v1/pair/redeem` | POST | Ephemeral single-use device pair codes (modes `web`/`remote`/`ws`/`any`; `any` pairs a device when the redeem carries a key, else signs in a browser) |
-| `/v1/ws/invite` | POST | Mint a ws-scoped invite code (device-token auth + owner check) |
+| `/v1/pair/create`, `/v1/pair/redeem` | POST | Ephemeral single-use device pair codes (modes `web`/`remote`/`any`; `any` pairs a device when the redeem carries a key, else signs in a browser) |
 | `/v1/hub/stream` | GET | Per-device SSE downlink (`?since=` resume) |
 | `/v1/hub/send` | POST | Batched upstream envelopes |
 | `/v1/hub/devices`, `/v1/hub/devices/<id>` | GET, DELETE | List / revoke paired devices (operator-only) |
-| `/v1/hub/devices/<id>/role` | GET | One device role only (`{"role": ...}`, 404 unknown); paired-device tokens including `ws_member` may read this narrow proof |
+| `/v1/hub/devices/<id>/role` | GET | One device role only (`{"role": ...}`, 404 unknown); paired-device tokens may read this narrow proof |
 | `/v1/hub/lease`, `/v1/hub/leases` | POST, GET | Session run-lock acquire/renew/release + snapshot (one live run per ws+session) |
 | `/v1/hub/connect`, `/v1/hub/links`, `/v1/hub/links/<id>` | POST, GET, DELETE | Live hub-link management (admin-only, klanker hooks) |
-| `/v1/workspaces/<ws>/hosts` | GET | Member presence + active leases for the host picker |
+| `/v1/workspaces/<ws>/hosts` | GET | Device presence + active leases for the host picker |
 | `/v1/workspaces/<ws>/sessions/<sid>/host` | POST | Switch a session's host (`session_host_switch_fn` hook) |
 | `/v1/events` | GET | SSE bus (`?workspace=` filter, `?after=`/`Last-Event-ID` replay): device/peer/ws/lease/session/workspace/approval/inbox/run changes |
 | `/v1/approvals` | GET | List host approval records (operator-only) |
