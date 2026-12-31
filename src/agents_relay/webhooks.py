@@ -112,6 +112,7 @@ def handle_webhook(
             message=text,
             config=cfg,
             session=minted_session,
+            new_session=True,
             workspace=workspace,
             persona=persona,
         )
