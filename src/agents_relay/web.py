@@ -811,7 +811,7 @@ def serve_static(handler: BaseHTTPRequestHandler, path: str) -> bool:
         return False
     if _HASHED_ASSET.fullmatch(target.relative_to(root).as_posix()):
         cache = "public, max-age=31536000, immutable"
-    elif target.suffix.lower() in _NO_CACHE:
+    elif target.suffix.lower() in _NO_CACHE or target.name == "assets.json":
         cache = "no-cache"
     else:
         cache = "public, max-age=86400"

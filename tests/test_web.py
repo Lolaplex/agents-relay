@@ -222,6 +222,39 @@ class TestStatic(unittest.TestCase):
                 srv.close()
 
 
+    def test_missing_hashed_asset_404_no_store(self):
+        resp = self.srv.request("GET", "/assets/index-deadbeef.js")
+        self.assertEqual(resp.status, 404)
+        resp.read()
+        for header in ("Cache-Control", "CDN-Cache-Control", "Cloudflare-CDN-Cache-Control"):
+            self.assertEqual(resp.getheader(header), "no-store", header)
+
+    def test_unknown_api_route_404_no_store(self):
+        resp = self.srv.request("GET", "/v1/does-not-exist")
+        self.assertEqual(resp.status, 404)
+        resp.read()
+        for header in ("Cache-Control", "CDN-Cache-Control", "Cloudflare-CDN-Cache-Control"):
+            self.assertEqual(resp.getheader(header), "no-store", header)
+
+    def test_assets_json_never_cached_long(self):
+        root = Path(self.dir.name)
+        (root / "assets.json").write_text('{"assets": {}}', encoding="utf-8")
+        resp = self.srv.request("GET", "/assets.json")
+        self.assertEqual(resp.status, 200)
+        resp.read()
+        self.assertEqual(resp.getheader("Cache-Control"), "no-cache")
+
+    def test_hashed_asset_still_immutable(self):
+        root = Path(self.dir.name)
+        assets = root / "assets"
+        assets.mkdir(exist_ok=True)
+        (assets / "app-12345678.js").write_text("console.log('x')", encoding="utf-8")
+        resp = self.srv.request("GET", "/assets/app-12345678.js")
+        self.assertEqual(resp.status, 200)
+        resp.read()
+        self.assertEqual(resp.getheader("Cache-Control"), "public, max-age=31536000, immutable")
+
+
 class TestNoAuthStatic(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()

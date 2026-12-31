@@ -1878,6 +1878,41 @@ def get_session(ws: Workspace, persona: str, session_id: str) -> dict | None:
     return _apply_session_overlay(ws, out, synced=meta)
 
 
+def find_session_any_persona(ws: Workspace, session_id: str) -> dict | None:
+    """Cross-persona session lookup: find one session regardless of the
+    persona it lives under. Never leaks tombstoned (dead) sessions."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    try:
+        from .storeproj import synced_dead, synced_session
+
+        if synced_dead(ws, sid):
+            return None
+        meta = synced_session(ws, sid)
+    except Exception:
+        meta = None
+    try:
+        store = _session_store(ws)
+    except RuntimeError:
+        store = None
+    if store is not None:
+        try:
+            rec = store.get(sid)  # empty persona: scans every persona dir
+        except Exception:  # noqa: BLE001 - cross-persona probe is best-effort
+            rec = None
+        if rec is not None:
+            persona = str(getattr(rec, "persona", "") or "default")
+            out = get_session(ws, persona, sid)
+            if out is not None:
+                return out
+    if meta is not None:
+        persona = str(meta.get("persona") or "default")
+        return _apply_session_overlay(
+            ws, _synced_row(ws, sid, meta, persona), synced=meta)
+    return None
+
+
 def delete_session(ws: Workspace, persona: str, session_id: str) -> bool:
     """Drop the local record AND tombstone the synced projection —
     otherwise a store.db copy resurrects the session on every peer

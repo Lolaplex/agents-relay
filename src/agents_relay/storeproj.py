@@ -322,10 +322,11 @@ def _meta_from(session_id: str, attrs: dict[str, str],
     for r in live:
         if not uid_from_msgs and r.get("user_id"):
             uid_from_msgs = str(r.get("user_id") or "")
-        if not (persona or user or user_name) and (
-                r.get("persona") or r.get("user") or r.get("user_name")):
+        if not persona and r.get("persona"):
             persona = str(r.get("persona") or "")
+        if not user and r.get("user"):
             user = str(r.get("user") or "")
+        if not user_name and r.get("user_name"):
             user_name = str(r.get("user_name") or "")
     return {
         "id": session_id,
