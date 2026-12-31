@@ -473,6 +473,19 @@ def create_pending(
                 else:
                     skip_channels.update(("telegram", "discord"))
             summary = str(stored_req.get("summary") or stored_req.get("command") or "")
+            eff_persona = str(stored_req.get("persona") or "").strip()
+            if eff_ws:
+                import urllib.parse
+
+                params: list[tuple[str, str]] = [("workspace", eff_ws)]
+                if eff_persona:
+                    params.append(("persona", eff_persona))
+                if eff_session:
+                    params.append(("session", eff_session))
+                params.append(("approval", ident))
+                deep_url = f"/?{urllib.parse.urlencode(params)}"
+            else:
+                deep_url = "/"
             emit_notification(
                 config,
                 type="approval",
@@ -480,11 +493,12 @@ def create_pending(
                 title=f"Approval needed: {stored_req.get('tool') or 'tool'}",
                 body=summary,
                 workspace=eff_ws,
+                persona=eff_persona,
                 session=eff_session,
                 source=f"approval:{ident}",
                 ref_id=ident,
                 dedupe_key=f"approval:{ident}",
-                url=f"/?workspace={eff_ws}&approval={ident}" if eff_ws else "/",
+                url=deep_url,
                 skip_channels=skip_channels,
             )
         except Exception as exc:  # noqa: BLE001 - notification fan-out never blocks the ask

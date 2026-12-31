@@ -937,3 +937,48 @@ class TestNotificationChannelConfigAndStatus:
             server.shutdown()
             thread.join(timeout=2)
 
+
+
+def test_webhook_notify_turn_deep_link_session(monkeypatch):
+    from agents_relay.loop_client import LoopTurnResult
+    from agents_relay.webhooks import handle_webhook
+
+    cfg = _cfg(webhook_secret="whsec")
+    seen: dict[str, str] = {}
+
+    def fake_turn(**kw):
+        # Notification must already be emitted before the turn completes (zero alert latency)
+        early = list_notifications(cfg, notif_type="webhook")["items"]
+        assert len(early) == 1
+        assert early[0]["session"] == kw["session"]
+        seen["session"] = kw["session"]
+        return LoopTurnResult(
+            reply="ok", session=kw["session"], user_id="u",
+            alias="", returncode=0, stderr="")
+
+    monkeypatch.setattr("agents_relay.webhooks.run_loop_turn", fake_turn)
+    body = {"id": "cool-1", "application": "app", "status": "unhealthy", "url": "https://alerts.example/ext/1"}
+    out = handle_webhook(
+        "coolify", body, raw_body=b"{}", secret_header="whsec", config=cfg, notify_turn=True)
+    assert out["ok"] is True
+    assert seen["session"].startswith("ses_wh_")
+    rows = list_notifications(cfg, notif_type="webhook")["items"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["session"] == seen["session"]
+    assert row["persona"]
+    assert f"session={seen['session']}" in row["url"]
+    assert "alerts.example" not in row["url"]
+
+
+def test_storeproj_persona_extracted_from_later_row():
+    from agents_relay.storeproj import _meta_from
+
+    live = [
+        {"role": "user", "text": "hi", "ts": "1", "user": "u1", "user_name": "Alex"},
+        {"role": "assistant", "text": "yo", "ts": "2", "persona": "main_client"},
+    ]
+    meta = _meta_from("ses_x", {}, live)
+    assert meta["persona"] == "main_client"
+    assert meta["user"] == "u1"
+    assert meta["user_name"] == "Alex"

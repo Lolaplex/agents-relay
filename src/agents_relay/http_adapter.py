@@ -2275,7 +2275,24 @@ class TurnHandler(BaseHTTPRequestHandler):
             return "*"
         return origin if origin in origins else ""
 
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self._response_status = int(code)
+        self._sent_header_names = set()
+        super().send_response(code, message)
+
+    def send_header(self, keyword: str, value: str) -> None:
+        names = getattr(self, "_sent_header_names", None)
+        if isinstance(names, set):
+            names.add(keyword.lower())
+        super().send_header(keyword, value)
+
     def end_headers(self) -> None:
+        if getattr(self, "_response_status", 200) >= 400:
+            names = getattr(self, "_sent_header_names", set())
+            for hdr in ("Cache-Control", "CDN-Cache-Control",
+                        "Cloudflare-CDN-Cache-Control"):
+                if hdr.lower() not in names:
+                    self.send_header(hdr, "no-store")
         if getattr(self, "_relay_auth_deprecated", False):
             self.send_header("X-Relay-Auth-Deprecated", "RELAY_SECRET")
             try:
@@ -4667,7 +4684,8 @@ class TurnHandler(BaseHTTPRequestHandler):
         """(Workspace, persona id) from route segments; ids only (C22 rules)."""
         from .workspaces import get_workspace
 
-        ws_id, persona = parts[3], parts[5] if len(parts) > 5 else ""
+        ws_id = urllib.parse.unquote(parts[3])
+        persona = urllib.parse.unquote(parts[5]) if len(parts) > 5 else ""
         for label, ref in (("workspace", ws_id), ("persona", persona)):
             if ref and not valid_id(ref):
                 raise ValueError(f"invalid {label} id: {ref!r}")
@@ -4972,8 +4990,14 @@ class TurnHandler(BaseHTTPRequestHandler):
                 {"ok": True, "workspace": ws.id, "persona": persona,
                  "sessions": rows}, 200)
             return
-        sid = parts[7]
-        if not valid_id(sid) and not sid.startswith(("ses_", "proc-", "telegram-", "repl-")):
+        sid = urllib.parse.unquote(parts[7])
+        if (
+            any(bad in sid for bad in ("/", "\\", "..", "\x00"))
+            or (
+                not valid_id(sid)
+                and not re.fullmatch(r"(?:ses_|proc-|telegram-|repl-|routine:)[A-Za-z0-9._-]{1,128}", sid)
+            )
+        ):
             self.send_error(400, f"invalid session id: {sid!r}")
             return
         try:
@@ -4981,6 +5005,15 @@ class TurnHandler(BaseHTTPRequestHandler):
         except RuntimeError as exc:
             self.send_error(501, str(exc))
             return
+        if rec is None:
+            from .workspaces import find_session_any_persona
+
+            rec = find_session_any_persona(ws, sid)
+            if rec is not None:
+                persona = str(rec.get("persona") or persona)
+                if not _session_read_allowed_for_ctx(
+                        self._auth_ctx(), ws, sid, persona):
+                    rec = None
         if rec is None:
             if remote_query_dispatch is not None and remote_query_dispatch(
                     self, self.path.split("?", 1)[0], query_params):
@@ -6416,14 +6449,15 @@ class TurnHandler(BaseHTTPRequestHandler):
             if not _check_secret(self, self.relay_secret, query_params):
                 self.send_error(401, "unauthorized")
                 return
-            ws = self._require_ws_access(parts[3])
+            ws = self._require_ws_access(urllib.parse.unquote(parts[3]))
             if ws is None:
                 return
+            plain_sid = urllib.parse.unquote(parts[5])
             if not _session_read_allowed_for_ctx(
-                    self._auth_ctx(), ws, parts[5]):
+                    self._auth_ctx(), ws, plain_sid):
                 self._write_json({"ok": False, "error": "session not found"}, 404)
                 return
-            self._handle_session_export(ws, parts[5], query_params)
+            self._handle_session_export(ws, plain_sid, query_params)
             return
         # GET /v1/workspaces/<ws>/personas/<p>/sessions/<sid>/export
         if (len(parts) == 9 and parts[1] == "v1"
@@ -6432,17 +6466,19 @@ class TurnHandler(BaseHTTPRequestHandler):
             if not _check_secret(self, self.relay_secret, query_params):
                 self.send_error(401, "unauthorized")
                 return
-            if not valid_id(parts[5]):
-                self.send_error(400, f"invalid persona id: {parts[5]!r}")
+            persona_ref = urllib.parse.unquote(parts[5])
+            if not valid_id(persona_ref):
+                self.send_error(400, f"invalid persona id: {persona_ref!r}")
                 return
-            ws = self._require_ws_access(parts[3])
+            ws = self._require_ws_access(urllib.parse.unquote(parts[3]))
             if ws is None:
                 return
+            export_sid = urllib.parse.unquote(parts[7])
             if not _session_read_allowed_for_ctx(
-                    self._auth_ctx(), ws, parts[7], persona=parts[5]):
+                    self._auth_ctx(), ws, export_sid, persona=persona_ref):
                 self._write_json({"ok": False, "error": "session not found"}, 404)
                 return
-            self._handle_session_export(ws, parts[7], query_params)
+            self._handle_session_export(ws, export_sid, query_params)
             return
         # GET /v1/workspaces/<ws>/personas/archived — operator-only.
         if (len(parts) == 6 and parts[1] == "v1"

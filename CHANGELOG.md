@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Every `4xx`/`5xx` HTTP response now sends `Cache-Control: no-store`, `CDN-Cache-Control: no-store`, and `Cloudflare-CDN-Cache-Control: no-store`, and `/assets.json` is served with `Cache-Control: no-cache` so deploys never leave browsers stuck on a cached 404 white screen.
+- Webhook alerts (Coolify, CI, schedule) now record the generated turn's session, persona, and internal deep-link URL; session GET routes percent-decode session IDs (including `routine:<name>`), fall back safely within the workspace across personas, and `storeproj` no longer lets user-only rows hide a session's persona.
 - A chat between agents is listed with what was said. Its title was the wrapped transport data; older chats are read right too.
 - A background run that outlived a restart of the server ends with its worker. It stayed "running" until the next restart.
 - Claude Code sign-in now accepts the code shown at the end of the browser login on every platform, while still finishing automatically when the browser callback succeeds.
