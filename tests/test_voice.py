@@ -148,6 +148,31 @@ class VoiceEnginesTests(unittest.TestCase):
                 {"ok": False, "error": "stt_not_configured", "detail": "no key"},
             )
 
+    def test_stt_status_reports_streaming(self):
+        for provider in ("groq", "eureka"):
+            state = {"ready": True, "provider": provider, "reason": ""}
+            with patch.object(self.ears, "transcribe_status", return_value=state):
+                self.assertTrue(voice.stt_status()["stt_streaming"], provider)
+        for provider in ("openai", "local"):
+            state = {"ready": True, "provider": provider, "reason": ""}
+            with patch.object(self.ears, "transcribe_status", return_value=state):
+                self.assertFalse(voice.stt_status()["stt_streaming"], provider)
+        with self._ready(False):
+            self.assertFalse(voice.stt_status()["stt_streaming"])
+
+    def test_transcribe_partial_swallows_empty_transcript(self):
+        failed = self.ears.TranscribeFailed("provider groq returned no transcript text")
+        with self._ready(), patch.object(self.ears, "transcribe", side_effect=failed):
+            self.assertEqual(
+                voice.transcribe_audio_result(Path("a.wav"), partial=True),
+                {"ok": True, "text": "", "partial": True},
+            )
+        with self._ready(), patch.object(self.ears, "transcribe", side_effect=failed):
+            self.assertEqual(
+                voice.transcribe_audio_result(Path("a.wav"), partial=False)["error"],
+                "stt_upstream_error",
+            )
+
     def test_speech_and_failure(self):
         with patch.object(self.voice, "synthesize", return_value=(b"AUDIO", "wav")) as made:
             self.assertEqual(voice.synthesize_speech("hello", voice="v"), (b"AUDIO", "wav"))
@@ -160,6 +185,7 @@ class VoiceWithoutEnginesTests(unittest.TestCase):
     def test_missing_packages_turn_voice_off(self):
         with patch.dict("sys.modules", {"agents_ears": None, "agents_voice": None}):
             self.assertFalse(voice.stt_status()["stt_configured"])
+            self.assertFalse(voice.stt_status()["stt_streaming"])
             self.assertIn("agents-ears", voice.transcribe_audio_result(Path("a"))["detail"])
             self.assertFalse(voice.tts_status()["ready"])
             self.assertIsNone(voice.synthesize_speech("hello"))
