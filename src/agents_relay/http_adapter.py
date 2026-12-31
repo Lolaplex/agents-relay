@@ -3830,12 +3830,21 @@ class TurnHandler(BaseHTTPRequestHandler):
             with tempfile.TemporaryDirectory(prefix="relay_voice_") as tmp_dir:
                 audio_path = Path(tmp_dir) / f"audio{ext}"
                 audio_path.write_bytes(audio_bytes)
-                result = transcribe_audio_result(audio_path)
+                partial = (query_params.get("partial", [""])[0] or "").strip().lower() in ("1", "true") or (
+                    self.headers.get("X-Voice-Partial") or ""
+                ).strip().lower() in ("1", "true")
+                if partial:
+                    result = transcribe_audio_result(audio_path, partial=True)
+                else:
+                    result = transcribe_audio_result(audio_path)
             if not result.get("ok"):
                 status = 503 if result.get("error") == "stt_not_configured" else 502
                 self._write_json(result, status)
                 return
-            self._write_json({"ok": True, "text": result.get("text", "")}, 200)
+            payload = {"ok": True, "text": result.get("text", "")}
+            if partial:
+                payload["partial"] = True
+            self._write_json(payload, 200)
             return
 
         if path == "/v1/voice/speak":

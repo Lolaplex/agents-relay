@@ -14,6 +14,8 @@ from pathlib import Path
 
 log = logging.getLogger("agents_relay.voice")
 
+_STREAMING_STT_PROVIDERS = frozenset({"eureka", "groq"})
+
 
 def stt_status() -> dict:
     """Whether audio can be turned into text on this host. Asks no server."""
@@ -24,14 +26,16 @@ def stt_status() -> dict:
     else:
         state = transcribe_status()
     ready = bool(state["ready"])
+    provider = state["provider"] if ready else None
     return {
         "stt_configured": ready,
-        "stt_provider": state["provider"] if ready else None,
+        "stt_provider": provider,
+        "stt_streaming": bool(ready and provider in _STREAMING_STT_PROVIDERS),
         "stt_reason": None if ready else state["reason"],
     }
 
 
-def transcribe_audio_result(path: Path) -> dict:
+def transcribe_audio_result(path: Path, *, partial: bool = False) -> dict:
     """The text of an audio file, or what went wrong."""
     status = stt_status()
     if not status["stt_configured"]:
@@ -43,6 +47,8 @@ def transcribe_audio_result(path: Path) -> dict:
     except TranscribeUnavailable as exc:
         return {"ok": False, "error": "stt_not_configured", "detail": str(exc)}
     except TranscribeFailed as exc:
+        if partial and "returned no transcript text" in str(exc).lower():
+            return {"ok": True, "text": "", "partial": True}
         log.warning("transcription failed for %s: %s", Path(path).name, exc)
         return {"ok": False, "error": "stt_upstream_error", "detail": str(exc)}
 
