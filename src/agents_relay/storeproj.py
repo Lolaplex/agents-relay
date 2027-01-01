@@ -387,22 +387,29 @@ def synced_sessions(ws) -> dict:
     if seen is not None and seen[0] == stamp:
         return pickle.loads(seen[1])
     out = _read_sessions(ws)
-    if out["live"] or out["dead"]:  # an empty answer may be a failed read
+    if out["live"] or out["archived"] or out["dead"]:  # an empty answer may be a failed read
         _SESSIONS_SEEN[str(db)] = (stamp, pickle.dumps(out))
     return out
 
 
+def synced_archived_sessions(ws) -> dict[str, dict]:
+    """Projected sessions currently hidden in the syncable archive."""
+    return synced_sessions(ws).get("archived") or {}
+
+
 def _read_sessions(ws) -> dict:
-    """All projected sessions: ``{"live": {sid: meta}, "dead": set}``.
+    """All projected sessions: live, archived, and dead/tombstoned rows.
 
     ``dead`` holds sessions whose msgs are all deleted OR whose
     ``session:<sid>`` entity carries ``session:deleted='true'`` — synced
     tombstones that must suppress any resurrecting local record.
-    Batched queries only: no per-session N+1 (agents-relay#45).
+    ``archived`` holds sessions carrying ``session:archived='true'``;
+    deletion wins over archiving. Batched queries only: no per-session
+    N+1 (agents-relay#45).
     """
     conn = _connect(ws)
     if conn is None:
-        return {"live": {}, "dead": set()}
+        return {"live": {}, "archived": {}, "dead": set()}
     try:
         msg_sid = {
             str(e): str(v)
@@ -420,6 +427,7 @@ def _read_sessions(ws) -> dict:
         sattrs = _all_session_attrs(conn)
         attr_stamps = _session_attr_stamps(conn)
         live_map: dict[str, dict] = {}
+        archived_map: dict[str, dict] = {}
         dead: set[str] = set()
         for sid in set(msg_sid.values()) | set(sattrs):
             if str((sattrs.get(sid) or {}).get("deleted") or "") == "true":
@@ -427,14 +435,17 @@ def _read_sessions(ws) -> dict:
                 continue
             live = _live_rows(msgs.get(sid) or {}, retired, ords)
             attrs = sattrs.get(sid) or {}
-            if live or attrs.get("uid"):
+            if str(attrs.get("archived") or "") == "true":
+                archived_map[sid] = _with_session_attr_stamps(
+                    _meta_from(sid, attrs, live), attr_stamps.get(sid) or {})
+            elif live or attrs.get("uid"):
                 live_map[sid] = _with_session_attr_stamps(
                     _meta_from(sid, attrs, live), attr_stamps.get(sid) or {})
             elif sid in msgs:
                 dead.add(sid)
-        return {"live": live_map, "dead": dead}
+        return {"live": live_map, "archived": archived_map, "dead": dead}
     except Exception:
-        return {"live": {}, "dead": set()}
+        return {"live": {}, "archived": {}, "dead": set()}
     finally:
         conn.close()
 
@@ -743,6 +754,34 @@ def tombstone_session(ws, session_id: str, *, node: str = "") -> bool:
         )
         return bool(getattr(res, "applied", 0) or getattr(res, "dupes", 0))
     except Exception:  # noqa: BLE001 - tombstone must never crash delete
+        return False
+    finally:
+        conn.close()
+
+
+def archive_session_datom(
+        ws, session_id: str, *, archived: bool = True, node: str = "") -> bool:
+    """Write or retract syncable ``session:archived='true'`` best-effort."""
+    conn = _connect(ws)
+    if conn is None:
+        return False
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO attr"
+            " (name, value_type, cardinality, doc)"
+            " VALUES ('session:archived', 'bool', 'one',"
+            " 'session archive state')")
+        from agents_store.ingest import ingest
+
+        node = node or _node()
+        origin = f"relay@{node}:{session_id}"
+        res = ingest(
+            conn, origin, _next_seq(conn, origin),
+            _fresh_ord(conn, node),
+            [(f"session:{session_id}", "session:archived", "true", bool(archived))],
+        )
+        return bool(getattr(res, "applied", 0) or getattr(res, "dupes", 0))
+    except Exception:  # noqa: BLE001 - archive must never crash session writes
         return False
     finally:
         conn.close()

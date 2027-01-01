@@ -1634,6 +1634,43 @@ def _session_file_channel_meta(ws: Workspace, persona: str = "") -> dict[str, di
     return out
 
 
+def _archive_datom_retractions(ws: Workspace, session_ids: set[str]) -> set[str]:
+    wanted = {str(sid) for sid in session_ids if str(sid)}
+    if not wanted:
+        return set()
+    try:
+        from .storeproj import _connect
+
+        conn = _connect(ws)
+    except Exception:  # noqa: BLE001 - no retraction evidence without a readable store
+        return set()
+    if conn is None:
+        return set()
+    out: set[str] = set()
+    try:
+        entities = sorted(f"session:{sid}" for sid in wanted)
+        for pos in range(0, len(entities), 500):
+            chunk = entities[pos:pos + 500]
+            marks = ",".join("?" for _ in chunk)
+            latest: dict[str, tuple[tuple[str, int], int]] = {}
+            for entity, added, ord_key, tx in conn.execute(
+                    "SELECT e, added, ord, tx FROM datom"
+                    " WHERE a = 'session:archived'"
+                    f" AND e IN ({marks})", chunk):
+                key = (str(ord_key or ""), int(tx or 0))
+                prior = latest.get(str(entity))
+                if prior is None or key >= prior[0]:
+                    latest[str(entity)] = (key, int(added or 0))
+            for entity, (_, added) in latest.items():
+                if added == 0 and entity.startswith("session:"):
+                    out.add(entity.split(":", 1)[1])
+    except Exception:  # noqa: BLE001 - projection evidence is best-effort
+        return set()
+    finally:
+        conn.close()
+    return out
+
+
 def list_sessions(ws: Workspace, persona: str = "", user: str = "",
                   uid: str = "",
                   include_empty: bool = False,
@@ -1652,14 +1689,33 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
 
         synced = synced_sessions(ws)
     except Exception:
-        synced = {"live": {}, "dead": set()}
+        synced = {"live": {}, "archived": {}, "dead": set()}
     # Synced tombstones: the projection says every msg is gone, so the
     # local record must not resurrect the session.
     dead = synced.get("dead") or set()
-    if dead:
-        rows = [r for r in rows if str(r.get("id") or "") not in dead]
     overlay = _read_session_meta(ws)
+    archived_synced = synced.get("archived") or {}
     live_synced = synced.get("live") or {}
+    overlay_archived = {
+        str(sid) for sid, meta in overlay.items()
+        if isinstance(meta, dict) and meta.get("archived") is True
+    }
+    archive_retracted = _archive_datom_retractions(ws, overlay_archived)
+
+    def _archived_row(row: dict) -> bool:
+        sid = str((row or {}).get("id") or "")
+        if sid in live_synced or sid in archive_retracted:
+            return False
+        meta = overlay.get(sid)
+        return (
+            sid in archived_synced
+            or (isinstance(meta, dict) and meta.get("archived") is True)
+        )
+
+    rows = [
+        r for r in rows
+        if str(r.get("id") or "") not in dead and not _archived_row(r)
+    ]
     delegate_marks = _session_file_channel_meta(ws, persona)
     for sid, meta in overlay.items():
         if isinstance(meta, dict):
@@ -1786,7 +1842,7 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
             live_synced.items(),
             key=lambda kv: str(kv[1].get("last_active") or ""),
             reverse=True):
-        if sid in have or sid in delegate_ids:
+        if sid in have or sid in delegate_ids or sid in archived_synced:
             continue
         if not include_internal and (
             sid.startswith("ses_dlg_")
@@ -1913,12 +1969,207 @@ def find_session_any_persona(ws: Workspace, session_id: str) -> dict | None:
     return None
 
 
+def archive_session(ws: Workspace, persona: str, session_id: str) -> dict | None:
+    """Hide one existing session in the restorable session archive."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    found = get_session(ws, persona, sid) or find_session_any_persona(ws, sid)
+    if found is None:
+        return None
+    try:
+        from .storeproj import archive_session_datom
+
+        datom_ok = bool(archive_session_datom(ws, sid, archived=True))
+    except Exception:  # noqa: BLE001 - sync projection is best-effort
+        datom_ok = False
+    path = session_meta_path(ws)
+    data = _read_session_meta(ws)
+    existing = data.get(sid)
+    row = dict(existing) if isinstance(existing, dict) else {}
+    archived_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    row["archived_at"] = archived_at
+    row["persona"] = str(found.get("persona") or persona or "default")
+    row["title"] = str(row.get("title") or found.get("title") or "")
+    row["last_active"] = str(found.get("last_active") or "")
+    if datom_ok:
+        row.pop("archived", None)
+    else:
+        row["archived"] = True
+    data[sid] = row
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_json_object(path, data)
+    invalidate_workspace_read_cache()
+    return {
+        "id": sid,
+        "persona": row["persona"],
+        "title": row.get("title") or "",
+        "archived_at": row["archived_at"],
+        "last_active": row.get("last_active") or "",
+    }
+
+
+def list_archived_sessions(ws: Workspace, *, uid: str = "") -> list[dict]:
+    """Archived sessions visible in the local overlay or synced projection."""
+    overlay = _read_session_meta(ws)
+    try:
+        from .storeproj import synced_sessions
+
+        synced = synced_sessions(ws)
+    except Exception:
+        synced = {"live": {}, "archived": {}, "dead": set()}
+    dead = synced.get("dead") or set()
+    archived_synced = synced.get("archived") or {}
+    live_synced = synced.get("live") or {}
+    overlay_archived = {
+        str(sid) for sid, row in overlay.items()
+        if isinstance(row, dict) and row.get("archived") is True
+    }
+    archive_retracted = _archive_datom_retractions(ws, overlay_archived)
+    sids: set[str] = set()
+    for sid in overlay_archived:
+        if sid in dead or sid in live_synced or sid in archive_retracted:
+            continue
+        sids.add(str(sid))
+    for sid in archived_synced:
+        if sid not in dead and sid not in live_synced:
+            sids.add(str(sid))
+
+    wanted_uid = _canonical_uid(uid)
+    owner_uid = workspace_owner_uid(ws) if wanted_uid else ""
+    rows: list[dict] = []
+    for sid in sids:
+        overlay_row = overlay.get(sid)
+        overlay_row = overlay_row if isinstance(overlay_row, dict) else {}
+        synced_row = archived_synced.get(sid)
+        synced_row = synced_row if isinstance(synced_row, dict) else {}
+        persona = str(
+            overlay_row.get("persona")
+            or synced_row.get("persona")
+            or "default"
+        )
+        if wanted_uid:
+            probe = {
+                "id": sid,
+                "uid": overlay_row.get("uid") or synced_row.get("uid") or "",
+                "conversation": (
+                    overlay_row.get("conversation")
+                    or synced_row.get("conversation")
+                    or ""
+                ),
+            }
+            try:
+                found = get_session(ws, persona, sid) \
+                    or find_session_any_persona(ws, sid)
+            except Exception:  # noqa: BLE001 - visibility evidence is best-effort
+                found = None
+            if isinstance(found, dict):
+                for key in ("uid", "conversation"):
+                    if found.get(key) and not probe.get(key):
+                        probe[key] = found[key]
+            stamped = _stamped_session_uid(probe, overlay, synced_row)
+            if not str(probe.get("conversation") or "").strip() \
+                    and (stamped or owner_uid) != wanted_uid:
+                continue
+        rows.append({
+            "id": sid,
+            "persona": persona,
+            "title": str(
+                overlay_row.get("title")
+                or synced_row.get("title")
+                or sid
+            ),
+            "archived_at": str(
+                overlay_row.get("archived_at")
+                or synced_row.get("last_active")
+                or ""
+            ),
+            "last_active": str(
+                overlay_row.get("last_active")
+                or synced_row.get("last_active")
+                or ""
+            ),
+        })
+    rows.sort(
+        key=lambda row: (
+            str(row.get("archived_at") or ""),
+            str(row.get("last_active") or ""),
+            str(row.get("id") or ""),
+        ),
+        reverse=True,
+    )
+    return rows
+
+
+def restore_session(ws: Workspace, session_id: str) -> dict:
+    """Move one archived session back into the live session list."""
+    sid = str(session_id or "").strip()
+    entry = next(
+        (row for row in list_archived_sessions(ws) if row.get("id") == sid),
+        None,
+    )
+    if entry is None:
+        raise KeyError(session_id)
+    path = session_meta_path(ws)
+    data = _read_session_meta(ws)
+    overlay_row = data.get(sid)
+    overlay_row = dict(overlay_row) if isinstance(overlay_row, dict) else {}
+    overlay_row.pop("archived", None)
+    overlay_row.pop("archived_at", None)
+    if overlay_row:
+        data[sid] = overlay_row
+    else:
+        data.pop(sid, None)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_json_object(path, data)
+    try:
+        from .storeproj import archive_session_datom
+
+        archive_session_datom(ws, sid, archived=False)
+    except Exception:  # noqa: BLE001 - sync projection is best-effort
+        pass
+    invalidate_workspace_read_cache()
+    return find_session_any_persona(ws, sid) or {
+        "id": sid,
+        "persona": entry["persona"],
+        "title": entry["title"],
+    }
+
+
+def purge_archived_session(ws: Workspace, session_id: str) -> str:
+    """Permanently delete one session already held in the archive."""
+    sid = str(session_id or "").strip()
+    entry = next(
+        (row for row in list_archived_sessions(ws) if row.get("id") == sid),
+        None,
+    )
+    if entry is None:
+        raise KeyError(session_id)
+    path = session_meta_path(ws)
+    data = _read_session_meta(ws)
+    if sid in data:
+        data.pop(sid, None)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_json_object(path, data)
+    delete_session(ws, str(entry.get("persona") or "default"), sid)
+    return sid
+
+
 def delete_session(ws: Workspace, persona: str, session_id: str) -> bool:
     """Drop the local record AND tombstone the synced projection —
     otherwise a store.db copy resurrects the session on every peer
     (agents-relay#45). Synced-only sessions (no local JSON) delete via
     the tombstone alone."""
     removed = False
+    try:
+        path = session_meta_path(ws)
+        data = _read_session_meta(ws)
+        if session_id in data:
+            data.pop(session_id, None)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _write_json_object(path, data)
+    except Exception:  # noqa: BLE001 - overlay cleanup is best-effort
+        pass
     try:
         removed = bool(
             _session_store(ws).delete(session_id, persona=persona))

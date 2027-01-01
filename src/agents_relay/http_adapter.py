@@ -348,6 +348,15 @@ def _session_read_allowed_for_ctx(ctx: dict, ws, session_id: str,
         return False
 
 
+def _valid_session_route_id(session_id: str) -> bool:
+    """Route-segment validation for the relay's historical session id shapes."""
+    sid = str(session_id or "")
+    if not sid or any(bad in sid for bad in ("/", "\\", "..", "\x00")):
+        return False
+    return valid_id(sid) or bool(re.fullmatch(
+        r"(?:ses_|proc-|telegram-|repl-|routine:)[A-Za-z0-9._-]{1,128}", sid))
+
+
 def _apply_actor_uid(ctx: dict, body: dict) -> str:
     """Bind a turn body to the authenticated end-user uid.
 
@@ -3610,6 +3619,49 @@ class TurnHandler(BaseHTTPRequestHandler):
             self._write_json(payload, status_code)
             return
 
+        # POST /v1/workspaces/<ws>/sessions/archived/<sid>/restore —
+        # move one archived chat back into the live session list.
+        if (len(parts) == 8 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "sessions"
+                and parts[5] == "archived" and parts[7] == "restore"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            ws = self._require_ws_access(urllib.parse.unquote(parts[3]))
+            if ws is None:
+                return
+            sid = urllib.parse.unquote(parts[6])
+            if not _valid_session_route_id(sid):
+                self.send_error(400, f"invalid session id: {sid!r}")
+                return
+            from .workspaces import list_archived_sessions, restore_session
+
+            scope_uid, scoped = _read_uid_scope(self._auth_ctx(), ws)
+            if scoped and not scope_uid:
+                self.send_error(404, "unknown archived session")
+                return
+            visible = {
+                str(row.get("id") or "")
+                for row in list_archived_sessions(ws, uid=scope_uid)
+            }
+            if sid not in visible:
+                self.send_error(404, "unknown archived session")
+                return
+            if self._read_json() is None:
+                return
+            try:
+                row = restore_session(ws, sid)
+            except KeyError:
+                self.send_error(404, "unknown archived session")
+                return
+            _emit_relay_event(
+                "session.changed",
+                {"action": "restore", "session": sid},
+                workspace=ws.id,
+            )
+            self._write_json({"ok": True, "session": row}, 200)
+            return
+
         # /v1/workspaces/<ws>/personas[/<p>[/sessions[/<s>]]]
         if (len(parts) >= 5 and parts[1] == "v1"
                 and parts[2] == "workspaces" and parts[4] == "personas"):
@@ -4713,8 +4765,31 @@ class TurnHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self.send_error(400, str(exc))
             return
-        from .workspaces import create_persona, create_session, list_sessions
+        from .workspaces import (
+            archive_session, create_persona, create_session, list_sessions)
 
+        if (len(parts) == 9 and parts[6] == "sessions"
+                and parts[8] == "archive"):
+            # POST .../personas/<p>/sessions/<s>/archive
+            sid = urllib.parse.unquote(parts[7])
+            if not _valid_session_route_id(sid):
+                self.send_error(400, f"invalid session id: {sid!r}")
+                return
+            if not _session_read_allowed_for_ctx(
+                    self._auth_ctx(), ws, sid, persona):
+                self.send_error(404, "unknown session")
+                return
+            row = archive_session(ws, persona, sid)
+            if row is None:
+                self.send_error(404, "unknown session")
+                return
+            _emit_relay_event(
+                "session.changed",
+                {"action": "archive", "persona": persona, "session": sid},
+                workspace=ws.id,
+            )
+            self._write_json({"ok": True, "session": row}, 200)
+            return
         if len(parts) == 5:
             # POST /v1/workspaces/<ws>/personas {id, ...manifest fields}
             pid = str(body.get("id") or "").strip()
@@ -6451,6 +6526,26 @@ class TurnHandler(BaseHTTPRequestHandler):
                 return
             self._handle_notification_get_one(parts[5], parts[3])
             return
+        # GET /v1/workspaces/<ws>/sessions/archived — restorable chat archive.
+        if (len(parts) == 6 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "sessions"
+                and parts[5] == "archived"):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            ws = self._require_ws_access(urllib.parse.unquote(parts[3]))
+            if ws is None:
+                return
+            from .workspaces import list_archived_sessions
+
+            scope_uid, scoped = _read_uid_scope(self._auth_ctx(), ws)
+            if scoped and not scope_uid:
+                self._write_json({"ok": True, "sessions": []}, 200)
+                return
+            self._write_json(
+                {"ok": True, "sessions": list_archived_sessions(ws, uid=scope_uid)},
+                200)
+            return
         # GET /v1/workspaces/<ws>/sessions/<sid>/export
         if (len(parts) == 7 and parts[1] == "v1"
                 and parts[2] == "workspaces" and parts[4] == "sessions"
@@ -7381,6 +7476,47 @@ class TurnHandler(BaseHTTPRequestHandler):
 
             handle_proxy(self, rid, rest)
             return
+        # DELETE /v1/workspaces/<ws>/sessions/archived/<sid> — permanent
+        # purge of one already archived chat session.
+        if (len(parts) == 7 and parts[1] == "v1"
+                and parts[2] == "workspaces" and parts[4] == "sessions"
+                and parts[5] == "archived" and parts[6]):
+            if not _check_secret(self, self.relay_secret, query_params):
+                self.send_error(401, "unauthorized")
+                return
+            ws = self._require_ws_access(urllib.parse.unquote(parts[3]))
+            if ws is None:
+                return
+            sid = urllib.parse.unquote(parts[6])
+            if not _valid_session_route_id(sid):
+                self.send_error(400, f"invalid session id: {sid!r}")
+                return
+            from .workspaces import list_archived_sessions, purge_archived_session
+
+            scope_uid, scoped = _read_uid_scope(self._auth_ctx(), ws)
+            if scoped and not scope_uid:
+                self.send_error(404, "unknown archived session")
+                return
+            visible = {
+                str(row.get("id") or "")
+                for row in list_archived_sessions(ws, uid=scope_uid)
+            }
+            if sid not in visible:
+                self.send_error(404, "unknown archived session")
+                return
+            try:
+                purged = purge_archived_session(ws, sid)
+            except KeyError:
+                self.send_error(404, "unknown archived session")
+                return
+            _emit_relay_event(
+                "session.changed",
+                {"action": "purge", "session": sid},
+                workspace=ws.id,
+            )
+            self._write_json({"ok": True, "session": purged}, 200)
+            return
+
         # DELETE /v1/workspaces/archived/<archive_id> — permanent purge.
         if (len(parts) == 5 and parts[1] == "v1"
                 and parts[2] == "workspaces" and parts[3] == "archived"

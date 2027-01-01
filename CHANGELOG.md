@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Scanned PDFs are shown to every model that sees images. With the default `auto` they never were. Up to 10 pages, and a notice when there are more.
 
 ### Added
+- Chat session archiving (`POST /v1/workspaces/<ws>/personas/<p>/sessions/<s>/archive`, `GET /v1/workspaces/<ws>/sessions/archived`, `POST /v1/workspaces/<ws>/sessions/archived/<s>/restore`, `DELETE /v1/workspaces/<ws>/sessions/archived/<s>`) backed by synced `session:archived` datoms with per-user uid scoping, while `DELETE .../sessions/<s>` stays direct permanent delete.
 - Turn-ending metadata projection (`turn_end`) for clarification questions and failed or limited turns.
 - Synced session rows expose `ended` and `ended_at` from the last projected user or assistant message.
 - Pending approval projection shared as `pending_rows`, including `created_at`; active runs expose workspace/session pairs.
