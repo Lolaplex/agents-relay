@@ -1652,7 +1652,7 @@ def _tool_result_preview(update: dict[str, Any]) -> str:
     return _json_preview(update.get("rawOutput"), 400)
 
 
-def _record_acp_chat(
+def _record_acp_message(
     store,
     *,
     session: str,
@@ -1669,9 +1669,12 @@ def _record_acp_chat(
     sync_scope: str = "",
     interrupted: bool | str = False,
     error: str = "",
+    thinking: str = "",
 ) -> bool:
     """Append one schema-compatible chat event for a foreign ACP turn."""
-    if store is None or not content:
+    thinking_text = thinking.strip()
+    thinking_only = bool(thinking_text) and bool(interrupted or error)
+    if store is None or (not content and not thinking_only):
         return False
     try:
         from agents_traces.assemble import record_message
@@ -1705,6 +1708,11 @@ def _record_acp_chat(
         extra["interrupted"] = interrupted
     if error:
         extra["error"] = error
+    if thinking_text:
+        persisted_thinking = thinking_text[:32_000]
+        if len(thinking_text) > 32_000:
+            persisted_thinking += "\n… [truncated]"
+        extra["thinking"] = persisted_thinking
     try:
         record_message(
             session,
@@ -1726,6 +1734,9 @@ def _record_acp_chat(
         detail = " ".join(str(exc).split()) or exc.__class__.__name__
         sys.stderr.write(f"ACP trace warning: failed to record {role} message: {detail}\n")
         return False
+
+
+_record_acp_chat = _record_acp_message
 
 
 def _acp_prompt_blocks(
@@ -1974,6 +1985,7 @@ def run_acp_turn(
                 _emit_acp_refusal(config_id, value, res["error"])
 
         pieces: list[str] = []
+        thought_parts: list[str] = []
         spent = {"now": 0.0}
         tool_calls: dict[str, dict[str, Any]] = {}
         terminal_statuses = {"completed", "failed", "cancelled"}
@@ -2046,6 +2058,7 @@ def run_acp_turn(
             elif kind == "agent_thought_chunk":
                 text = _acp_content_text(update.get("content"))
                 if text:
+                    thought_parts.append(text)
                     _emit_acp_sideband("thought", text=text)
             elif kind == "plan":
                 _emit_acp_plan(update.get("entries"))
@@ -2142,7 +2155,8 @@ def run_acp_turn(
             if limit is not None:
                 error_text = limit[0]
                 _emit_acp_sideband("usage_limit", text=limit[0], resets_at=limit[1])
-            if reply_text.strip():
+            thinking_text = "".join(thought_parts)
+            if reply_text.strip() or thinking_text.strip():
                 _record_acp_chat(
                     trace_store,
                     role="assistant",
@@ -2151,6 +2165,7 @@ def run_acp_turn(
                     model=model,
                     interrupted="limit" if limit is not None else True,
                     error=error_text,
+                    thinking=thinking_text,
                     **trace_kwargs,
                 )
             trailer["error"] = error_text
@@ -2169,6 +2184,7 @@ def run_acp_turn(
                 content=reply_text,
                 provider=provider,
                 model=model,
+                thinking="".join(thought_parts),
                 **trace_kwargs,
             )
         sys.stdout.write(
