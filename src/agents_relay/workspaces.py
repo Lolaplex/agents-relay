@@ -1597,16 +1597,21 @@ def set_session_title(ws: Workspace, session_id: str, title: str) -> bool:
     return True
 
 
+def _is_internal_session_id(sid: str) -> bool:
+    return str(sid or "").startswith((
+        "ses_home_", "ses_dlg_", "delegation:", "a2a-", "routine:"))
+
+
 def _delegate_session_row(row: dict, overlay: dict | None = None) -> bool:
     sid = str((row or {}).get("id") or "")
     meta = (overlay or {}).get(sid)
     meta = meta if isinstance(meta, dict) else {}
     return (
-        str((row or {}).get("channel") or "") == "delegate"
+        _is_internal_session_id(sid)
+        or str((row or {}).get("channel") or "") == "delegate"
         or str((row or {}).get("origin_channel") or "") == "delegate"
         or str(meta.get("channel") or "") == "delegate"
         or str(meta.get("origin_channel") or "") == "delegate"
-        or sid.startswith("ses_dlg_")
     )
 
 
@@ -1845,7 +1850,7 @@ def list_sessions(ws: Workspace, persona: str = "", user: str = "",
         if sid in have or sid in delegate_ids or sid in archived_synced:
             continue
         if not include_internal and (
-            sid.startswith("ses_dlg_")
+            _is_internal_session_id(sid)
             or str(meta.get("channel") or "") == "delegate"
             or str(meta.get("origin_channel") or "") == "delegate"
         ):
