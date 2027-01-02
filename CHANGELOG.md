@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Windows a second relay process can no longer silently take over the port of a running one: the server socket now uses exclusive binding (`SO_EXCLUSIVEADDRUSE`, `SO_REUSEADDR` off), so the duplicate fails loudly at startup instead of splitting traffic.
 - Workspace host responses combine explicitly listed channels for the
   same paired host, including presence and leases. A host name or ID
   alone does not add other paired channels to the workspace.

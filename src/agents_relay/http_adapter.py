@@ -7859,6 +7859,12 @@ def _bound_relay_url(server: ThreadingHTTPServer) -> str:
 
 class _RelayHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def shutdown(self) -> None:
         try:
