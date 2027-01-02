@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any
 
 from .chat_types import ChatActor
@@ -126,7 +125,7 @@ def access_for_actor(
             known_as_configured=configured,
             matched_known_as=dict(member.get("matched_known_as") or {}),
         )
-    access = ChatAccess(
+    return ChatAccess(
         actor=actor,
         room_mode=room_mode,
         room_open=room_open,
@@ -134,83 +133,6 @@ def access_for_actor(
         platform_user_allowed=platform_user_allowed,
         known_as_configured=configured,
     )
-    if access.can_chat:
-        member = _ensure_member_claim(ws, actor)
-        if member:
-            return ChatAccess(
-                actor=actor,
-                member_id=str(member.get("id") or ""),
-                role=str(member.get("role") or ""),
-                room_mode=room_mode,
-                room_open=room_open,
-                platform_user_allowed=platform_user_allowed,
-                known_as_configured=True,
-                matched_known_as=dict(member.get("matched_known_as") or {}),
-            )
-    return access
-
-
-def _ensure_member_claim(ws, actor: ChatActor) -> dict[str, Any] | None:
-    """Provision the member row + first-contact ``known_as`` binding.
-
-    Called once per ``(provider, subject)`` after the platform gate granted
-    access — denied actors mint nothing, and bound actors never reach this.
-    The member id mirrors the uid the host identity plane resolves for the
-    alias, so member, session, and user-plane handles stay one identity.
-    Role is ``owner`` only when the resolved uid is the host's declared
-    owner and no owner row exists yet — write order never confers
-    authority. Every failure fails soft to the unbound access path.
-    """
-    try:
-        from agents_traces.identity import IdentityStore
-        from agents_workspace.members import (
-            add_member,
-            find_member,
-            read_members,
-            upsert_known_as,
-        )
-
-        resolved = IdentityStore(workspace=ws).resolve(
-            channel=actor.provider, user=actor.subject
-        )
-        uid = str(getattr(resolved.user, "id", "") or "").strip()
-        if not uid:
-            return None
-        member = find_member(ws, uid)
-        if member is None:
-            owner_uid = ""
-            owner_fn = getattr(getattr(ws, "host", None), "owner_user_id", None)
-            if callable(owner_fn):
-                try:
-                    owner_uid = str(owner_fn(create=False) or "").strip()
-                except TypeError:
-                    owner_uid = str(owner_fn() or "").strip()
-            has_owner = any(
-                str(m.get("role") or "") == "owner" for m in read_members(ws)
-            )
-            role = "owner" if uid and uid == owner_uid and not has_owner else "member"
-            member = add_member(
-                ws,
-                uid,
-                role=role,
-                did=str(getattr(actor, "did", "") or ""),
-                user_plane_id=uid,
-            )
-        binding: dict[str, Any] = {
-            "provider": actor.provider,
-            "subject": actor.subject,
-            "proof": "channel-first-contact",
-            "valid_from": datetime.now(timezone.utc)
-            .isoformat()
-            .replace("+00:00", "Z"),
-        }
-        for key in ("username", "display_name", "server_nick"):
-            value = str(getattr(actor, key, "") or "").strip()
-            if value:
-                binding[key] = value
-        return upsert_known_as(ws, uid, binding)
-    except Exception:
-        return None
 
 
 def sole_person(allowed) -> str:

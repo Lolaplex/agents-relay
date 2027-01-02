@@ -923,14 +923,7 @@ class TestDiscordApprovals(unittest.TestCase):
             handle_interaction(interaction, config=self.cfg)
         record = read_approval(self.cfg, "dcrappr2")
         self.assertEqual(record["status"], "approved")
-        # The approver is recorded as its canonical workspace member id —
-        # the first-authorized-contact claim binds discord:42 to it.
-        from agents_relay.workspaces import select_workspace
-        from agents_workspace.members import find_member_by_known_as
-
-        bound = find_member_by_known_as(select_workspace(), "discord", "42")
-        self.assertIsNotNone(bound)
-        self.assertEqual(record["decided_by"], bound["id"])
+        self.assertEqual(record["decided_by"], 42)
         self.assertEqual(responses[0][2]["type"], 7)
         self.assertIn("**Approved**", responses[0][2]["data"]["content"])
         self.assertEqual(responses[0][2]["data"]["components"], [])
