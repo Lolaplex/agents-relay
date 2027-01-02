@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+
+- Workspace host responses combine explicitly listed channels for the
+  same paired host, including presence and leases. A host name or ID
+  alone does not add other paired channels to the workspace.
 - External ACP agent turns (`agents_relay.acp`) now collect `agent_thought_chunk` reasoning and persist it in trace message `metadata["thinking"]` (including interrupted or errored turns with partial output) so thinking survives reload and export.
 - Every `4xx`/`5xx` HTTP response now sends `Cache-Control: no-store`, `CDN-Cache-Control: no-store`, and `Cloudflare-CDN-Cache-Control: no-store`, and `/assets.json` is served with `Cache-Control: no-cache` so deploys never leave browsers stuck on a cached 404 white screen.
 - Webhook alerts (Coolify, CI, schedule) now record the generated turn's session, persona, and internal deep-link URL; session GET routes percent-decode session IDs (including `routine:<name>`), fall back safely within the workspace across personas, and `storeproj` no longer lets user-only rows hide a session's persona.

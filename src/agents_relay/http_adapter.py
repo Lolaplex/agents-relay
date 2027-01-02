@@ -1474,15 +1474,27 @@ def _share_store():
 def _ws_hosts_payload(ws, ctx: dict, spoke_hosts_fn=None) -> dict:
     """GET /v1/workspaces/<ws>/hosts body (agents-relay#43, #45).
 
-    Members come from ws.sync_hosts (+ execution.owner + default_host);
-    ``online`` = live channel link on THIS hub process, ``presence`` the
-    last inbound presence frame, ``leases`` the ws rows of hub_leases.
-    The local caller ALWAYS gets a ``self`` row — admin Bearer/cookie
-    callers resolve to the local host id — and a disconnected member's
-    stale status is forced ``offline``. On a spoke with no inbound
-    links the hub's own map is relayed via ``spoke_hosts_fn``;
-    ``hub_offline`` is only true when this process genuinely cannot
-    reach a hub (spoke-configured with no live link/hook).
+    Wire contract: ``hosts[]`` is one deterministic row per logical execution
+    host known to this workspace, not one row per binding string. Inputs are
+    exactly ``sync_hosts``, ``execution.owner``, ``default_host`` and the
+    caller's self id. A paired device id becomes the row's transport
+    ``device_id`` only when that exact id is explicitly present in those
+    bindings. Host-id strings are alias evidence only: they may join explicit
+    credentials proven to belong to the same machine, but they never scope,
+    select, or disclose unlisted sibling credentials — including when the
+    host id appears in ``sync_hosts``, equals a device id, or is present via
+    owner/default/self. Labels, users and DIDs are never identity evidence.
+    Connected explicit wire credentials win, with lexical order as the
+    deterministic fallback. ``aliases`` is the sorted set of allowed binding,
+    host, and explicit credential ids for the next klanker integration phase;
+    registry-only sibling ids are never added. Unknown ids remain separate
+    offline rows, preserving guests and legacy bindings.
+
+    This is display evidence only: it never expands ``ws.allows_device`` and
+    owner/default bindings do not become workspace membership.
+    ``presence``/``leases``/``self`` merge across the proven aliases. On a
+    spoke the relayed hub map remains authoritative; no global fleet is
+    inferred from local transport absence.
     """
     from .channel import hub as _channel_hub
     from .devices import list_public
@@ -1530,28 +1542,53 @@ def _ws_hosts_payload(ws, ctx: dict, spoke_hosts_fn=None) -> dict:
                     continue
                 h = dict(raw)
                 did = str(h.get("device_id") or "")
+                raw_aliases = h.get("aliases")
+                clean_aliases = sorted({
+                    item.strip() for item in raw_aliases
+                    if isinstance(item, str) and item.strip()
+                }) if isinstance(raw_aliases, list) else []
+                if clean_aliases:
+                    h["aliases"] = clean_aliases
+                elif did:
+                    aliases = {did, str(h.get("host_id") or "")} - {""}
+                    h["aliases"] = sorted(aliases)
                 if did:
                     if did in seen:
                         # One logical host, one row — duplicate device rows
                         # must not multiply in the picker.
+                        prev = hs[seen[did]]
                         if h.get("self"):
-                            hs[seen[did]]["self"] = True
+                            prev["self"] = True
+                        merged_aliases = sorted(
+                            set(prev.get("aliases") or ())
+                            | set(h.get("aliases") or ()))
+                        if merged_aliases:
+                            prev["aliases"] = merged_aliases
                         continue
                     seen[did] = len(hs)
                 hs.append(h)
 
             def _matches_local_self(row: dict) -> bool:
                 did = str(row.get("device_id") or "")
+                hid = str(row.get("host_id") or "")
+                aliases = {str(x) for x in (row.get("aliases") or ())}
                 return bool(
-                    (self_id and did == self_id)
-                    or (hub_self_device_id and did == hub_self_device_id)
+                    (self_id and (
+                        did == self_id
+                        or hid == self_id
+                        or self_id in aliases))
+                    or (hub_self_device_id and (
+                        did == hub_self_device_id
+                        or hid == hub_self_device_id
+                        or hub_self_device_id in aliases))
                 )
 
             matched_self = any(_matches_local_self(h) for h in hs)
             for h in hs:
                 # Prefer the hub-supplied caller id when present: on a spoke
                 # the hub device id and local host_id are the same machine,
-                # never two distinct picker rows.
+                # never two distinct picker rows. Alias fields relayed from
+                # a newer hub are positive evidence, never a local fleet guess.
                 h["self"] = (
                     _matches_local_self(h)
                     if matched_self else bool(h.get("self"))
@@ -1564,69 +1601,181 @@ def _ws_hosts_payload(ws, ctx: dict, spoke_hosts_fn=None) -> dict:
             # the local caller still gets its own self row — it is not
             # part of the hub's member map (agents-relay#45)
             if self_id and not any(h["self"] for h in hs):
+                wire_self_id = hub_self_device_id or self_id
+                self_aliases = sorted({wire_self_id, self_id} - {""})
                 hs.append({
-                    "device_id": self_id,
-                    "label": self_label or self_id,
+                    "device_id": wire_self_id,
+                    "host_id": self_id if self_is_host else "",
+                    "aliases": self_aliases,
+                    "label": self_label or wire_self_id,
                     "role": "host" if self_is_host else "member",
                     "self": True, "online": True, "via": "local",
                     "last_seen": 0, "status": "online", "leases": []})
             out["hosts"] = hs
             return out
-    members = {str(d) for d in (getattr(ws, "sync_hosts", None) or ())}
-    owner = str((getattr(ws, "execution", None) or {}).get("owner") or "")
-    default = str(getattr(ws, "default_host", "") or "")
-    if owner:
-        members.add(owner)
-    if default:
-        members.add(default)
-    if self_id:
-        members.add(self_id)
-    labels = {r["id"]: r.get("label") for r in list_public()}
+
+    registry_rows = list_public()
     # Device meta carries each paired machine's host_id (agents-workspace
     # Host id) — sessions bound under the legacy `host_<hex>` scheme can
     # still resolve to a label downstream instead of rendering raw hex.
-    device_host_ids = {r["id"]: str(r.get("host_id") or "")
-                       for r in list_public()}
-    leases: dict[str, list] = {}
+    registry = {
+        str(r["id"]): {
+            "host_id": str(r.get("host_id") or ""),
+            "label": str(r.get("label") or ""),
+        }
+        for r in registry_rows
+    }
+    registry_host_ids = {
+        meta["host_id"] for meta in registry.values() if meta["host_id"]
+    }
+
+    bindings: dict[str, set[str]] = {}
+
+    def _bind(value, source: str) -> None:
+        token = str(value or "").strip()
+        if token:
+            bindings.setdefault(token, set()).add(source)
+
+    for did in (getattr(ws, "sync_hosts", None) or ()):
+        _bind(did, "sync")
+    owner = str((getattr(ws, "execution", None) or {}).get("owner") or "")
+    default = str(getattr(ws, "default_host", "") or "")
+    _bind(owner, "owner")
+    _bind(default, "default")
+    _bind(self_id, "self")
+
+    # Exact registry credentials are stronger evidence than a colliding
+    # host-id string. Only non-registry tokens may act as aliases for other
+    # machines; otherwise one ambiguous string could glue two machines.
+    token_evidence: dict[str, set[str]] = {}
+    for token in bindings:
+        evidence: set[str] = set()
+        if token in registry:
+            hid = registry[token]["host_id"]
+            if hid:
+                evidence.add(hid)
+        else:
+            if token in registry_host_ids:
+                evidence.add(token)
+            if token == self_id and self_is_host:
+                evidence.add(token)
+        token_evidence[token] = evidence
+
+    # Each input token has at most one positive host-id evidence value, so
+    # grouping is a direct key lookup — no transitive fleet inference.
+    groups: dict[str, set[str]] = {}
+    for token in bindings:
+        evidence = sorted(token_evidence.get(token) or ())
+        key = evidence[0] if evidence else token
+        groups.setdefault(key, set()).add(token)
+
+    lease_entries: list[tuple[str, dict]] = []
     for s in hub_leases().snapshot():
         if s.get("ws") != ws.id:
             continue
-        leases.setdefault(str(s.get("holder") or ""), []).append(
-            {"session": s.get("session"), "run_id": s.get("run_id"),
-             "fence": s.get("fence"),
-             "expires_in": s.get("expires_in")})
+        holder = str(s.get("holder") or "")
+        lease_entries.append((holder, {
+            "session": s.get("session"), "run_id": s.get("run_id"),
+            "fence": s.get("fence"),
+            "expires_in": s.get("expires_in")}))
+
+    link_set = set(links)
     hosts = []
-    for did in sorted(members):
-        pres = ch.presence(did)
-        connected = bool(pres.get("connected"))
-        is_self = did == self_id
+    for tokens in sorted(groups.values(), key=lambda group: sorted(group)[0]):
+        token_set = set(tokens)
+        input_credentials = {t for t in token_set if t in registry}
+        # Only ids explicitly present in the workspace/caller bindings may
+        # become wire credentials. Registry host_id evidence can merge those
+        # rows, but it never admits or exposes an unlisted sibling.
+        wire_candidates = set(input_credentials)
+        is_self = any("self" in bindings[token] for token in token_set)
+        connected_candidates = sorted(
+            did for did in wire_candidates if did in link_set)
+        if connected_candidates:
+            selected = connected_candidates[0]
+        elif wire_candidates:
+            selected = sorted(wire_candidates)[0]
+        else:
+            selected = sorted(token_set)[0]
+
+        transport_ids = set(token_set)
+        presence_by_id = {
+            did: ch.presence(did) for did in sorted(transport_ids)
+        }
+        connected = any(
+            bool(pres.get("connected")) or did in link_set
+            for did, pres in presence_by_id.items())
+        evidence_all: set[str] = set()
+        for token in token_set:
+            evidence_all.update(token_evidence.get(token) or ())
+        selected_hid = registry.get(selected, {}).get("host_id") or ""
+        host_id = (selected_hid
+                   or (sorted(evidence_all)[0] if evidence_all else ""))
+        aliases = sorted(token_set | evidence_all | {selected})
+
+        last_seen = max(
+            (float(pres.get("ts") or 0) for pres in presence_by_id.values()),
+            default=0)
+        if connected or is_self:
+            # A live logical host takes status only from its live wire edge
+            # (or its own caller edge). Presence parked on a disconnected old
+            # credential is historical telemetry, never a busy/online claim
+            # for the replacement credential.
+            status = ""
+            live_ids = sorted(did for did in transport_ids if did in link_set)
+            if selected in live_ids:
+                live_ids.remove(selected)
+                live_ids.insert(0, selected)
+            for did in live_ids:
+                status = str(presence_by_id.get(did, {}).get("status") or "")
+                if status:
+                    break
+            if not status and is_self:
+                status = str(
+                    presence_by_id.get(selected, {}).get("status") or "")
+            status = status or "online"
+        else:
+            # stale presence ("busy") must not survive a dropped link
+            status = "offline"
+
+        row_leases = [
+            dict(row) for holder, row in lease_entries
+            if holder in transport_ids
+        ]
+        label = str(registry.get(selected, {}).get("label") or "")
+        if not label:
+            for did in sorted(input_credentials):
+                label = str(registry.get(did, {}).get("label") or "")
+                if label:
+                    break
+        if not label and is_self and self_label:
+            label = self_label
+        if not label:
+            label = selected
+
+        role = ("owner" if any(
+                    "owner" in bindings[token] for token in token_set)
+                else "default" if any(
+                    "default" in bindings[token] for token in token_set)
+                else "host" if is_self and self_is_host
+                else "member")
         hosts.append({
-            "device_id": did,
-            "host_id": (
-                self_id
-                if is_self and self_is_host
-                else device_host_ids.get(did, "")
-            ),
-            "label": (
-                self_label
-                if is_self and self_label and not labels.get(did)
-                else str(labels.get(did) or did)
-            ),
-            "role": ("owner" if did == owner
-                     else "default" if did == default
-                     else "host" if is_self and self_is_host
-                     else "member"),
+            "device_id": selected,
+            "host_id": host_id,
+            "aliases": aliases,
+            "label": label,
+            "role": role,
             "self": is_self,
             # the caller's own row is always online — it is literally
             # serving/making this request (agents-relay#45)
             "online": connected or is_self,
-            "via": "channel" if connected or did in labels else "local",
-            "last_seen": pres.get("ts") or 0,
-            # stale presence ("busy") must not survive a dropped link
-            "status": (pres.get("status") or "online")
-                      if connected or is_self else "offline",
-            "leases": leases.get(did) or [],
+            "via": "channel" if connected or selected in registry else "local",
+            "last_seen": last_seen,
+            "status": status,
+            "leases": row_leases,
         })
+    hosts.sort(key=lambda row: str(row.get("device_id") or ""))
+
     sync_policy = str(getattr(ws, "sync_policy", "") or "")
     if links:
         hub_offline = False  # this process is serving devices — it IS a hub
