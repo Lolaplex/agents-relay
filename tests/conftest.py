@@ -14,6 +14,13 @@ def _isolated_host(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENTS_RELAY_DIR", raising=False)
     monkeypatch.delenv("AGENTS_STORE_DB", raising=False)
     monkeypatch.delenv("AGENTS_USERS_FILE", raising=False)
+    monkeypatch.delenv("AGENTS_TRACES_DIR", raising=False)
+    monkeypatch.delenv("AGENTS_ROOT", raising=False)
+    monkeypatch.delenv("AGENTS_DIR", raising=False)
+    monkeypatch.delenv("AGENTS_MEMORY_DIR", raising=False)
+    monkeypatch.delenv("AGENTS_DOCS_DIR", raising=False)
+    monkeypatch.delenv("AGENTS_WORKSPACE_DIR", raising=False)
+    monkeypatch.delenv("AGENTS_RELAY_STATE", raising=False)
     events.reset_bus()
     try:
         yield

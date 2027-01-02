@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `list_sessions(include_internal=False)` excludes internal `ses_home_*`, `a2a-*`, `delegation:*`, and `routine:*` rows from local and synced session lists, and test isolation now scrubs `AGENTS_TRACES_DIR` plus related agent environment paths.
 - External ACP agent turns (`agents_relay.acp`) now pass non-image attachments in `session/prompt` — the file paths plus bounded UTF-8 text content for text and code files (64 KiB per file, 128 KiB total, clean truncation pointers) — instead of silently dropping them.
 - On Windows a second relay process can no longer silently take over the port of a running one: the server socket now uses exclusive binding (`SO_EXCLUSIVEADDRUSE`, `SO_REUSEADDR` off), so the duplicate fails loudly at startup instead of splitting traffic.
 - Workspace host responses combine explicitly listed channels for the
