@@ -1739,13 +1739,63 @@ def _record_acp_message(
 _record_acp_chat = _record_acp_message
 
 
+_ACP_INLINE_FILE_BYTES = 64 * 1024
+_ACP_INLINE_TOTAL_BYTES = 128 * 1024
+_ACP_UPLOAD_PREFIX_RE = re.compile(r"^art_[0-9a-f]{16}_")
+_ACP_INLINE_TEXT_SUFFIXES = frozenset({
+    ".txt", ".md", ".markdown", ".json", ".jsonl", ".csv", ".tsv", ".log",
+    ".yaml", ".yml", ".xml", ".html", ".htm", ".css", ".js", ".jsx", ".ts",
+    ".tsx", ".mjs", ".cjs", ".py", ".pyi", ".sh", ".bash", ".zsh", ".ps1",
+    ".bat", ".cmd", ".sql", ".toml", ".ini", ".cfg", ".conf", ".env", ".rs",
+    ".go", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp", ".cs", ".rb",
+    ".php", ".swift", ".diff", ".patch", ".rst", ".tex",
+})
+_ACP_INLINE_TEXT_MIMES = frozenset({
+    "application/json", "application/xml", "application/yaml",
+    "application/javascript",
+})
+
+
+def _display_attachment_name(path: Path) -> str:
+    """Strip the upload id prefix an artifact file name carries."""
+    return _ACP_UPLOAD_PREFIX_RE.sub("", path.name) or path.name
+
+
+def _is_inline_text_attachment(path: Path) -> bool:
+    if path.suffix.lower() in _ACP_INLINE_TEXT_SUFFIXES:
+        return True
+    mime = mimetypes.guess_type(path.name)[0] or ""
+    return mime.startswith("text/") or mime in _ACP_INLINE_TEXT_MIMES
+
+
+def _read_inline_text(path: Path, *, max_bytes: int) -> tuple[str | None, bool, int]:
+    """Read up to max_bytes of UTF-8 text; None when the content is binary."""
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if b"\x00" in raw:
+        return None, False, size
+    truncated = len(raw) > max_bytes or size > max_bytes
+    chunk = raw[:max_bytes] if len(raw) > max_bytes else raw
+    attempts = 4 if truncated else 1
+    for _ in range(attempts):
+        try:
+            return chunk.decode("utf-8"), truncated, size
+        except UnicodeDecodeError:
+            if not chunk:
+                break
+            chunk = chunk[:-1]
+    return None, False, size
+
+
 def _acp_prompt_blocks(
     message: str,
     attachments: list[str] | tuple[str, ...],
     *,
     image_active: bool,
 ) -> list[dict[str, Any]]:
-    """Build ACP prompt blocks; images cross as base64 only when permitted."""
+    """Build ACP prompt blocks; images cross as base64 only when permitted,
+    non-image files cross as paths plus bounded inline UTF-8 text."""
     text = message or ""
     paths = [str(path) for path in attachments if str(path or "").strip()]
     if not image_active:
@@ -1753,31 +1803,74 @@ def _acp_prompt_blocks(
         if notice and notice not in text:
             text = f"{text}\n\n{notice}".strip() if text else notice
     blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
-    if not image_active:
-        return blocks
     notes: list[str] = []
+    file_paths: list[str] = []
+    inline_sections: list[str] = []
+    inline_remaining = _ACP_INLINE_TOTAL_BYTES
     for raw in paths:
-        if not is_image_path(raw):
-            continue
         path = Path(raw).expanduser()
+        if is_image_path(raw):
+            if not image_active:
+                continue
+            try:
+                if not path.is_file():
+                    raise OSError("file not found")
+                size = path.stat().st_size
+                if size > MAX_ATTACHMENT_BYTES:
+                    raise OSError(f"larger than {MAX_ATTACHMENT_BYTES} bytes")
+                blob = path.read_bytes()
+            except OSError as exc:
+                notes.append(f"Attachment dropped: {path.name}: {exc}.")
+                continue
+            mime = mimetypes.guess_type(path.name)[0] or "image/png"
+            blocks.append(
+                {
+                    "type": "image",
+                    "mimeType": mime,
+                    "data": base64.b64encode(blob).decode("ascii"),
+                }
+            )
+            continue
         try:
             if not path.is_file():
                 raise OSError("file not found")
-            size = path.stat().st_size
-            if size > MAX_ATTACHMENT_BYTES:
-                raise OSError(f"larger than {MAX_ATTACHMENT_BYTES} bytes")
-            blob = path.read_bytes()
         except OSError as exc:
             notes.append(f"Attachment dropped: {path.name}: {exc}.")
             continue
-        mime = mimetypes.guess_type(path.name)[0] or "image/png"
-        blocks.append(
-            {
-                "type": "image",
-                "mimeType": mime,
-                "data": base64.b64encode(blob).decode("ascii"),
-            }
+        file_paths.append(str(path))
+        if not _is_inline_text_attachment(path):
+            continue
+        display = _display_attachment_name(path)
+        if inline_remaining <= 0:
+            inline_sections.append(f"[inline content omitted for {display}; read {path}]")
+            continue
+        limit = min(_ACP_INLINE_FILE_BYTES, inline_remaining)
+        try:
+            text_body, truncated, total_size = _read_inline_text(path, max_bytes=limit)
+        except OSError as exc:
+            notes.append(f"Attachment dropped: {path.name}: {exc}.")
+            continue
+        if text_body is None:
+            continue
+        used = len(text_body.encode("utf-8"))
+        inline_remaining = max(0, inline_remaining - used)
+        section = f"--- Attached file: {display} ({path}) ---\n{text_body}"
+        if truncated:
+            section += (
+                f"\n[truncated at {used} of {total_size} bytes; "
+                f"read {path} for full content]"
+            )
+        section += f"\n--- End attached file: {display} ---"
+        inline_sections.append(section)
+    if file_paths:
+        header = (
+            f"Attached file: {file_paths[0]}"
+            if len(file_paths) == 1
+            else "Attached files:\n" + "\n".join(f"- {p}" for p in file_paths)
         )
+        attach_text = "\n\n".join([header, *inline_sections])
+        # Right after the message so slash commands in blocks[0] still match.
+        blocks.insert(1, {"type": "text", "text": attach_text})
     if notes:
         note_text = "\n".join(notes)
         blocks[0]["text"] = (
